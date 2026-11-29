@@ -7,8 +7,10 @@ import {
   OutlineShapePreset,
   DEFAULT_OUTLINE_MATRIX,
   MATRIX_PRESETS,
-  applyOutlineEffect,
 } from '../utils/outline';
+import { applyOutlineEffectAsync } from '../utils/asepriteWorkerClient';
+import { ensureProjectHydrated } from '../utils/layerBitmapCache';
+import { markFramesBuffersShared } from '../utils/pixelBuffer';
 import {
   X,
   RotateCcw,
@@ -89,6 +91,7 @@ export const OutlineDialog: React.FC<OutlineDialogProps> = ({
   const isConfirmedRef = useRef(false);
   const hasPreviewAppliedRef = useRef(false);
   const lastPreviewHashRef = useRef<string>('');
+  const previewSeqRef = useRef<number>(0);
 
   useLayoutEffect(() => {
     onPreviewRef.current = onPreview;
@@ -98,14 +101,18 @@ export const OutlineDialog: React.FC<OutlineDialogProps> = ({
 
   useEffect(() => {
     if (isOpen) {
-      originalStateRef.current = state;
+      const hydrated = ensureProjectHydrated(state);
+      markFramesBuffersShared(hydrated.frames);
+      originalStateRef.current = hydrated;
       isConfirmedRef.current = false;
       hasPreviewAppliedRef.current = false;
       lastPreviewHashRef.current = '';
+      previewSeqRef.current++;
       setOutlineColor(state.primaryColor || '#000000');
       setLimitToSelection(!!state.selection && state.selection.size > 0);
       setLivePreview(state.width * state.height <= 512 * 512);
     } else {
+      previewSeqRef.current++;
       if (!isConfirmedRef.current && hasPreviewAppliedRef.current) {
         onCancelRef.current(originalStateRef.current);
         hasPreviewAppliedRef.current = false;
@@ -155,13 +162,16 @@ export const OutlineDialog: React.FC<OutlineDialogProps> = ({
 
     const runPreview = () => {
       lastPreviewHashRef.current = previewHash;
-      try {
-        const { newState } = applyOutlineEffect(originalStateRef.current, outlineOptions);
-        hasPreviewAppliedRef.current = true;
-        onPreviewRef.current(newState);
-      } catch (e) {
-        console.warn('Outline preview failed', e);
-      }
+      const reqSeq = ++previewSeqRef.current;
+      applyOutlineEffectAsync(originalStateRef.current, outlineOptions)
+        .then(({ newState }) => {
+          if (reqSeq !== previewSeqRef.current || isConfirmedRef.current) return;
+          hasPreviewAppliedRef.current = true;
+          onPreviewRef.current(newState);
+        })
+        .catch((e) => {
+          console.warn('Outline preview failed', e);
+        });
     };
 
     const pixelCount = originalStateRef.current.width * originalStateRef.current.height;
@@ -219,12 +229,20 @@ export const OutlineDialog: React.FC<OutlineDialogProps> = ({
     onClose();
   };
 
-  const handleSubmit = (e?: React.FormEvent) => {
+  const handleSubmit = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     isConfirmedRef.current = true;
+    previewSeqRef.current++;
     hasPreviewAppliedRef.current = false;
-    const { newState, actionSummary } = applyOutlineEffect(originalStateRef.current, outlineOptions);
-    onConfirmRef.current(newState, actionSummary);
+    try {
+      const { newState, actionSummary } = await applyOutlineEffectAsync(
+        originalStateRef.current,
+        outlineOptions
+      );
+      onConfirmRef.current(newState, actionSummary);
+    } catch (err) {
+      console.error('Outline apply failed', err);
+    }
     onClose();
   };
 

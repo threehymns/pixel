@@ -30,6 +30,10 @@ import {
   getGroupChildren,
   isDescendant,
 } from '../utils';
+import {
+  publishLiveLayerOpacity,
+  clearLiveLayerOpacity,
+} from '../hooks/useLiveStrokeStore';
 import { getPendingLayerBitmap } from '../utils/layerBitmapCache';
 import { ENTITY_COLOR_TAGS } from '../constants';
 import { CustomSlider } from './ui/slider';
@@ -734,8 +738,20 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
   const [showOpacity, setShowOpacity] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [opacityDraft, setOpacityDraft] = useState<{ layerId: string; value: number } | null>(null);
 
   const activeLayer = layers.find((l) => l.id === activeLayerId);
+
+  useEffect(() => {
+    setOpacityDraft(null);
+    clearLiveLayerOpacity();
+  }, [activeLayerId, showOpacity]);
+
+  useEffect(() => {
+    return () => {
+      clearLiveLayerOpacity();
+    };
+  }, []);
 
   const latestRef = useRef({
     layers,
@@ -1184,12 +1200,28 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
             <div className="flex items-center justify-between">
               <span className="text-[11px] font-medium text-muted-foreground">Opacity</span>
               <span className="font-mono text-[11px] font-medium text-foreground tabular-nums">
-                {activeLayer.opacity}%
+                {opacityDraft && opacityDraft.layerId === activeLayer.id
+                  ? opacityDraft.value
+                  : activeLayer.opacity}%
               </span>
             </div>
             <CustomSlider
-              value={activeLayer.opacity}
-              onValueChange={(val) => onUpdateLayer(activeLayer.id, { opacity: val })}
+              value={
+                opacityDraft && opacityDraft.layerId === activeLayer.id
+                  ? opacityDraft.value
+                  : activeLayer.opacity
+              }
+              onValueChange={(val) => {
+                setOpacityDraft({ layerId: activeLayer.id, value: val });
+                publishLiveLayerOpacity({ layerId: activeLayer.id, opacity: val });
+              }}
+              onValueCommit={(val) => {
+                setOpacityDraft(null);
+                clearLiveLayerOpacity();
+                if (val !== activeLayer.opacity) {
+                  onUpdateLayer(activeLayer.id, { opacity: val });
+                }
+              }}
               min={0}
               max={100}
               aria-label="Active layer opacity"

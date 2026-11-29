@@ -27,7 +27,16 @@ import {
   scaleSelectionMask,
   isLayerVisible,
 } from '../utils';
-import { resolveHydratedPixelGrid } from '../utils/layerBitmapCache';
+import {
+  createAliasedPixelGridView,
+  extractRectPatch,
+  isPixelGridBufferShared,
+  markPixelGridDelta,
+} from '../utils/pixelBuffer';
+import {
+  resolveHydratedPixelGrid,
+  samplePendingBitmapPixel,
+} from '../utils/layerBitmapCache';
 import {
   publishLiveStroke,
   clearLiveStroke,
@@ -85,6 +94,8 @@ export function useCanvasTools(
 ) {
   const strokeStartDataRef = useRef<PixelGrid | null>(null);
   const activeStrokePixelsRef = useRef<PixelGrid | null>(null);
+  const isInPlaceStrokeRef = useRef<boolean>(false);
+  const origPixelBackupRef = useRef<Map<number, number>>(new Map());
   const strokeMetaRef = useRef<{ projectId: string; frameIndex: number; layerId: string } | null>(null);
   const strokeDirtyRef = useRef<boolean>(false);
   const strokeBoundsRef = useRef<{ minX: number; minY: number; maxX: number; maxY: number } | null>(null);
@@ -146,12 +157,14 @@ export function useCanvasTools(
     const { id, activeFrameIndex, activeLayerId, frames, width, height, tool, brushSize, brushShape } = stateRef.current;
     const currentFrame = frames[activeFrameIndex];
     if (!currentFrame) return;
-    // Store immutable reference to the starting layer grid (null if layer is still sparse).
-    // Hydrate synchronously if this large photo layer is still finishing background worker decode.
-    const basePixels = resolveHydratedPixelGrid(currentFrame.layerData[activeLayerId]);
+    // Avoid hydrating 33MB CPU buffer on pointerdown for eyedropper (samples 1px directly from GPU bitmap)
+    const isPickingTool = tool === 'eyedropper' || (tool === 'pencil' && _modifiers.alt);
+    const basePixels = isPickingTool ? null : resolveHydratedPixelGrid(currentFrame.layerData[activeLayerId]);
     strokeStartDataRef.current = basePixels;
     activeStrokePixelsRef.current = null;
-    strokeMetaRef.current = { projectId: id, frameIndex: activeFrameIndex, layerId: activeLayerId };
+    isInPlaceStrokeRef.current = false;
+    origPixelBackupRef.current.clear();
+    strokeMetaRef.current = isPickingTool ? null : { projectId: id, frameIndex: activeFrameIndex, layerId: activeLayerId };
     strokeDirtyRef.current = false;
     strokeBoundsRef.current = null;
     lastReplayIndicesRef.current.length = 0;
@@ -199,8 +212,12 @@ export function useCanvasTools(
         for (let i = stateRef.current.layers.length - 1; i >= 0; i--) {
             const l = stateRef.current.layers[i];
             if (!isLayerVisible(l, stateRef.current.layers)) continue;
-            const hydratedLayer = resolveHydratedPixelGrid(currentFrame.layerData[l.id]);
-            const pxVal = hydratedLayer?.[sampleIdx];
+            const rawLayer = currentFrame.layerData[l.id];
+            // Fast 1x1 GPU sample if this 4K layer is still an unhydrated ImageBitmap
+            const pendingSample = samplePendingBitmapPixel(rawLayer, x, y);
+            const pxVal = pendingSample !== null
+              ? pendingSample
+              : resolveHydratedPixelGrid(rawLayer)?.[sampleIdx];
             if (pxVal !== undefined && pxVal !== EMPTY_PIXEL) {
                 pickedHex = pixelToHex(pxVal, palette);
                 if (pickedHex) break;
@@ -252,6 +269,12 @@ export function useCanvasTools(
       if (!anyChanged) return;
       const layerPatch = buildLayerPatch(activeLayerId, basePixels, workingGrid, width, height);
       if (!layerPatch) return;
+      markPixelGridDelta(workingGrid, basePixels, {
+        x: layerPatch.x,
+        y: layerPatch.y,
+        w: layerPatch.w,
+        h: layerPatch.h,
+      });
 
       const newFrames = frames.map((f, i) => i !== activeFrameIndex ? f : { ...f, layerData: { ...f.layerData, [activeLayerId]: workingGrid } });
       const nextState = { ...stateRef.current, frames: newFrames };
@@ -313,7 +336,9 @@ export function useCanvasTools(
 
     const useStartBuffer = isFullStrokeReplay && ['pencil', 'eraser', 'line', 'rect', 'ellipse', 'blur', 'sharpen'].includes(tool);
     
-    // Lazily allocate a single working Uint32Array copy on the first write
+    // Lazily acquire a working PixelGrid on the first write:
+    // If the starting buffer is unshared (not referenced by any history snapshot), alias it in-place
+    // with a sparse original-pixel backup Map to avoid a 33 MB clonePixelGrid hitch on 4K strokes.
     if (!strokeMetaRef.current) {
       strokeStartDataRef.current = resolveHydratedPixelGrid(currentFrame.layerData[activeLayerId]);
       strokeMetaRef.current = { projectId: id, frameIndex: activeFrameIndex, layerId: activeLayerId };
@@ -321,14 +346,31 @@ export function useCanvasTools(
       strokeBoundsRef.current = null;
       lastReplayIndicesRef.current.length = 0;
       wasUsingStartBufferRef.current = false;
+      isInPlaceStrokeRef.current = false;
+      origPixelBackupRef.current.clear();
     }
     if (!activeStrokePixelsRef.current) {
-      activeStrokePixelsRef.current = strokeStartDataRef.current
-        ? clonePixelGrid(strokeStartDataRef.current)
-        : createPixelGrid(width * height);
+      const startBuf = strokeStartDataRef.current;
+      if (startBuf && !isPixelGridBufferShared(startBuf)) {
+        activeStrokePixelsRef.current = createAliasedPixelGridView(startBuf);
+        isInPlaceStrokeRef.current = true;
+      } else {
+        activeStrokePixelsRef.current = startBuf
+          ? clonePixelGrid(startBuf)
+          : createPixelGrid(width * height);
+        isInPlaceStrokeRef.current = false;
+      }
     }
 
     const layerPixels = activeStrokePixelsRef.current;
+    const isInPlaceStroke = isInPlaceStrokeRef.current;
+    const origBackup = origPixelBackupRef.current;
+    const setLayerPixel = (idx: number, nextVal: PixelValue) => {
+      if (isInPlaceStroke && !origBackup.has(idx)) {
+        origBackup.set(idx, layerPixels[idx]);
+      }
+      layerPixels[idx] = nextVal;
+    };
     let dirtyMinX = width;
     let dirtyMinY = height;
     let dirtyMaxX = -1;
@@ -408,7 +450,11 @@ export function useCanvasTools(
       if (useStartBuffer) {
         const startBuf = strokeStartDataRef.current;
         if (!wasUsingStartBufferRef.current && strokeDirtyRef.current) {
-          if (startBuf) {
+          if (isInPlaceStroke) {
+            origBackup.forEach((origVal, idx) => {
+              layerPixels[idx] = origVal;
+            });
+          } else if (startBuf) {
             layerPixels.set(startBuf);
           } else {
             layerPixels.fill(EMPTY_PIXEL);
@@ -419,7 +465,14 @@ export function useCanvasTools(
           const prevIndices = lastReplayIndicesRef.current;
           for (let i = 0; i < prevIndices.length; i++) {
             const idx = prevIndices[i];
-            layerPixels[idx] = startBuf ? startBuf[idx] : EMPTY_PIXEL;
+            if (isInPlaceStroke) {
+              const origVal = origBackup.get(idx);
+              if (origVal !== undefined) {
+                layerPixels[idx] = origVal;
+              }
+            } else {
+              layerPixels[idx] = startBuf ? startBuf[idx] : EMPTY_PIXEL;
+            }
             const px = idx % width;
             const py = (idx / width) | 0;
             if (px < dirtyMinX) dirtyMinX = px;
@@ -514,9 +567,9 @@ export function useCanvasTools(
                   
                   if (['pencil', 'line', 'rect', 'filled-rect', 'ellipse', 'filled-ellipse'].includes(tool)) { 
                       if (inkType === 'shading') {
-                          layerPixels[idx] = getShadedValue(layerPixels[idx], !modifiers.ctrl);
+                          setLayerPixel(idx, getShadedValue(layerPixels[idx], !modifiers.ctrl));
                       } else {
-                          layerPixels[idx] = activeVal; 
+                          setLayerPixel(idx, activeVal); 
                       }
                   } else if (isSmudge) {
                       if (smudgeMode === 'push') {
@@ -527,9 +580,9 @@ export function useCanvasTools(
                                   const srcIdx = getIndex(sx, sy, width);
                                   const srcVal = layerPixels[srcIdx];
                                   if (srcVal !== EMPTY_PIXEL) {
-                                      layerPixels[idx] = srcVal;
+                                      setLayerPixel(idx, srcVal);
                                       if (size === 1 || (Math.abs(relX - dx_vec) > r || Math.abs(relY - dy_vec) > r)) {
-                                          layerPixels[srcIdx] = EMPTY_PIXEL;
+                                          setLayerPixel(srcIdx, EMPTY_PIXEL);
                                           if (sx < dirtyMinX) dirtyMinX = sx;
                                           if (sx > dirtyMaxX) dirtyMaxX = sx;
                                           if (sy < dirtyMinY) dirtyMinY = sy;
@@ -554,7 +607,7 @@ export function useCanvasTools(
                           if (carriedVal !== EMPTY_PIXEL) {
                               if (canvasVal === EMPTY_PIXEL) {
                                   // Dragging paint into empty space: deposit carried paint smoothly
-                                  layerPixels[idx] = carriedVal;
+                                  setLayerPixel(idx, carriedVal);
                               } else {
                                   // Both carried color and canvas color are present -> Smart Color Blend
                                   const rgb1 = pixelToRgb(carriedVal, palette);
@@ -578,7 +631,7 @@ export function useCanvasTools(
                                       const mixedVal: PixelValue = colorMode === 'rgba'
                                           ? packRGBA(mixedR, mixedG, mixedB, 255)
                                           : encodeIndexedPixel(findNearestPaletteIndex(mixedR, mixedG, mixedB, palette));
-                                      layerPixels[idx] = mixedVal;
+                                      setLayerPixel(idx, mixedVal);
 
                                       // Reservoir color pickup: brush absorbs some canvas color as it travels
                                       const pickupRate = Math.min(0.65, (1 - blendFactor * 0.4) * 0.45 * falloff);
@@ -595,7 +648,7 @@ export function useCanvasTools(
                           }
                       }
                   } else if (tool === 'eraser') {
-                      layerPixels[idx] = EMPTY_PIXEL;
+                      setLayerPixel(idx, EMPTY_PIXEL);
                   } else if (isDitheredConv && errorBufferR && errorBufferG && errorBufferB) {
                       const kernel = tool === 'blur' ? BLUR_KERNEL : SHARPEN_KERNEL;
                       
@@ -630,7 +683,7 @@ export function useCanvasTools(
                           const targetB = b_conv / weight + errorBufferB[errIdx];
                           
                           const paletteIndex = findNearestPaletteIndex(targetR, targetG, targetB, palette);
-                          layerPixels[idx] = encodeIndexedPixel(paletteIndex);
+                          setLayerPixel(idx, encodeIndexedPixel(paletteIndex));
                           
                           const [pr, pg, pb] = hexToRgb(palette[paletteIndex]);
                           const errR = targetR - pr;
@@ -644,9 +697,9 @@ export function useCanvasTools(
                           );
                       }
                   } else if (tool === 'blur') {
-                      layerPixels[idx] = applyConvolution(drawX, drawY, layerPixels, width, height, BLUR_KERNEL, palette, colorMode);
+                      setLayerPixel(idx, applyConvolution(drawX, drawY, layerPixels, width, height, BLUR_KERNEL, palette, colorMode));
                   } else if (tool === 'sharpen') {
-                      layerPixels[idx] = applyConvolution(drawX, drawY, layerPixels, width, height, SHARPEN_KERNEL, palette, colorMode);
+                      setLayerPixel(idx, applyConvolution(drawX, drawY, layerPixels, width, height, SHARPEN_KERNEL, palette, colorMode));
                   }
               }
           }
@@ -691,6 +744,14 @@ export function useCanvasTools(
     const meta = strokeMetaRef.current;
     const basePixels = strokeStartDataRef.current;
     const finalPixels = activeStrokePixelsRef.current;
+    const wasInPlace = isInPlaceStrokeRef.current;
+    let origBackupEntries: [number, number][] | null = null;
+    if (wasInPlace) {
+      origBackupEntries = [];
+      origPixelBackupRef.current.forEach((origVal, idx) => {
+        origBackupEntries!.push([idx, origVal]);
+      });
+    }
     const bounds = strokeBoundsRef.current;
     const isDirty = strokeDirtyRef.current;
     const pendingShape = pendingFilledShapeRef.current;
@@ -700,6 +761,8 @@ export function useCanvasTools(
     lastSmudgePointRef.current = null;
     strokeStartDataRef.current = null;
     activeStrokePixelsRef.current = null;
+    isInPlaceStrokeRef.current = false;
+    origPixelBackupRef.current.clear();
     strokeMetaRef.current = null;
     strokeDirtyRef.current = false;
     strokeBoundsRef.current = null;
@@ -795,6 +858,12 @@ export function useCanvasTools(
       const shapeBounds = { minX: dirtyMinX, minY: dirtyMinY, maxX: dirtyMaxX, maxY: dirtyMaxY };
       const layerPatch = buildLayerPatch(targetLayerId, resolvedBase, workingGrid, width, height, shapeBounds);
       if (!layerPatch) return;
+      markPixelGridDelta(workingGrid, resolvedBase, {
+        x: layerPatch.x,
+        y: layerPatch.y,
+        w: layerPatch.w,
+        h: layerPatch.h,
+      });
 
       const prefix = useShading ? 'Shading ' : '';
       const actionName =
@@ -820,10 +889,53 @@ export function useCanvasTools(
         const targetFrameIdx = meta && meta.projectId === curState.id ? meta.frameIndex : curState.activeFrameIndex;
         const targetLayerId = meta && meta.projectId === curState.id ? meta.layerId : curState.activeLayerId;
 
-        const layerPatch = buildLayerPatch(targetLayerId, basePixels, finalPixels, curState.width, curState.height, bounds);
+        let layerPatch: PixelLayerPatch | null = null;
+        if (wasInPlace && origBackupEntries) {
+          const w = curState.width;
+          const h = curState.height;
+          let minX = w;
+          let minY = h;
+          let maxX = -1;
+          let maxY = -1;
+          for (let i = 0; i < origBackupEntries.length; i++) {
+            const [idx, origVal] = origBackupEntries[i];
+            if (finalPixels[idx] !== origVal) {
+              const px = idx % w;
+              const py = (idx / w) | 0;
+              if (px < minX) minX = px;
+              if (px > maxX) maxX = px;
+              if (py < minY) minY = py;
+              if (py > maxY) maxY = py;
+            }
+          }
+          if (maxX >= minX && maxY >= minY) {
+            const pw = maxX - minX + 1;
+            const ph = maxY - minY + 1;
+            const after = extractRectPatch(finalPixels, w, minX, minY, pw, ph);
+            const before = new Uint32Array(after);
+            for (let i = 0; i < origBackupEntries.length; i++) {
+              const [idx, origVal] = origBackupEntries[i];
+              const px = idx % w;
+              const py = (idx / w) | 0;
+              if (px >= minX && px <= maxX && py >= minY && py <= maxY) {
+                before[(py - minY) * pw + (px - minX)] = origVal;
+              }
+            }
+            layerPatch = { layerId: targetLayerId, x: minX, y: minY, w: pw, h: ph, before, after };
+          }
+        } else {
+          layerPatch = buildLayerPatch(targetLayerId, basePixels, finalPixels, curState.width, curState.height, bounds);
+        }
+
         if (!layerPatch) {
           return;
         }
+        markPixelGridDelta(finalPixels, basePixels, {
+          x: layerPatch.x,
+          y: layerPatch.y,
+          w: layerPatch.w,
+          h: layerPatch.h,
+        });
 
         let actionName = 'Draw';
         const isShading = curState.inkType === 'shading';
@@ -881,7 +993,10 @@ export function useCanvasTools(
         });
         newLayerData[layerId] = updatedPixels;
         const patch = buildLayerPatch(layerId, basePixels, updatedPixels, width, height, bounds);
-        if (patch) layerPatches.push(patch);
+        if (patch) {
+          markPixelGridDelta(updatedPixels, basePixels, { x: patch.x, y: patch.y, w: patch.w, h: patch.h });
+          layerPatches.push(patch);
+        }
       });
       return { ...f, layerData: newLayerData };
     });
@@ -925,7 +1040,10 @@ export function useCanvasTools(
               }
               newLayerData[layerId] = updatedPixels;
               const patch = buildLayerPatch(layerId, basePixels, updatedPixels, width, height);
-              if (patch) layerPatches.push(patch);
+              if (patch) {
+                markPixelGridDelta(updatedPixels, basePixels, { x: patch.x, y: patch.y, w: patch.w, h: patch.h });
+                layerPatches.push(patch);
+              }
           });
           return { ...f, layerData: newLayerData };
       });
@@ -971,7 +1089,10 @@ export function useCanvasTools(
         }
         newLayerData[layerId] = updatedPixels;
         const patch = buildLayerPatch(layerId, basePixels, updatedPixels, width, height, bounds);
-        if (patch) layerPatches.push(patch);
+        if (patch) {
+          markPixelGridDelta(updatedPixels, basePixels, { x: patch.x, y: patch.y, w: patch.w, h: patch.h });
+          layerPatches.push(patch);
+        }
       });
       return { ...f, layerData: newLayerData };
     });

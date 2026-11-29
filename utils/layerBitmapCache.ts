@@ -181,6 +181,64 @@ export function ensureProjectHydrated(state: ProjectState): ProjectState {
   return anyChanged ? { ...state, frames: nextFrames } : state;
 }
 
+let samplePixelCanvas: HTMLCanvasElement | null = null;
+let samplePixelCtx: CanvasRenderingContext2D | null = null;
+
+/**
+ * Samples a single pixel from an unhydrated PendingLayerBitmap using a 1x1 canvas
+ * without triggering a full 33 MB CPU readback (e.g. for Eyedropper on a 4K photo).
+ * Returns null if the grid is not a pending bitmap.
+ */
+export function samplePendingBitmapPixel(
+  grid: PixelGrid | null | undefined,
+  x: number,
+  y: number
+): number | null {
+  const entry = getPendingLayerBitmap(grid);
+  if (!entry) return null;
+  if (x < 0 || y < 0 || x >= entry.width || y >= entry.height) return 0;
+
+  if (!samplePixelCanvas) {
+    samplePixelCanvas = document.createElement('canvas');
+    samplePixelCanvas.width = 1;
+    samplePixelCanvas.height = 1;
+    samplePixelCtx = samplePixelCanvas.getContext('2d', { willReadFrequently: true });
+  }
+  const ctx = samplePixelCtx;
+  if (!ctx) return null;
+  ctx.clearRect(0, 0, 1, 1);
+  ctx.drawImage(entry.bitmap, x, y, 1, 1, 0, 0, 1, 1);
+  const d = ctx.getImageData(0, 0, 1, 1).data;
+  const a = d[3];
+  if (a === 0) return 0;
+  return (((a << 24) | (d[2] << 16) | (d[1] << 8) | d[0]) >>> 0);
+}
+
+/**
+ * Registers lazy on-demand hydration callbacks for any pending ImageBitmap layers
+ * WITHOUT triggering an immediate second file decode or 33 MB CPU readback on open.
+ * CPU hydration runs only when the user actually edits, reads pixels, or saves .aseprite.
+ */
+export function registerProjectHydrationCallback(
+  state: ProjectState,
+  onHydrated: (frameIndex: number, layerId: string, placeholder: PixelGrid, hydrated: PixelGrid) => void
+): void {
+  for (let fIdx = 0; fIdx < state.frames.length; fIdx++) {
+    const frame = state.frames[fIdx];
+    for (const layerId in frame.layerData) {
+      const placeholder = frame.layerData[layerId];
+      if (!placeholder || placeholder.length !== 0) continue;
+      const entry = pendingBitmapByPlaceholder.get(placeholder);
+      if (!entry || entry.closed) continue;
+
+      entry.onHydrated = (hydrated) => onHydrated(fIdx, layerId, placeholder, hydrated);
+      if (entry.hydratedGrid) {
+        notifyHydrated(entry, entry.hydratedGrid);
+      }
+    }
+  }
+}
+
 /**
  * Kicks off off-main-thread CPU pixel extraction for any pending ImageBitmap layers in a newly opened project.
  * Calls onHydrated with the hydrated PixelGrid once ready (if not already hydrated or released).

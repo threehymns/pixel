@@ -22,6 +22,95 @@ export const createPixelGrid = (length: number): PixelGrid => new Uint32Array(le
 
 export const clonePixelGrid = (grid: PixelGrid): PixelGrid => new Uint32Array(grid);
 
+export interface PixelDirtyRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface PixelGridDelta {
+  from: PixelGrid;
+  rect: PixelDirtyRect;
+}
+
+// Tracks minimal dirty-rect lineage between consecutive PixelGrid instances (Undo/Redo, tools, autosave)
+const gridDeltaMap = new WeakMap<PixelGrid, PixelGridDelta>();
+
+export const markPixelGridDelta = (
+  next: PixelGrid,
+  from: PixelGrid | null | undefined,
+  rect: PixelDirtyRect | null | undefined
+): void => {
+  if (!from || !rect || next === from || rect.w <= 0 || rect.h <= 0) return;
+  gridDeltaMap.set(next, {
+    from,
+    rect: { x: rect.x, y: rect.y, w: rect.w, h: rect.h },
+  });
+};
+
+export const getPixelGridDelta = (
+  next: PixelGrid | null | undefined,
+  prev: PixelGrid | null | undefined
+): PixelDirtyRect | null => {
+  if (!next || !prev || next === prev) return null;
+  const direct = gridDeltaMap.get(next);
+  if (!direct) return null;
+  if (direct.from === prev) return direct.rect;
+  // Support 2-hop chain (e.g. live stroke -> commit -> undo or coalesced tool updates)
+  const hop2 = gridDeltaMap.get(direct.from);
+  if (hop2 && hop2.from === prev) {
+    const minX = Math.min(direct.rect.x, hop2.rect.x);
+    const minY = Math.min(direct.rect.y, hop2.rect.y);
+    const maxX = Math.max(direct.rect.x + direct.rect.w, hop2.rect.x + hop2.rect.w);
+    const maxY = Math.max(direct.rect.y + direct.rect.h, hop2.rect.y + hop2.rect.h);
+    return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+  }
+  return null;
+};
+
+export const getPixelGridDeltaEntry = (
+  grid: PixelGrid | null | undefined
+): PixelGridDelta | null => {
+  if (!grid) return null;
+  return gridDeltaMap.get(grid) ?? null;
+};
+
+// Copy-on-Write ArrayBuffer ownership tracking:
+// Any PixelGrid whose ArrayBuffer is referenced by a history snapshot, duplicated layer/frame,
+// or dialog backup is marked shared and MUST be cloned before mutation.
+// Unshared working buffers can be mutated in place and wrapped in a fresh Uint32Array view
+// (0-byte allocation) to eliminate 33 MB clonePixelGrid spikes on 4K strokes and undo/redo.
+const sharedArrayBuffers = new WeakSet<ArrayBufferLike>();
+
+export const markPixelGridShared = (grid: PixelGrid | null | undefined): void => {
+  if (grid && grid.byteLength > 0) {
+    sharedArrayBuffers.add(grid.buffer);
+  }
+};
+
+export const markFramesBuffersShared = (
+  frames: ReadonlyArray<{ layerData: Record<string, PixelGrid> }>
+): void => {
+  for (let f = 0; f < frames.length; f++) {
+    const ld = frames[f].layerData;
+    for (const lid in ld) {
+      const grid = ld[lid];
+      if (grid && grid.byteLength > 0) {
+        sharedArrayBuffers.add(grid.buffer);
+      }
+    }
+  }
+};
+
+export const isPixelGridBufferShared = (grid: PixelGrid | null | undefined): boolean => {
+  if (!grid || grid.byteLength === 0) return true;
+  return sharedArrayBuffers.has(grid.buffer);
+};
+
+export const createAliasedPixelGridView = (grid: PixelGrid): PixelGrid =>
+  new Uint32Array(grid.buffer, grid.byteOffset, grid.length);
+
 /**
  * Creates a zero-copy ImageData view directly over a little-endian RGBA PixelGrid's ArrayBuffer.
  * Avoids allocating and copying a full 33MB scratch ImageData buffer on 4K canvases.

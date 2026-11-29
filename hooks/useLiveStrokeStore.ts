@@ -27,13 +27,21 @@ export interface LiveShapePreview {
   isShading: boolean;
 }
 
+export interface LiveLayerOpacityPreview {
+  layerId: string;
+  opacity: number;
+}
+
 type LiveStrokeListener = (payload: LiveStrokePayload | null) => void;
 type LiveShapePreviewListener = (preview: LiveShapePreview | null) => void;
+type LiveLayerOpacityListener = (preview: LiveLayerOpacityPreview | null) => void;
 
 let currentLiveStroke: LiveStrokePayload | null = null;
 let currentLiveShapePreview: LiveShapePreview | null = null;
+let currentLiveLayerOpacity: LiveLayerOpacityPreview | null = null;
 const listeners = new Set<LiveStrokeListener>();
 const shapePreviewListeners = new Set<LiveShapePreviewListener>();
+const layerOpacityListeners = new Set<LiveLayerOpacityListener>();
 
 export const publishLiveStroke = (payload: LiveStrokePayload) => {
   currentLiveStroke = payload;
@@ -72,5 +80,25 @@ export const subscribeLiveShapePreview = (listener: LiveShapePreviewListener) =>
   shapePreviewListeners.add(listener);
   return () => {
     shapePreviewListeners.delete(listener);
+  };
+};
+
+export const publishLiveLayerOpacity = (preview: LiveLayerOpacityPreview) => {
+  currentLiveLayerOpacity = preview;
+  layerOpacityListeners.forEach((listener) => listener(preview));
+};
+
+export const clearLiveLayerOpacity = () => {
+  if (currentLiveLayerOpacity === null) return;
+  currentLiveLayerOpacity = null;
+  layerOpacityListeners.forEach((listener) => listener(null));
+};
+
+export const getLiveLayerOpacity = (): LiveLayerOpacityPreview | null => currentLiveLayerOpacity;
+
+export const subscribeLiveLayerOpacity = (listener: LiveLayerOpacityListener) => {
+  layerOpacityListeners.add(listener);
+  return () => {
+    layerOpacityListeners.delete(listener);
   };
 };

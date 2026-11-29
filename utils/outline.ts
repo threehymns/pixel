@@ -134,9 +134,12 @@ export const resolveOutlinePixelValue = (
   return encodeIndexedPixel(findNearestPaletteIndex(r, g, b, palette));
 };
 
+export type OutlineOutputMode = 'combined' | 'outline-only' | 'both';
+
 /**
- * Applies pixel-perfect outline morphology to a single layer's PixelGrid.
- * Returns { resultPixels, outlineOnlyPixels }
+ * Applies pixel-perfect outline morphology to a single layer's PixelGrid using an
+ * O(W*H) multi-source BFS frontier queue (instead of scanning all W*H pixels on every
+ * thickness step) and allocates only the requested output buffer(s).
  */
 export const processOutlineGrid = (
   sourceGrid: PixelGrid,
@@ -145,15 +148,34 @@ export const processOutlineGrid = (
   options: OutlineOptions,
   colorMode: ColorMode,
   palette: string[],
-  selection: SelectionMask | null
-): { resultPixels: PixelGrid; outlineOnlyPixels: PixelGrid; outlineMask: SelectionMask | null } => {
+  selection: SelectionMask | null,
+  outputMode: OutlineOutputMode = 'both'
+): {
+  resultPixels: PixelGrid;
+  outlineOnlyPixels: PixelGrid;
+  outlineMask: SelectionMask | null;
+  dirtyRect: { x: number; y: number; w: number; h: number } | null;
+} => {
   const total = width * height;
-  const resultPixels: PixelGrid = clonePixelGrid(sourceGrid);
-  const outlineOnlyPixels: PixelGrid = createPixelGrid(total);
+  const needCombined = outputMode === 'combined' || outputMode === 'both';
+  const needOutlineOnly = outputMode === 'outline-only' || outputMode === 'both';
 
   const offsets = getMatrixOffsets(options.matrix);
   if (offsets.length === 0) {
-    return { resultPixels, outlineOnlyPixels, outlineMask: null };
+    return {
+      resultPixels: needCombined ? clonePixelGrid(sourceGrid) : sourceGrid,
+      outlineOnlyPixels: needOutlineOnly ? createPixelGrid(total) : new Uint32Array(0),
+      outlineMask: null,
+      dirtyRect: null,
+    };
+  }
+
+  const numOffsets = offsets.length;
+  const offX = new Int8Array(numOffsets);
+  const offY = new Int8Array(numOffsets);
+  for (let k = 0; k < numOffsets; k++) {
+    offX[k] = offsets[k][0];
+    offY[k] = offsets[k][1];
   }
 
   const resolvedOutlineVal = resolveOutlinePixelValue(options.outlineColor, colorMode, palette);
@@ -161,21 +183,10 @@ export const processOutlineGrid = (
   const targetBgRgb = targetBgHex ? (getPackedColor(targetBgHex, 255) & 0x00ffffff) : -1;
   const useSelection = Boolean(options.scope === 'selection' && selection && selection.size > 0);
 
-  const isBackground = (idx: number): boolean => {
-    const val = sourceGrid[idx];
-    if (val === EMPTY_PIXEL) return true;
-    if (targetBgHex) {
-      if ((val >>> 24) !== 0) {
-        return (val & 0x00ffffff) === targetBgRgb;
-      }
-      const hex = pixelToHex(val, palette);
-      return hex ? hex.toLowerCase() === targetBgHex : true;
-    }
-    return false;
-  };
-
-  // Single pass to build foreground mask & tight foreground bounding box
-  const currentFg = new Uint8Array(total);
+  // Build single-pass classification bitmap:
+  // bit 0 (1): isBackground
+  // bit 1 (2): isForeground (non-background & within selection if scoped)
+  const flags = new Uint8Array(total);
   let fgMinX = width;
   let fgMinY = height;
   let fgMaxX = -1;
@@ -185,147 +196,221 @@ export const processOutlineGrid = (
     const rowOff = y * width;
     for (let x = 0; x < width; x++) {
       const idx = rowOff + x;
-      if (isBackground(idx)) continue;
-      if (useSelection && !selection!.has(idx)) continue;
-      currentFg[idx] = 1;
-      if (x < fgMinX) fgMinX = x;
-      if (x > fgMaxX) fgMaxX = x;
-      if (y < fgMinY) fgMinY = y;
-      if (y > fgMaxY) fgMaxY = y;
+      const val = sourceGrid[idx];
+      let bg = val === EMPTY_PIXEL;
+      if (!bg && targetBgHex) {
+        if ((val >>> 24) !== 0) {
+          bg = (val & 0x00ffffff) === targetBgRgb;
+        } else {
+          const hex = pixelToHex(val, palette);
+          bg = hex ? hex.toLowerCase() === targetBgHex : true;
+        }
+      }
+      if (bg) {
+        flags[idx] = 1;
+      } else if (!useSelection || selection!.has(idx)) {
+        flags[idx] = 2;
+        if (x < fgMinX) fgMinX = x;
+        if (x > fgMaxX) fgMaxX = x;
+        if (y < fgMinY) fgMinY = y;
+        if (y > fgMaxY) fgMaxY = y;
+      }
     }
   }
 
   if (fgMaxX < fgMinX || fgMaxY < fgMinY) {
-    return { resultPixels, outlineOnlyPixels, outlineMask: null };
+    return {
+      resultPixels: needCombined ? clonePixelGrid(sourceGrid) : sourceGrid,
+      outlineOnlyPixels: needOutlineOnly ? createPixelGrid(total) : new Uint32Array(0),
+      outlineMask: null,
+      dirtyRect: null,
+    };
   }
 
+  const resultPixels: PixelGrid = needCombined ? clonePixelGrid(sourceGrid) : sourceGrid;
+  const outlineOnlyPixels: PixelGrid = needOutlineOnly ? createPixelGrid(total) : new Uint32Array(0);
   const thickness = Math.max(1, options.thickness | 0);
-  const roiMinX = Math.max(0, fgMinX - thickness);
-  const roiMaxX = Math.min(width - 1, fgMaxX + thickness);
-  const roiMinY = Math.max(0, fgMinY - thickness);
-  const roiMaxY = Math.min(height - 1, fgMaxY + thickness);
-
   const needSelectionExpansion = Boolean(selection && selection.size > 0);
   const outlineMask = needSelectionExpansion ? SelectionMaskClass.empty(width, height) : null;
 
-  // Ping-pong two reusable scratch buffers across thickness steps (zero per-step allocations)
-  const bufA = new Uint8Array(total);
-  const bufB = new Uint8Array(total);
-  const outsideMask = options.placement === 'outside' || options.placement === 'both' ? new Uint8Array(total) : null;
+  let dirtyMinX = width;
+  let dirtyMinY = height;
+  let dirtyMaxX = -1;
+  let dirtyMaxY = -1;
 
-  // --- OUTSIDE OUTLINE ---
-  if (outsideMask) {
-    bufA.set(currentFg);
-    let frontier = bufA;
-    let nextFrontier = bufB;
+  const paintOutlinePixel = (idx: number, x: number, y: number) => {
+    if (needCombined) resultPixels[idx] = resolvedOutlineVal;
+    if (needOutlineOnly) outlineOnlyPixels[idx] = resolvedOutlineVal;
+    if (outlineMask) outlineMask.add(idx);
+    if (x < dirtyMinX) dirtyMinX = x;
+    if (x > dirtyMaxX) dirtyMaxX = x;
+    if (y < dirtyMinY) dirtyMinY = y;
+    if (y > dirtyMaxY) dirtyMaxY = y;
+  };
 
-    for (let step = 0; step < thickness; step++) {
-      // Clear only the ROI in nextFrontier
-      for (let y = roiMinY; y <= roiMaxY; y++) {
-        nextFrontier.fill(0, y * width + roiMinX, y * width + roiMaxX + 1);
+  // --- OUTSIDE OUTLINE (Multi-Source BFS Frontier) ---
+  // Original semantics: pixel (x,y) becomes outside outline at step s if isBackground(x,y)
+  // and neighbor (x - dx, y - dy) was in previous frontier -> equivalently, expanding FROM
+  // frontier pixel (fx, fy) reaches (fx + dx, fy + dy)!
+  if (options.placement === 'outside' || options.placement === 'both') {
+    const visited = new Uint8Array(total);
+    let frontier = new Int32Array(Math.min(total, Math.max(1024, (fgMaxX - fgMinX + fgMaxY - fgMinY + 4) * 4)));
+    let frontierLen = 0;
+
+    const pushFrontier = (arr: Int32Array, len: number, val: number): [Int32Array, number] => {
+      if (len >= arr.length) {
+        const grown = new Int32Array(Math.min(total, arr.length * 2));
+        grown.set(arr);
+        arr = grown;
       }
+      arr[len] = val;
+      return [arr, len + 1];
+    };
 
-      for (let y = roiMinY; y <= roiMaxY; y++) {
-        const rowOff = y * width;
-        for (let x = roiMinX; x <= roiMaxX; x++) {
-          const idx = rowOff + x;
-          if (outsideMask[idx] || !isBackground(idx)) continue;
-
-          for (let k = 0; k < offsets.length; k++) {
-            const nx = x - offsets[k][0];
-            const ny = y - offsets[k][1];
-            if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
-              if (frontier[ny * width + nx]) {
-                outsideMask[idx] = 1;
-                nextFrontier[idx] = 1;
-                break;
-              }
-            }
-          }
-        }
-      }
-
-      const tmp = frontier;
-      frontier = nextFrontier;
-      nextFrontier = tmp;
-    }
-
-    for (let y = roiMinY; y <= roiMaxY; y++) {
-      const rowOff = y * width;
-      for (let x = roiMinX; x <= roiMaxX; x++) {
-        const idx = rowOff + x;
-        if (outsideMask[idx]) {
-          resultPixels[idx] = resolvedOutlineVal;
-          outlineOnlyPixels[idx] = resolvedOutlineVal;
-          if (outlineMask) outlineMask.add(idx);
-        }
-      }
-    }
-  }
-
-  // --- INSIDE OUTLINE ---
-  if (options.placement === 'inside' || options.placement === 'both') {
-    const insideMask = new Uint8Array(total);
-    bufA.set(currentFg);
-    let insideForeground = bufA;
-    let nextFg = bufB;
-
-    for (let step = 0; step < thickness; step++) {
-      for (let y = fgMinY; y <= fgMaxY; y++) {
-        const rowOff = y * width;
-        nextFg.set(insideForeground.subarray(rowOff + fgMinX, rowOff + fgMaxX + 1), rowOff + fgMinX);
-      }
-
-      for (let y = fgMinY; y <= fgMaxY; y++) {
-        const rowOff = y * width;
-        for (let x = fgMinX; x <= fgMaxX; x++) {
-          const idx = rowOff + x;
-          if (!insideForeground[idx] || insideMask[idx]) continue;
-
-          let isBorder = false;
-          for (let k = 0; k < offsets.length; k++) {
-            const nx = x + offsets[k][0];
-            const ny = y + offsets[k][1];
-            if (nx < 0 || nx >= width || ny < 0 || ny >= height) {
-              isBorder = true;
-              break;
-            } else {
-              const nIdx = ny * width + nx;
-              if (!insideForeground[nIdx] || isBackground(nIdx)) {
-                isBorder = true;
-                break;
-              }
-            }
-          }
-
-          if (isBorder) {
-            insideMask[idx] = 1;
-            nextFg[idx] = 0;
-          }
-        }
-      }
-
-      const tmp = insideForeground;
-      insideForeground = nextFg;
-      nextFg = tmp;
-    }
-
+    // Step 1: seed directly from foreground boundary pixels expanding into background neighbors
     for (let y = fgMinY; y <= fgMaxY; y++) {
       const rowOff = y * width;
       for (let x = fgMinX; x <= fgMaxX; x++) {
         const idx = rowOff + x;
-        if (insideMask[idx]) {
-          resultPixels[idx] = resolvedOutlineVal;
-          outlineOnlyPixels[idx] = resolvedOutlineVal;
-          if (outlineMask && (!outsideMask || !outsideMask[idx])) {
-            outlineMask.add(idx);
+        if ((flags[idx] & 2) === 0) continue;
+
+        for (let k = 0; k < numOffsets; k++) {
+          const nx = x + offX[k];
+          const ny = y + offY[k];
+          if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
+            const nIdx = ny * width + nx;
+            if ((flags[nIdx] & 1) !== 0 && visited[nIdx] === 0) {
+              visited[nIdx] = 1;
+              paintOutlinePixel(nIdx, nx, ny);
+              if (thickness > 1) {
+                [frontier, frontierLen] = pushFrontier(frontier, frontierLen, nIdx);
+              }
+            }
           }
         }
       }
     }
+
+    // Steps 2..thickness: expand only the thin frontier ring
+    if (thickness > 1 && frontierLen > 0) {
+      let nextFrontier = new Int32Array(Math.max(1024, frontierLen * 2));
+      for (let step = 1; step < thickness && frontierLen > 0; step++) {
+        let nextLen = 0;
+        for (let i = 0; i < frontierLen; i++) {
+          const curIdx = frontier[i];
+          const cx = curIdx % width;
+          const cy = (curIdx / width) | 0;
+          for (let k = 0; k < numOffsets; k++) {
+            const nx = cx + offX[k];
+            const ny = cy + offY[k];
+            if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
+              const nIdx = ny * width + nx;
+              if ((flags[nIdx] & 1) !== 0 && visited[nIdx] === 0) {
+                visited[nIdx] = 1;
+                paintOutlinePixel(nIdx, nx, ny);
+                if (step + 1 < thickness) {
+                  [nextFrontier, nextLen] = pushFrontier(nextFrontier, nextLen, nIdx);
+                }
+              }
+            }
+          }
+        }
+        const tmp = frontier;
+        frontier = nextFrontier;
+        nextFrontier = tmp;
+        frontierLen = nextLen;
+      }
+    }
   }
 
-  return { resultPixels, outlineOnlyPixels, outlineMask };
+  // --- INSIDE OUTLINE (Multi-Source Inward Erosion BFS) ---
+  // Original semantics: foreground pixel (x,y) erodes at step s if any neighbor (x + dx, y + dy)
+  // is out-of-bounds or not in remaining foreground -> equivalently, once a pixel (ex, ey) is
+  // eroded at step s, its foreground neighbor (ex - dx, ey - dy) erodes at step s + 1!
+  if (options.placement === 'inside' || options.placement === 'both') {
+    const eroded = new Uint8Array(total);
+    let frontier = new Int32Array(Math.min(total, Math.max(1024, (fgMaxX - fgMinX + fgMaxY - fgMinY + 4) * 4)));
+    let frontierLen = 0;
+
+    const pushFrontier = (arr: Int32Array, len: number, val: number): [Int32Array, number] => {
+      if (len >= arr.length) {
+        const grown = new Int32Array(Math.min(total, arr.length * 2));
+        grown.set(arr);
+        arr = grown;
+      }
+      arr[len] = val;
+      return [arr, len + 1];
+    };
+
+    // Step 1: find initial interior border pixels adjacent to non-foreground or canvas edge
+    for (let y = fgMinY; y <= fgMaxY; y++) {
+      const rowOff = y * width;
+      for (let x = fgMinX; x <= fgMaxX; x++) {
+        const idx = rowOff + x;
+        if ((flags[idx] & 2) === 0) continue;
+
+        let isBorder = false;
+        for (let k = 0; k < numOffsets; k++) {
+          const nx = x + offX[k];
+          const ny = y + offY[k];
+          if (nx < 0 || nx >= width || ny < 0 || ny >= height) {
+            isBorder = true;
+            break;
+          }
+          if ((flags[ny * width + nx] & 2) === 0) {
+            isBorder = true;
+            break;
+          }
+        }
+
+        if (isBorder) {
+          eroded[idx] = 1;
+          paintOutlinePixel(idx, x, y);
+          if (thickness > 1) {
+            [frontier, frontierLen] = pushFrontier(frontier, frontierLen, idx);
+          }
+        }
+      }
+    }
+
+    // Steps 2..thickness: peel inward strictly along the eroded frontier
+    if (thickness > 1 && frontierLen > 0) {
+      let nextFrontier = new Int32Array(Math.max(1024, frontierLen * 2));
+      for (let step = 1; step < thickness && frontierLen > 0; step++) {
+        let nextLen = 0;
+        for (let i = 0; i < frontierLen; i++) {
+          const curIdx = frontier[i];
+          const cx = curIdx % width;
+          const cy = (curIdx / width) | 0;
+          for (let k = 0; k < numOffsets; k++) {
+            const nx = cx - offX[k];
+            const ny = cy - offY[k];
+            if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
+              const nIdx = ny * width + nx;
+              if ((flags[nIdx] & 2) !== 0 && eroded[nIdx] === 0) {
+                eroded[nIdx] = 1;
+                paintOutlinePixel(nIdx, nx, ny);
+                if (step + 1 < thickness) {
+                  [nextFrontier, nextLen] = pushFrontier(nextFrontier, nextLen, nIdx);
+                }
+              }
+            }
+          }
+        }
+        const tmp = frontier;
+        frontier = nextFrontier;
+        nextFrontier = tmp;
+        frontierLen = nextLen;
+      }
+    }
+  }
+
+  const dirtyRect =
+    dirtyMaxX >= dirtyMinX && dirtyMaxY >= dirtyMinY
+      ? { x: dirtyMinX, y: dirtyMinY, w: dirtyMaxX - dirtyMinX + 1, h: dirtyMaxY - dirtyMinY + 1 }
+      : null;
+
+  return { resultPixels, outlineOnlyPixels, outlineMask, dirtyRect };
 };
 
 /**
@@ -380,6 +465,7 @@ export const applyOutlineEffect = (
     : [activeFrameIndex];
 
   let expandedSelection: SelectionMask | null = selection ? selection.clone() : null;
+  const outputMode: OutlineOutputMode = options.targetLayer === 'new' ? 'outline-only' : 'combined';
 
   const newFrames: Frame[] = frames.map((frame, fIdx) => {
     if (!framesToProcess.includes(fIdx)) {
@@ -397,7 +483,8 @@ export const applyOutlineEffect = (
       options,
       colorMode,
       palette,
-      selection
+      selection,
+      outputMode
     );
 
     if (expandedSelection && outlineMask && outlineMask.size > 0) {

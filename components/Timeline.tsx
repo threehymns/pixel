@@ -24,6 +24,7 @@ import {
   ChevronsLeftRight,
 } from './Icons';
 import { getLayerParentMap, isLayerVisible } from '../utils';
+import { getPendingLayerBitmap } from '../utils/layerBitmapCache';
 import { Tooltip, TooltipTrigger, TooltipContent } from './ui/tooltip';
 import { Popover, PopoverContent } from './ui/popover';
 import { Button, IconButton } from './ui/button';
@@ -229,7 +230,8 @@ const calculateColumns = (
 const celContentCache = new WeakMap<PixelGrid, boolean>();
 
 const hasCelContent = (pixels: PixelGrid | undefined): boolean => {
-  if (!pixels || pixels.length === 0) return false;
+  if (!pixels) return false;
+  if (pixels.length === 0) return getPendingLayerBitmap(pixels) !== null;
   const cached = celContentCache.get(pixels);
   if (cached !== undefined) return cached;
   let found = false;

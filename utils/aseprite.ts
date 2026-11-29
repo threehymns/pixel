@@ -19,6 +19,42 @@ import {
   rgbToHex,
 } from './pixelBuffer';
 
+const NATIVE_INFLATE_MIN_RAW_BYTES = 262_144; // 256 KB
+
+async function inflateWithDecompressionStream(data: Uint8Array): Promise<Uint8Array | null> {
+  if (typeof DecompressionStream === 'undefined') return null;
+  try {
+    const ds = new DecompressionStream('deflate');
+    const writer = ds.writable.getWriter();
+    const writePromise = writer.write(data as BufferSource).then(() => writer.close());
+    writePromise.catch(() => {});
+
+    const reader = ds.readable.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalLen = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        totalLen += value.byteLength;
+      }
+    }
+    await writePromise;
+
+    if (chunks.length === 1) return chunks[0];
+    const out = new Uint8Array(totalLen);
+    let offset = 0;
+    for (let i = 0; i < chunks.length; i++) {
+      out.set(chunks[i], offset);
+      offset += chunks[i].byteLength;
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
 // --- Aseprite Blend Mode Mapping ---
 const ASEPRITE_BLEND_MODES: Record<number, LayerBlendMode> = {
   0: 'normal',
@@ -700,13 +736,12 @@ export async function parseAseprite(buffer: ArrayBuffer, filename = 'imported'):
           const targetLayerId = layerIdMap[effectiveLayerIdx] || layerIdMap[layerIdx];
 
           if (targetLayerId) {
-            if (!frameLayerData[frameIdx][targetLayerId]) {
-              frameLayerData[frameIdx][targetLayerId] = createPixelGrid(width * height);
-            }
-            const grid = frameLayerData[frameIdx][targetLayerId];
-
             if (celType === 1) {
               // Linked Cel
+              if (!frameLayerData[frameIdx][targetLayerId]) {
+                frameLayerData[frameIdx][targetLayerId] = createPixelGrid(width * height);
+              }
+              const grid = frameLayerData[frameIdx][targetLayerId];
               const linkFramePos = reader.readWord();
               const sourceLayerId = layerIdMap[layerIdx] || targetLayerId;
               if (linkFramePos < frameIdx && frameLayerData[linkFramePos][sourceLayerId]) {
@@ -717,23 +752,100 @@ export async function parseAseprite(buffer: ArrayBuffer, filename = 'imported'):
               // Compressed Image (Type 2) or Raw (Type 0)
               const celW = reader.readWord();
               const celH = reader.readWord();
+              const bpp = colorDepth === 32 ? 4 : (colorDepth === 16 ? 2 : 1);
+              const expectedRawBytes = celW * celH * bpp;
 
               let uncompressedData: Uint8Array;
               if (celType === 2) {
                 const remainingChunkBytes = chunkDataEnd - reader.offset;
                 const compressedBytes = reader.readBytes(remainingChunkBytes);
                 try {
-                  uncompressedData = inflate(compressedBytes);
+                  let nativeInflated: Uint8Array | null = null;
+                  if (expectedRawBytes >= NATIVE_INFLATE_MIN_RAW_BYTES) {
+                    nativeInflated = await inflateWithDecompressionStream(compressedBytes);
+                  }
+                  uncompressedData = nativeInflated ?? inflate(compressedBytes);
                 } catch (e) {
                   console.warn("Failed to inflate cel data", e);
                   uncompressedData = new Uint8Array(0);
                 }
               } else {
-                const bpp = colorDepth === 32 ? 4 : (colorDepth === 16 ? 2 : 1);
-                uncompressedData = reader.readBytes(celW * celH * bpp);
+                uncompressedData = reader.readBytes(expectedRawBytes);
               }
 
-              if (uncompressedData.length > 0) {
+              const existingGrid = frameLayerData[frameIdx][targetLayerId];
+              const totalPixels = width * height;
+
+              if (
+                uncompressedData.length > 0 &&
+                colorDepth === 32 &&
+                celOpacity === 255 &&
+                isLittleEndian
+              ) {
+                // Zero-copy adoption for full-bleed 32-bit RGBA cels (avoids extra 33 MB allocation & copy on 4K)
+                if (
+                  !existingGrid &&
+                  xPos === 0 &&
+                  yPos === 0 &&
+                  celW === width &&
+                  celH === height &&
+                  uncompressedData.byteOffset === 0 &&
+                  uncompressedData.byteLength === totalPixels * 4 &&
+                  uncompressedData.buffer.byteLength === totalPixels * 4
+                ) {
+                  const adopted = new Uint32Array(uncompressedData.buffer);
+                  for (let i = 0; i < totalPixels; i++) {
+                    if ((adopted[i] >>> 24) === 0) {
+                      adopted[i] = 0;
+                    }
+                  }
+                  frameLayerData[frameIdx][targetLayerId] = adopted;
+                } else {
+                  const grid = existingGrid ?? (frameLayerData[frameIdx][targetLayerId] = createPixelGrid(totalPixels));
+                  const startCx = Math.max(0, -xPos);
+                  const endCx = Math.min(celW, width - xPos);
+                  const startCy = Math.max(0, -yPos);
+                  const endCy = Math.min(celH, height - yPos);
+                  const copyW = endCx - startCx;
+
+                  if (copyW > 0 && endCy > startCy) {
+                    const pixelCount = Math.min(celW * celH, uncompressedData.byteLength >>> 2);
+                    const alignedBytes =
+                      (uncompressedData.byteOffset & 3) === 0
+                        ? uncompressedData
+                        : uncompressedData.slice();
+                    const src32 = new Uint32Array(alignedBytes.buffer, alignedBytes.byteOffset, pixelCount);
+
+                    if (!existingGrid) {
+                      // Fresh empty grid: fast row-wise typed-array copy + zero-alpha scrub
+                      for (let cy = startCy; cy < endCy; cy++) {
+                        const srcStart = cy * celW + startCx;
+                        const dstStart = (yPos + cy) * width + (xPos + startCx);
+                        grid.set(src32.subarray(srcStart, srcStart + copyW), dstStart);
+                        const dstEnd = dstStart + copyW;
+                        for (let i = dstStart; i < dstEnd; i++) {
+                          if ((grid[i] >>> 24) === 0) {
+                            grid[i] = 0;
+                          }
+                        }
+                      }
+                    } else {
+                      // Preserve existing pixels when cel alpha is 0
+                      for (let cy = startCy; cy < endCy; cy++) {
+                        const srcRow = cy * celW + startCx;
+                        const dstRow = (yPos + cy) * width + (xPos + startCx);
+                        for (let cx = 0; cx < copyW; cx++) {
+                          const val = src32[srcRow + cx];
+                          if ((val >>> 24) !== 0) {
+                            grid[dstRow + cx] = val;
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              } else if (uncompressedData.length > 0) {
+                const grid = existingGrid ?? (frameLayerData[frameIdx][targetLayerId] = createPixelGrid(totalPixels));
                 const currentLayer = layers[layerIdx];
                 const isBg = Boolean(currentLayer?.isBackground);
                 let pixelOffset = 0;
@@ -777,12 +889,18 @@ export async function parseAseprite(buffer: ArrayBuffer, filename = 'imported'):
                         }
                       }
                     } else {
-                      pixelOffset += (colorDepth === 32 ? 4 : (colorDepth === 16 ? 2 : 1));
+                      pixelOffset += bpp;
                     }
                   }
                 }
+              } else if (!existingGrid) {
+                frameLayerData[frameIdx][targetLayerId] = createPixelGrid(totalPixels);
               }
             } else if (celType === 3) {
+              if (!frameLayerData[frameIdx][targetLayerId]) {
+                frameLayerData[frameIdx][targetLayerId] = createPixelGrid(width * height);
+              }
+              const grid = frameLayerData[frameIdx][targetLayerId];
               // Compressed Tilemap
               const mapWidthInTiles = reader.readWord();
               const mapHeightInTiles = reader.readWord();

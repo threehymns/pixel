@@ -70,6 +70,7 @@ SliderThumb.displayName = "SliderThumb";
 export const CustomSlider: React.FC<{
   value: number;
   onValueChange: (val: number) => void;
+  onValueCommit?: (val: number) => void;
   min?: number;
   max?: number;
   step?: number;
@@ -79,6 +80,7 @@ export const CustomSlider: React.FC<{
 }> = ({
   value,
   onValueChange,
+  onValueCommit,
   min = 0,
   max = 100,
   step = 1,
@@ -89,6 +91,11 @@ export const CustomSlider: React.FC<{
   <Slider<number>
     value={value}
     onValueChange={(val) => onValueChange(Array.isArray(val) ? val[0] : val)}
+    onValueCommit={
+      onValueCommit
+        ? (val) => onValueCommit(Array.isArray(val) ? val[0] : val)
+        : undefined
+    }
     min={min}
     max={max}
     step={step}

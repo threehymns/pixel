@@ -1,6 +1,6 @@
-import { GifWriter } from 'omggif';
 import { ProjectState } from '../types';
 import { renderFrameToCanvas } from '../utils';
+import { encodeGifAsync } from './asepriteWorkerClient';
 
 export interface ExportPngOptions {
   state: ProjectState;
@@ -28,6 +28,24 @@ export interface ExportGifOptions {
   onProgress?: (percent: number) => void;
 }
 
+export const MAX_EXPORT_EDGE = 16_384;
+export const MAX_EXPORT_TOTAL_PIXELS = 67_108_864; // 64 MP safety ceiling (~256 MB RGBA)
+
+export const computeMaxSafeExportScale = (
+  width: number,
+  height: number,
+  cols: number = 1,
+  rows: number = 1,
+  maxAllowedScale: number = 32
+): number => {
+  const baseW = Math.max(1, width * Math.max(1, cols));
+  const baseH = Math.max(1, height * Math.max(1, rows));
+  const byEdgeW = Math.floor(MAX_EXPORT_EDGE / baseW);
+  const byEdgeH = Math.floor(MAX_EXPORT_EDGE / baseH);
+  const byArea = Math.floor(Math.sqrt(MAX_EXPORT_TOTAL_PIXELS / (baseW * baseH)));
+  return Math.max(1, Math.min(maxAllowedScale, byEdgeW, byEdgeH, byArea));
+};
+
 export const renderScaledFrameCanvas = (
   state: ProjectState,
   frameIndex: number,
@@ -35,6 +53,13 @@ export const renderScaledFrameCanvas = (
   backgroundColor?: string | null
 ): HTMLCanvasElement => {
   const rawCanvas = renderFrameToCanvas(state, frameIndex);
+  const hasSolidBg = Boolean(backgroundColor && backgroundColor !== 'transparent');
+
+  // Avoid allocating and blitting a duplicate 4K canvas at 1x with transparent background
+  if (scale === 1 && !hasSolidBg) {
+    return rawCanvas;
+  }
+
   const targetW = state.width * scale;
   const targetH = state.height * scale;
 
@@ -46,19 +71,21 @@ export const renderScaledFrameCanvas = (
 
   ctx.imageSmoothingEnabled = false;
 
-  if (backgroundColor && backgroundColor !== 'transparent') {
+  if (hasSolidBg && backgroundColor) {
     ctx.fillStyle = backgroundColor;
     ctx.fillRect(0, 0, targetW, targetH);
   }
 
   ctx.drawImage(rawCanvas, 0, 0, state.width, state.height, 0, 0, targetW, targetH);
+  rawCanvas.width = 0;
+  rawCanvas.height = 0;
   return canvas;
 };
 
 export const renderCustomSpriteSheetCanvas = (options: ExportSpriteSheetOptions): HTMLCanvasElement => {
   const { state, scale = 1, columns, frameIndices, backgroundColor } = options;
-  const targetFrames = frameIndices && frameIndices.length > 0 
-    ? frameIndices 
+  const targetFrames = frameIndices && frameIndices.length > 0
+    ? frameIndices
     : state.frames.map((_, i) => i);
 
   const cols = columns && columns > 0 ? columns : targetFrames.length;
@@ -89,122 +116,11 @@ export const renderCustomSpriteSheetCanvas = (options: ExportSpriteSheetOptions)
       0, 0, state.width, state.height,
       col * frameW, row * frameH, frameW, frameH
     );
+    rawFrameCanvas.width = 0;
+    rawFrameCanvas.height = 0;
   });
 
   return canvas;
-};
-
-interface PaletteResult {
-  indexedPixels: Uint8Array;
-  palette: number[];
-  transparentIndex: number;
-}
-
-const processImageDataToPalette = (
-  imgData: Uint8ClampedArray,
-  totalPixels: number,
-  allowTransparency: boolean
-): PaletteResult => {
-  let hasTransparent = false;
-  const colorFrequency = new Map<number, number>();
-
-  // Scan image data for colors & transparency
-  for (let i = 0; i < totalPixels; i++) {
-    const idx = i * 4;
-    const a = imgData[idx + 3];
-    if (a < 128 && allowTransparency) {
-      hasTransparent = true;
-    } else {
-      const r = imgData[idx];
-      const g = imgData[idx + 1];
-      const b = imgData[idx + 2];
-      const rgb = (r << 16) | (g << 8) | b;
-      colorFrequency.set(rgb, (colorFrequency.get(rgb) || 0) + 1);
-    }
-  }
-
-  const transparentIndex = hasTransparent ? 0 : -1;
-  const maxOpaqueColors = hasTransparent ? 255 : 256;
-
-  const sortedColors = Array.from(colorFrequency.entries())
-    .sort((a, b) => b[1] - a[1])
-    .map(entry => entry[0]);
-
-  const palette: number[] = [];
-  if (hasTransparent) {
-    palette.push(0x000000); // Index 0 reserved for transparency
-  }
-
-  const paletteColorMap = new Map<number, number>();
-
-  if (sortedColors.length <= maxOpaqueColors) {
-    // Fits completely in palette
-    sortedColors.forEach(rgb => {
-      const pIdx = palette.length;
-      palette.push(rgb);
-      paletteColorMap.set(rgb, pIdx);
-    });
-  } else {
-    // Exceeds max palette size: take top colors and quantify rest
-    const topColors = sortedColors.slice(0, maxOpaqueColors);
-    topColors.forEach(rgb => {
-      const pIdx = palette.length;
-      palette.push(rgb);
-      paletteColorMap.set(rgb, pIdx);
-    });
-  }
-
-  // Ensure palette has at least 2 colors for omggif
-  while (palette.length < 2) {
-    palette.push(0x000000);
-  }
-
-  const indexedPixels = new Uint8Array(totalPixels);
-
-  // Helper for nearest color lookup if quantized
-  const findNearestPaletteIndex = (rgb: number): number => {
-    const r = (rgb >> 16) & 0xff;
-    const g = (rgb >> 8) & 0xff;
-    const b = rgb & 0xff;
-
-    let minDist = Infinity;
-    let bestIdx = hasTransparent ? 1 : 0;
-
-    const startIdx = hasTransparent ? 1 : 0;
-    for (let p = startIdx; p < palette.length; p++) {
-      const pr = (palette[p] >> 16) & 0xff;
-      const pg = (palette[p] >> 8) & 0xff;
-      const pb = palette[p] & 0xff;
-      const dist = (r - pr) ** 2 + (g - pg) ** 2 + (b - pb) ** 2;
-      if (dist < minDist) {
-        minDist = dist;
-        bestIdx = p;
-      }
-    }
-    return bestIdx;
-  };
-
-  for (let i = 0; i < totalPixels; i++) {
-    const idx = i * 4;
-    const a = imgData[idx + 3];
-    if (a < 128 && allowTransparency) {
-      indexedPixels[i] = transparentIndex;
-    } else {
-      const r = imgData[idx];
-      const g = imgData[idx + 1];
-      const b = imgData[idx + 2];
-      const rgb = (r << 16) | (g << 8) | b;
-
-      let pIdx = paletteColorMap.get(rgb);
-      if (pIdx === undefined) {
-        pIdx = findNearestPaletteIndex(rgb);
-        paletteColorMap.set(rgb, pIdx);
-      }
-      indexedPixels[i] = pIdx;
-    }
-  }
-
-  return { indexedPixels, palette, transparentIndex };
 };
 
 export const generateGifBlob = async (options: ExportGifOptions): Promise<Blob> => {
@@ -216,7 +132,7 @@ export const generateGifBlob = async (options: ExportGifOptions): Promise<Blob> 
     frameIndices,
     backgroundColor,
     transparent = true,
-    onProgress
+    onProgress,
   } = options;
 
   const targetFrames = frameIndices && frameIndices.length > 0
@@ -225,67 +141,68 @@ export const generateGifBlob = async (options: ExportGifOptions): Promise<Blob> 
 
   const width = state.width * scale;
   const height = state.height * scale;
-  const totalPixels = width * height;
-
-  // Centiseconds delay for frame (10 FPS = 10 centiseconds)
   const delayCentiseconds = Math.max(1, Math.round(100 / Math.max(1, fps)));
-
-  // Allocate buffer for GIF encoder
-  const maxBufferSize = width * height * targetFrames.length * 5 + 2048;
-  const buffer = new Uint8Array(maxBufferSize);
-  const writer = new GifWriter(buffer, width, height, { loop });
+  const allowTransparency = transparent && (!backgroundColor || backgroundColor === 'transparent');
 
   const scaledCanvas = document.createElement('canvas');
   scaledCanvas.width = width;
   scaledCanvas.height = height;
   const ctx = scaledCanvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) {
-    return new Blob([buffer.subarray(0, writer.end())], { type: 'image/gif' });
+    throw new Error('Unable to create 2D canvas context for GIF export');
   }
   ctx.imageSmoothingEnabled = false;
 
-  for (let f = 0; f < targetFrames.length; f++) {
-    const frameIdx = targetFrames[f];
-    const frame = state.frames[frameIdx];
-    const rawCanvas = renderFrameToCanvas(state, frameIdx);
+  const workerFrames: Array<{ rgba: Uint8Array; delayCentiseconds: number }> = [];
 
-    ctx.clearRect(0, 0, width, height);
+  try {
+    for (let f = 0; f < targetFrames.length; f++) {
+      const frameIdx = targetFrames[f];
+      const frame = state.frames[frameIdx];
+      const rawCanvas = renderFrameToCanvas(state, frameIdx);
 
-    if (backgroundColor && backgroundColor !== 'transparent') {
-      ctx.fillStyle = backgroundColor;
-      ctx.fillRect(0, 0, width, height);
+      ctx.clearRect(0, 0, width, height);
+      if (backgroundColor && backgroundColor !== 'transparent') {
+        ctx.fillStyle = backgroundColor;
+        ctx.fillRect(0, 0, width, height);
+      }
+      ctx.drawImage(rawCanvas, 0, 0, state.width, state.height, 0, 0, width, height);
+      rawCanvas.width = 0;
+      rawCanvas.height = 0;
+
+      const imgData = ctx.getImageData(0, 0, width, height).data;
+      const rgbaBytes = new Uint8Array(imgData.buffer, imgData.byteOffset, imgData.byteLength);
+
+      const frameDelayCentiseconds = frame?.duration
+        ? Math.max(1, Math.round(frame.duration / 10))
+        : delayCentiseconds;
+
+      workerFrames.push({
+        rgba: rgbaBytes,
+        delayCentiseconds: frameDelayCentiseconds,
+      });
+
+      if (onProgress) {
+        // First 20% represents frame rasterization; remaining 80% is worker quantization + LZW
+        onProgress(Math.round(((f + 1) / targetFrames.length) * 20));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
     }
-
-    ctx.drawImage(rawCanvas, 0, 0, state.width, state.height, 0, 0, width, height);
-
-    const imgData = ctx.getImageData(0, 0, width, height).data;
-
-    const { indexedPixels, palette, transparentIndex } = processImageDataToPalette(
-      imgData,
-      totalPixels,
-      transparent && (!backgroundColor || backgroundColor === 'transparent')
-    );
-
-    const frameDelayCentiseconds = frame?.duration 
-      ? Math.max(1, Math.round(frame.duration / 10)) 
-      : delayCentiseconds;
-
-    writer.addFrame(0, 0, width, height, indexedPixels as unknown as number[], {
-      delay: frameDelayCentiseconds,
-      palette,
-      transparent: transparentIndex >= 0 ? transparentIndex : undefined,
-      disposal: 2
-    });
-
-    if (onProgress) {
-      onProgress(Math.round(((f + 1) / targetFrames.length) * 100));
-      await new Promise(resolve => setTimeout(resolve, 0));
-    }
+  } finally {
+    scaledCanvas.width = 0;
+    scaledCanvas.height = 0;
   }
 
-  const endPos = writer.end();
-  const gifBytes = buffer.subarray(0, endPos);
-  return new Blob([gifBytes], { type: 'image/gif' });
+  const gifBytes = await encodeGifAsync(
+    width,
+    height,
+    workerFrames,
+    loop,
+    allowTransparency,
+    onProgress ? (pct) => onProgress(20 + Math.round(pct * 0.8)) : undefined
+  );
+
+  return new Blob([gifBytes.buffer as ArrayBuffer], { type: 'image/gif' });
 };
 
 export const downloadBlob = (blob: Blob, filename: string) => {

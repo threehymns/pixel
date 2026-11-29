@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { ProjectState } from '../types';
 import {
+  computeMaxSafeExportScale,
   renderScaledFrameCanvas,
   renderCustomSpriteSheetCanvas,
   generateGifBlob,
@@ -8,6 +9,7 @@ import {
 } from '../utils/exportUtils';
 import { renderFrameToDownsampledCanvas } from '../utils';
 import { encodeAsepriteAsync } from '../utils/asepriteWorkerClient';
+import { ensureProjectHydrated } from '../utils/layerBitmapCache';
 import { ModalShell } from './ui/dialog';
 import { Input } from './ui/input';
 import { CustomSlider } from './ui/slider';
@@ -109,6 +111,21 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
     }
     return state.frames.map((_, i) => i);
   }, [frameRange, state.activeFrameIndex, state.selectedFrameIndices, state.frames]);
+
+  const maxSafeScale = useMemo(() => {
+    if (format === 'spritesheet') {
+      const cols = Math.max(1, columns > 0 ? columns : targetFrames.length);
+      const rows = Math.max(1, Math.ceil(targetFrames.length / cols));
+      return computeMaxSafeExportScale(state.width, state.height, cols, rows, 32);
+    }
+    return computeMaxSafeExportScale(state.width, state.height, 1, 1, 32);
+  }, [format, columns, targetFrames.length, state.width, state.height]);
+
+  useEffect(() => {
+    if (scale > maxSafeScale) {
+      setScale(maxSafeScale);
+    }
+  }, [scale, maxSafeScale]);
 
   useEffect(() => {
     if (!isOpen || format !== 'gif' || !isPlaying || targetFrames.length <= 1) return;
@@ -272,7 +289,8 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
         setIsExporting(false);
         onClose();
       } else if (format === 'aseprite') {
-        const aseBytes = await encodeAsepriteAsync(state);
+        const hydrated = ensureProjectHydrated(state);
+        const aseBytes = await encodeAsepriteAsync(hydrated);
         const blob = new Blob([aseBytes.buffer as ArrayBuffer], { type: 'image/x-aseprite' });
         const outName = `${cleanFilename}.aseprite`;
         downloadBlob(blob, outName);
@@ -364,28 +382,35 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
                   </span>
                 </div>
                 <div className="grid grid-cols-6 gap-1">
-                  {[1, 2, 4, 8, 16, 32].map((s) => (
-                    <button
-                      key={s}
-                      type="button"
-                      onClick={() => setScale(s)}
-                      className={cn(
-                        'h-7 rounded-md border font-mono text-[11px] font-medium transition-colors tabular-nums cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                        scale === s
-                          ? 'border-primary bg-primary text-primary-foreground'
-                          : 'border-border bg-card text-muted-foreground hover:border-border-strong hover:text-foreground'
-                      )}
-                    >
-                      {s}×
-                    </button>
-                  ))}
+                  {[1, 2, 4, 8, 16, 32].map((s) => {
+                    const isDisabled = s > maxSafeScale;
+                    return (
+                      <button
+                        key={s}
+                        type="button"
+                        disabled={isDisabled}
+                        onClick={() => setScale(s)}
+                        className={cn(
+                          'h-7 rounded-md border font-mono text-[11px] font-medium transition-colors tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                          isDisabled
+                            ? 'cursor-not-allowed border-border/50 bg-card/40 text-muted-foreground/40'
+                            : scale === s
+                              ? 'cursor-pointer border-primary bg-primary text-primary-foreground'
+                              : 'cursor-pointer border-border bg-card text-muted-foreground hover:border-border-strong hover:text-foreground'
+                        )}
+                      >
+                        {s}×
+                      </button>
+                    );
+                  })}
                 </div>
                 <CustomSlider
                   min={1}
-                  max={32}
+                  max={Math.max(1, maxSafeScale)}
                   step={1}
-                  value={scale}
-                  onValueChange={setScale}
+                  value={Math.min(scale, maxSafeScale)}
+                  disabled={maxSafeScale <= 1}
+                  onValueChange={(val) => setScale(Math.min(val, maxSafeScale))}
                   aria-label="Export scale"
                 />
               </div>

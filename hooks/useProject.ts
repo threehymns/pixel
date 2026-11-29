@@ -32,15 +32,25 @@ import {
   SelectionMask,
   releaseScratchRenderBuffers,
 } from '../utils';
-import { encodeAsepriteAsync } from '../utils/asepriteWorkerClient';
+import {
+  encodeAsepriteAsync,
+  convertFramesColorModeAsync,
+  applyOutlineEffectAsync,
+} from '../utils/asepriteWorkerClient';
+import {
+  createAliasedPixelGridView,
+  isPixelGridBufferShared,
+  markFramesBuffersShared,
+  markPixelGridDelta,
+} from '../utils/pixelBuffer';
 import {
   ensureProjectHydrated,
   resolveHydratedPixelGrid,
-  startBackgroundProjectHydration,
+  registerProjectHydrationCallback,
   releasePendingProjectBitmaps,
 } from '../utils/layerBitmapCache';
 import { saveRecentProject, getRecentProjects, loadRecentProjectState, clearAllRecents } from '../utils/storage';
-import { applyOutlineEffect, DEFAULT_OUTLINE_MATRIX } from '../utils/outline';
+import { DEFAULT_OUTLINE_MATRIX } from '../utils/outline';
 import { toast } from '../components/ui/toast';
 
 interface PersistedDocSignature {
@@ -329,115 +339,6 @@ async function loadAndNormalizeProjectFile(
   return newState;
 }
 
-function applyFloydSteinbergDither(
-  sourceGrid: PixelGrid,
-  targetGrid: PixelGrid,
-  width: number,
-  height: number,
-  sourcePalette: string[],
-  newPalette: string[]
-): void {
-  const errorBufferR = new Float32Array(width * height);
-  const errorBufferG = new Float32Array(width * height);
-  const errorBufferB = new Float32Array(width * height);
-
-  const offsets: readonly [number, number, number][] = [
-    [1, 0, 7 / 16],
-    [-1, 1, 3 / 16],
-    [0, 1, 5 / 16],
-    [1, 1, 1 / 16],
-  ];
-
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const i = getIndex(x, y, width);
-      const val = sourceGrid[i];
-      if (val === EMPTY_PIXEL) continue;
-
-      const rgb = pixelToRgb(val, sourcePalette);
-      if (!rgb) continue;
-
-      const curR = Math.max(0, Math.min(255, rgb[0] + errorBufferR[i]));
-      const curG = Math.max(0, Math.min(255, rgb[1] + errorBufferG[i]));
-      const curB = Math.max(0, Math.min(255, rgb[2] + errorBufferB[i]));
-
-      const paletteIndex = findNearestPaletteIndex(curR, curG, curB, newPalette);
-      targetGrid[i] = encodeIndexedPixel(paletteIndex);
-
-      const [pr, pg, pb] = hexToRgb(newPalette[paletteIndex]);
-      const errR = curR - pr;
-      const errG = curG - pg;
-      const errB = curB - pb;
-
-      for (let k = 0; k < offsets.length; k++) {
-        const [dx, dy, factor] = offsets[k];
-        const nx = x + dx;
-        const ny = y + dy;
-        if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
-          const ni = getIndex(nx, ny, width);
-          errorBufferR[ni] += errR * factor;
-          errorBufferG[ni] += errG * factor;
-          errorBufferB[ni] += errB * factor;
-        }
-      }
-    }
-  }
-}
-
-function convertFramesColorMode(
-  frames: Frame[],
-  width: number,
-  height: number,
-  targetMode: ColorMode,
-  palette: string[],
-  ditheringEnabled: boolean
-): Frame[] {
-  const totalPixels = width * height;
-  if (targetMode === 'indexed') {
-    if (palette.length === 0) return frames;
-    return frames.map(f => {
-      const newLayerData: Record<string, PixelGrid> = {};
-      Object.keys(f.layerData).forEach(lid => {
-        const sourceGrid = f.layerData[lid];
-        const targetGrid = createPixelGrid(totalPixels);
-        if (!ditheringEnabled) {
-          const len = Math.min(sourceGrid.length, totalPixels);
-          for (let i = 0; i < len; i++) {
-            const val = sourceGrid[i];
-            if (val === EMPTY_PIXEL) continue;
-            const rgb = pixelToRgb(val, palette);
-            if (!rgb) continue;
-            targetGrid[i] = encodeIndexedPixel(findNearestPaletteIndex(rgb[0], rgb[1], rgb[2], palette));
-          }
-        } else {
-          applyFloydSteinbergDither(sourceGrid, targetGrid, width, height, palette, palette);
-        }
-        newLayerData[lid] = targetGrid;
-      });
-      return { ...f, layerData: newLayerData };
-    });
-  }
-
-  // Indexed -> RGBA
-  const paletteUint32 = getPackedPalette255(palette);
-  const fallbackBlack = packRGBA(0, 0, 0, 255);
-  return frames.map(f => {
-    const newLayerData: Record<string, PixelGrid> = {};
-    Object.keys(f.layerData).forEach(lid => {
-      const src = f.layerData[lid];
-      const dst = createPixelGrid(src.length);
-      for (let i = 0; i < src.length; i++) {
-        const val = src[i];
-        if (val === EMPTY_PIXEL) continue;
-        const packed = pixelToPackedImageData(val, paletteUint32);
-        dst[i] = packed !== 0 ? packed : fallbackBlack;
-      }
-      newLayerData[lid] = dst;
-    });
-    return { ...f, layerData: newLayerData };
-  });
-}
-
 // --- Patch-Based History Helpers ---
 
 const MAX_HISTORY_ENTRIES = 50;
@@ -446,7 +347,8 @@ const MAX_HISTORY_BYTES = 512 * 1024 * 1024; // 512 MB cap to prevent OOM on 4K 
 function applyPixelHistoryPatch(
   baseState: ProjectState,
   patch: PixelHistoryPatch,
-  direction: 'before' | 'after'
+  direction: 'before' | 'after',
+  allowInPlace: boolean = false
 ): ProjectState {
   const frameIdx = patch.frameIndex;
   const targetFrame = baseState.frames[frameIdx];
@@ -458,10 +360,16 @@ function applyPixelHistoryPatch(
   for (let i = 0; i < patch.layers.length; i++) {
     const lp = patch.layers[i];
     const existing = resolveHydratedPixelGrid(nextLayerData[lp.layerId]);
-    const cloned = existing ? clonePixelGrid(existing) : createPixelGrid(totalPixels);
+    let nextGrid: PixelGrid;
+    if (allowInPlace && existing && !isPixelGridBufferShared(existing)) {
+      nextGrid = createAliasedPixelGridView(existing);
+    } else {
+      nextGrid = existing ? clonePixelGrid(existing) : createPixelGrid(totalPixels);
+    }
     const data = direction === 'before' ? lp.before : lp.after;
-    applyRectPatch(cloned, baseState.width, lp.x, lp.y, lp.w, lp.h, data);
-    nextLayerData[lp.layerId] = cloned;
+    applyRectPatch(nextGrid, baseState.width, lp.x, lp.y, lp.w, lp.h, data);
+    markPixelGridDelta(nextGrid, existing, { x: lp.x, y: lp.y, w: lp.w, h: lp.h });
+    nextLayerData[lp.layerId] = nextGrid;
   }
 
   const nextFrames = baseState.frames.slice();
@@ -547,7 +455,8 @@ function shiftHistoryBase(history: HistoryEntry[]): void {
   const oldBase = history.shift()!;
   const newBase = history[0];
   if (newBase.kind === 'pixel-patch' && newBase.patch && oldBase.state) {
-    const materialized = applyPixelHistoryPatch(oldBase.state, newBase.patch, 'after');
+    const materialized = applyPixelHistoryPatch(oldBase.state, newBase.patch, 'after', false);
+    markFramesBuffersShared(materialized.frames);
     history[0] = {
       kind: 'snapshot',
       state: materialized,
@@ -692,6 +601,7 @@ export function useProject() {
       };
       // Already stored in IndexedDB — skip redundant auto-save until edited
       persistedDocsRef.current.set(newProjectState.id, makeDocSignature(newProjectState));
+      markFramesBuffersShared(newProjectState.frames);
       
       setProjects(prev => [...prev, {
         data: newProjectState,
@@ -879,6 +789,7 @@ export function useProject() {
       if (newState.width * newState.height > 2_000_000) {
         persistedDocsRef.current.set(newState.id, makeDocSignature(newState));
       }
+      markFramesBuffersShared(newState.frames);
 
       setProjects(prev => [...prev, {
         data: newState,
@@ -888,9 +799,10 @@ export function useProject() {
       }]);
       setActiveProjectId(newState.id);
 
-      // If this large raster photo opened via instant ImageBitmap display, hydrate its CPU PixelGrid
-      // off the main thread in the worker and transparently swap references without dirtying history/autosave.
-      startBackgroundProjectHydration(newState, (frameIndex, layerId, placeholder, hydrated) => {
+      // Register lazy on-demand CPU hydration callback WITHOUT decoding the file a second time on open.
+      // The GPU ImageBitmap displays immediately; CPU PixelGrid extraction happens only when first edited/saved.
+      registerProjectHydrationCallback(newState, (frameIndex, layerId, placeholder, hydrated) => {
+        markFramesBuffersShared([{ layerData: { [layerId]: hydrated } }]);
         setProjects(prev => prev.map(p => {
           if (p.data.id !== newState.id) return p;
 
@@ -926,7 +838,7 @@ export function useProject() {
 
           if (!dataChanged && !historyChanged) return p;
 
-          // Keep persistedDocsRef in sync so background hydration never triggers a spurious autosave
+          // Keep persistedDocsRef in sync so on-demand hydration never triggers a spurious autosave
           if (dataChanged) {
             const prevPersisted = persistedDocsRef.current.get(newState.id);
             if (prevPersisted && isSameDocSignature(prevPersisted, makeDocSignature(p.data))) {
@@ -982,6 +894,7 @@ export function useProject() {
             timestamp: Date.now(),
           });
         } else {
+          markFramesBuffersShared(sanitizedState.frames);
           newHistory.push({
             kind: 'snapshot',
             state: sanitizedState,
@@ -1214,9 +1127,28 @@ export function useProject() {
 
             let nextData: ProjectState | null = null;
             if (prevEntry.kind === 'snapshot' && prevEntry.state) {
-              nextData = mergeUIState(ensureProjectHydrated(prevEntry.state), p.data);
+              const hydratedSnap = ensureProjectHydrated(prevEntry.state);
+              markFramesBuffersShared(hydratedSnap.frames);
+              // Attach dirty-rect lineage when undoing a pixel-patch back onto a snapshot so Canvas skips 33 MB upload
+              if (curEntry.kind === 'pixel-patch' && curEntry.patch) {
+                const fIdx = curEntry.patch.frameIndex;
+                const curFrame = p.data.frames[fIdx];
+                const snapFrame = hydratedSnap.frames[fIdx];
+                if (curFrame && snapFrame) {
+                  for (let i = 0; i < curEntry.patch.layers.length; i++) {
+                    const lp = curEntry.patch.layers[i];
+                    markPixelGridDelta(snapFrame.layerData[lp.layerId], curFrame.layerData[lp.layerId], {
+                      x: lp.x,
+                      y: lp.y,
+                      w: lp.w,
+                      h: lp.h,
+                    });
+                  }
+                }
+              }
+              nextData = mergeUIState(hydratedSnap, p.data);
             } else if (curEntry.kind === 'pixel-patch' && curEntry.patch) {
-              nextData = applyPixelHistoryPatch(p.data, curEntry.patch, 'before');
+              nextData = applyPixelHistoryPatch(p.data, curEntry.patch, 'before', true);
             } else {
               const materialized = materializeHistoryState(p.history, newIndex);
               if (materialized) {
@@ -1246,9 +1178,10 @@ export function useProject() {
 
             let nextData: ProjectState | null = null;
             if (nextEntry.kind === 'snapshot' && nextEntry.state) {
+              markFramesBuffersShared(nextEntry.state.frames);
               nextData = mergeUIState(nextEntry.state, p.data);
             } else if (nextEntry.kind === 'pixel-patch' && nextEntry.patch) {
-              nextData = applyPixelHistoryPatch(p.data, nextEntry.patch, 'after');
+              nextData = applyPixelHistoryPatch(p.data, nextEntry.patch, 'after', true);
             } else {
               const materialized = materializeHistoryState(p.history, newIndex);
               if (materialized) {
@@ -1278,11 +1211,12 @@ export function useProject() {
         let nextData: ProjectState | null = null;
         const targetEntry = p.history[index];
         if (targetEntry.kind === 'snapshot' && targetEntry.state) {
+          markFramesBuffersShared(targetEntry.state.frames);
           nextData = mergeUIState(targetEntry.state, p.data);
         } else if (index === p.historyIndex - 1 && p.history[p.historyIndex].kind === 'pixel-patch' && p.history[p.historyIndex].patch) {
-          nextData = applyPixelHistoryPatch(p.data, p.history[p.historyIndex].patch!, 'before');
+          nextData = applyPixelHistoryPatch(p.data, p.history[p.historyIndex].patch!, 'before', true);
         } else if (index === p.historyIndex + 1 && targetEntry.kind === 'pixel-patch' && targetEntry.patch) {
-          nextData = applyPixelHistoryPatch(p.data, targetEntry.patch, 'after');
+          nextData = applyPixelHistoryPatch(p.data, targetEntry.patch, 'after', true);
         } else {
           const materialized = materializeHistoryState(p.history, index);
           if (materialized) {
@@ -1319,21 +1253,25 @@ export function useProject() {
     const { activeProjectId, state: rawState } = latestRef.current;
     if (activeProjectId === 'home' || rawState.colorMode === mode) return;
     const state = ensureProjectHydrated(rawState);
-
     const newPalette = [...state.palette];
-    const newFrames = convertFramesColorMode(
+    const targetProjectId = state.id;
+
+    convertFramesColorModeAsync(
       state.frames,
       state.width,
       state.height,
       mode,
       newPalette,
       state.ditheringEnabled
-    );
-
-    updateState(
-        { ...state, colorMode: mode, palette: newPalette, frames: newFrames },
+    ).then((newFrames) => {
+      if (latestRef.current.activeProjectId !== targetProjectId) return;
+      updateState(
+        (cur) => ({ ...cur, colorMode: mode, palette: newPalette, frames: newFrames }),
         { action: `Switch to ${mode.toUpperCase()} mode${state.ditheringEnabled ? ' (Dithered)' : ''}` }
-    );
+      );
+    }).catch((err) => {
+      console.error('Color mode conversion failed:', err);
+    });
   };
 
   const addFrame = () => {
@@ -1474,8 +1412,67 @@ export function useProject() {
 
     const startPixelsArr = state.frames[startIdx].layerData[layerId];
     const endPixelsArr = state.frames[endIdx].layerData[layerId];
+    const totalPixels = width * height;
 
-    // 1. Collect all non-empty pixels from start and end frames
+    // Fast typed-array pixelwise crossfade for large images (>250K px, e.g. 4K photos)
+    // to prevent allocating 16M+ {x,y,r,g,b} JS objects and OOMing the browser tab.
+    if (totalPixels > 250_000) {
+      const palPacked = getPackedPalette255(palette);
+      const newFrames = [...state.frames];
+      for (let i = 1; i < selected.length - 1; i++) {
+        const currentFrameIdx = selected[i];
+        const t = i / (selected.length - 1);
+        const invT = 1 - t;
+        const framePixels = createPixelGrid(totalPixels);
+
+        for (let idx = 0; idx < totalPixels; idx++) {
+          const sRaw = startPixelsArr ? startPixelsArr[idx] : EMPTY_PIXEL;
+          const eRaw = endPixelsArr ? endPixelsArr[idx] : EMPTY_PIXEL;
+          if (sRaw === EMPTY_PIXEL && eRaw === EMPTY_PIXEL) continue;
+
+          const sP = sRaw === EMPTY_PIXEL ? 0 : pixelToPackedImageData(sRaw, palPacked);
+          const eP = eRaw === EMPTY_PIXEL ? 0 : pixelToPackedImageData(eRaw, palPacked);
+          const sa = (sP >>> 24) & 0xff;
+          const ea = (eP >>> 24) & 0xff;
+          const outA = Math.round(sa * invT + ea * t);
+          if (outA <= 0) continue;
+
+          let outR: number;
+          let outG: number;
+          let outB: number;
+          if (sa === 0) {
+            outR = eP & 0xff;
+            outG = (eP >>> 8) & 0xff;
+            outB = (eP >>> 16) & 0xff;
+          } else if (ea === 0) {
+            outR = sP & 0xff;
+            outG = (sP >>> 8) & 0xff;
+            outB = (sP >>> 16) & 0xff;
+          } else {
+            outR = Math.round((sP & 0xff) * invT + (eP & 0xff) * t);
+            outG = Math.round(((sP >>> 8) & 0xff) * invT + ((eP >>> 8) & 0xff) * t);
+            outB = Math.round(((sP >>> 16) & 0xff) * invT + ((eP >>> 16) & 0xff) * t);
+          }
+
+          framePixels[idx] =
+            state.colorMode === 'indexed' && palette.length > 0
+              ? encodeIndexedPixel(findNearestPaletteIndex(outR, outG, outB, palette))
+              : packRGBA(outR, outG, outB, outA);
+        }
+
+        newFrames[currentFrameIdx] = {
+          ...newFrames[currentFrameIdx],
+          layerData: {
+            ...newFrames[currentFrameIdx].layerData,
+            [layerId]: framePixels,
+          },
+        };
+      }
+      updateState({ ...state, frames: newFrames }, { action: 'Interpolate Frames' });
+      return;
+    }
+
+    // 1. Collect all non-empty pixels from start and end frames (pixel-art spatial morph)
     const startList: PixelPoint[] = [];
     if (startPixelsArr) {
       for (let i = 0; i < startPixelsArr.length; i++) {
@@ -2195,7 +2192,10 @@ export function useProject() {
                 maxX: box.x + box.w - 1,
                 maxY: box.y + box.h - 1,
               });
-              if (patch) layerPatches.push(patch);
+              if (patch) {
+                markPixelGridDelta(updatedPixels, basePixels, { x: patch.x, y: patch.y, w: patch.w, h: patch.h });
+                layerPatches.push(patch);
+              }
           });
           return { ...f, layerData: newLayerData };
       });
@@ -2278,7 +2278,10 @@ export function useProject() {
               }
               newLayerData[lId] = newPixels;
               const patch = buildLayerPatch(lId, oldPixels, newPixels, width, height, patchBounds);
-              if (patch) layerPatches.push(patch);
+              if (patch) {
+                markPixelGridDelta(newPixels, oldPixels, { x: patch.x, y: patch.y, w: patch.w, h: patch.h });
+                layerPatches.push(patch);
+              }
           });
           return { ...f, layerData: newLayerData };
       });
@@ -2307,7 +2310,8 @@ export function useProject() {
       const { activeProjectId, state: rawState } = latestRef.current;
       if (activeProjectId === 'home') return;
       const state = ensureProjectHydrated(rawState);
-      const { newState, actionSummary } = applyOutlineEffect(state, {
+      const targetProjectId = state.id;
+      applyOutlineEffectAsync(state, {
         placement: 'outside',
         matrix: DEFAULT_OUTLINE_MATRIX,
         thickness: 1,
@@ -2316,8 +2320,12 @@ export function useProject() {
         scope: state.selection && state.selection.size > 0 ? 'selection' : 'canvas',
         targetLayer: 'active',
         targetFrames: 'current'
+      }).then(({ newState, actionSummary }) => {
+        if (latestRef.current.activeProjectId !== targetProjectId) return;
+        updateState(newState, { action: actionSummary });
+      }).catch((err) => {
+        console.error('Outline generation failed:', err);
       });
-      updateState(newState, { action: actionSummary });
   };
 
   const strokeSelection = () => {
@@ -2355,7 +2363,10 @@ export function useProject() {
             maxX: box.x + box.w - 1,
             maxY: box.y + box.h - 1,
           });
-          if (patch) layerPatches.push(patch);
+          if (patch) {
+            markPixelGridDelta(newPixels, pixels, { x: patch.x, y: patch.y, w: patch.w, h: patch.h });
+            layerPatches.push(patch);
+          }
           return { ...f, layerData: newLayerData };
       });
 
@@ -2389,7 +2400,10 @@ export function useProject() {
               selection.forEach(idx => { layerPixels[idx] = EMPTY_PIXEL; });
               newLayerData[lId] = layerPixels;
               const patch = buildLayerPatch(lId, basePixels, layerPixels, width, height, bounds);
-              if (patch) layerPatches.push(patch);
+              if (patch) {
+                markPixelGridDelta(layerPixels, basePixels, { x: patch.x, y: patch.y, w: patch.w, h: patch.h });
+                layerPatches.push(patch);
+              }
           });
           return { ...f, layerData: newLayerData };
       });
@@ -2519,26 +2533,40 @@ export function useProject() {
     const { activeProjectId, state: rawState } = latestRef.current;
     if (activeProjectId === 'home') return;
     const nextColorMode = props.colorMode ?? rawState.colorMode;
-    const state = nextColorMode !== rawState.colorMode ? ensureProjectHydrated(rawState) : rawState;
-    const nextFrames = nextColorMode !== state.colorMode
-      ? convertFramesColorMode(
-          state.frames,
-          state.width,
-          state.height,
-          nextColorMode,
-          state.palette,
-          state.ditheringEnabled
-        )
-      : state.frames;
+    if (nextColorMode !== rawState.colorMode) {
+      const state = ensureProjectHydrated(rawState);
+      const targetProjectId = state.id;
+      convertFramesColorModeAsync(
+        state.frames,
+        state.width,
+        state.height,
+        nextColorMode,
+        state.palette,
+        state.ditheringEnabled
+      ).then((nextFrames) => {
+        if (latestRef.current.activeProjectId !== targetProjectId) return;
+        updateState((cur) => ({
+          ...cur,
+          title: props.title ?? cur.title,
+          pixelRatio: props.pixelRatio ?? cur.pixelRatio,
+          transparentIndex: props.transparentIndex ?? cur.transparentIndex,
+          colorMode: nextColorMode,
+          frames: nextFrames,
+          grid: props.grid ?? cur.grid,
+        }), { action: 'Update Sprite Properties' });
+      }).catch((err) => {
+        console.error('Color mode conversion failed:', err);
+      });
+      return;
+    }
 
     updateState({
-      ...state,
-      title: props.title ?? state.title,
-      pixelRatio: props.pixelRatio ?? state.pixelRatio,
-      transparentIndex: props.transparentIndex ?? state.transparentIndex,
+      ...rawState,
+      title: props.title ?? rawState.title,
+      pixelRatio: props.pixelRatio ?? rawState.pixelRatio,
+      transparentIndex: props.transparentIndex ?? rawState.transparentIndex,
       colorMode: nextColorMode,
-      frames: nextFrames,
-      grid: props.grid ?? state.grid,
+      grid: props.grid ?? rawState.grid,
     }, { action: 'Update Sprite Properties' });
   };
 
