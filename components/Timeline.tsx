@@ -25,6 +25,7 @@ import {
 } from './Icons';
 import { getLayerParentMap, isLayerVisible } from '../utils';
 import { getPendingLayerBitmap } from '../utils/layerBitmapCache';
+import { getPixelGridHasContent } from '../utils/pixelBuffer';
 import { Tooltip, TooltipTrigger, TooltipContent } from './ui/tooltip';
 import { Popover, PopoverContent } from './ui/popover';
 import { Button, IconButton } from './ui/button';
@@ -227,22 +228,10 @@ const calculateColumns = (
   return { columns, frameXMap, totalWidth: currentX };
 };
 
-const celContentCache = new WeakMap<PixelGrid, boolean>();
-
 const hasCelContent = (pixels: PixelGrid | undefined): boolean => {
   if (!pixels) return false;
   if (pixels.length === 0) return getPendingLayerBitmap(pixels) !== null;
-  const cached = celContentCache.get(pixels);
-  if (cached !== undefined) return cached;
-  let found = false;
-  for (let i = 0; i < pixels.length; i++) {
-    if (pixels[i] !== 0) {
-      found = true;
-      break;
-    }
-  }
-  celContentCache.set(pixels, found);
-  return found;
+  return getPixelGridHasContent(pixels);
 };
 
 const getTagDirectionIcon = (direction?: FrameTag['direction']) => {

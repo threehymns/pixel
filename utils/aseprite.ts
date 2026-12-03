@@ -737,16 +737,19 @@ export async function parseAseprite(buffer: ArrayBuffer, filename = 'imported'):
 
           if (targetLayerId) {
             if (celType === 1) {
-              // Linked Cel
-              if (!frameLayerData[frameIdx][targetLayerId]) {
-                frameLayerData[frameIdx][targetLayerId] = createPixelGrid(width * height);
-              }
-              const grid = frameLayerData[frameIdx][targetLayerId];
+              // Linked Cel: share the source PixelGrid directly via Copy-on-Write (0 bytes / 0 ms)
               const linkFramePos = reader.readWord();
               const sourceLayerId = layerIdMap[layerIdx] || targetLayerId;
-              if (linkFramePos < frameIdx && frameLayerData[linkFramePos][sourceLayerId]) {
-                const sourceGrid = frameLayerData[linkFramePos][sourceLayerId];
-                grid.set(sourceGrid.subarray(0, Math.min(grid.length, sourceGrid.length)));
+              const sourceGrid = linkFramePos < frameIdx ? frameLayerData[linkFramePos]?.[sourceLayerId] : undefined;
+              if (sourceGrid) {
+                if (!frameLayerData[frameIdx][targetLayerId]) {
+                  frameLayerData[frameIdx][targetLayerId] = sourceGrid;
+                } else {
+                  const grid = frameLayerData[frameIdx][targetLayerId];
+                  grid.set(sourceGrid.subarray(0, Math.min(grid.length, sourceGrid.length)));
+                }
+              } else if (!frameLayerData[frameIdx][targetLayerId]) {
+                frameLayerData[frameIdx][targetLayerId] = createPixelGrid(width * height);
               }
             } else if (celType === 2 || celType === 0) {
               // Compressed Image (Type 2) or Raw (Type 0)

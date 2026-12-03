@@ -38,15 +38,20 @@ import {
   applyOutlineEffectAsync,
 } from '../utils/asepriteWorkerClient';
 import {
+  buildLayerPatchFromRect,
   createAliasedPixelGridView,
+  extractRectPatch,
   isPixelGridBufferShared,
   markFramesBuffersShared,
+  markPixelGridContentFromPatch,
   markPixelGridDelta,
+  markPixelGridShared,
+  prepareCoWGrid,
 } from '../utils/pixelBuffer';
 import {
   ensureProjectHydrated,
   resolveHydratedPixelGrid,
-  registerProjectHydrationCallback,
+  scheduleBackgroundProjectHydration,
   releasePendingProjectBitmaps,
 } from '../utils/layerBitmapCache';
 import { saveRecentProject, getRecentProjects, loadRecentProjectState, clearAllRecents } from '../utils/storage';
@@ -368,6 +373,7 @@ function applyPixelHistoryPatch(
     }
     const data = direction === 'before' ? lp.before : lp.after;
     applyRectPatch(nextGrid, baseState.width, lp.x, lp.y, lp.w, lp.h, data);
+    markPixelGridContentFromPatch(nextGrid, existing, data);
     markPixelGridDelta(nextGrid, existing, { x: lp.x, y: lp.y, w: lp.w, h: lp.h });
     nextLayerData[lp.layerId] = nextGrid;
   }
@@ -557,6 +563,14 @@ export function useProject() {
   // Track the last persisted (or untouched-import) document snapshot per project ID
   // to avoid redundant auto-saves on open, tab switch, or clean close.
   const persistedDocsRef = useRef<Map<string, PersistedDocSignature>>(new Map());
+  const hydrationCancelsRef = useRef<Map<string, () => void>>(new Map());
+
+  useEffect(() => {
+    return () => {
+      hydrationCancelsRef.current.forEach((cancel) => cancel());
+      hydrationCancelsRef.current.clear();
+    };
+  }, []);
 
   const addToRecents = (project: ProjectState) => {
     const sig = makeDocSignature(project);
@@ -799,9 +813,10 @@ export function useProject() {
       }]);
       setActiveProjectId(newState.id);
 
-      // Register lazy on-demand CPU hydration callback WITHOUT decoding the file a second time on open.
-      // The GPU ImageBitmap displays immediately; CPU PixelGrid extraction happens only when first edited/saved.
-      registerProjectHydrationCallback(newState, (frameIndex, layerId, placeholder, hydrated) => {
+      // Register immediate sync-fallback callback AND schedule off-main-thread idle worker
+      // hydration (~250ms after open) so 4K photos display immediately via GPU ImageBitmap
+      // while avoiding a synchronous 150-400ms GPU->CPU readback freeze on the user's first click.
+      const cancelHydration = scheduleBackgroundProjectHydration(newState, (frameIndex, layerId, placeholder, hydrated) => {
         markFramesBuffersShared([{ layerData: { [layerId]: hydrated } }]);
         setProjects(prev => prev.map(p => {
           if (p.data.id !== newState.id) return p;
@@ -838,7 +853,7 @@ export function useProject() {
 
           if (!dataChanged && !historyChanged) return p;
 
-          // Keep persistedDocsRef in sync so on-demand hydration never triggers a spurious autosave
+          // Keep persistedDocsRef in sync so background/on-demand hydration never triggers a spurious autosave
           if (dataChanged) {
             const prevPersisted = persistedDocsRef.current.get(newState.id);
             if (prevPersisted && isSameDocSignature(prevPersisted, makeDocSignature(p.data))) {
@@ -853,6 +868,7 @@ export function useProject() {
           };
         }));
       });
+      hydrationCancelsRef.current.set(newState.id, cancelHydration);
 
       return true;
     } catch (e) {
@@ -1081,6 +1097,11 @@ export function useProject() {
         releasePendingProjectBitmaps(projToClose.data);
       }
     }
+    const cancelHydration = hydrationCancelsRef.current.get(id);
+    if (cancelHydration) {
+      cancelHydration();
+      hydrationCancelsRef.current.delete(id);
+    }
     persistedDocsRef.current.delete(id);
     releaseScratchRenderBuffers();
 
@@ -1296,7 +1317,11 @@ export function useProject() {
     const current = state.frames[state.activeFrameIndex];
     if (!current) return;
     const newData: Record<string, PixelGrid> = {};
-    Object.keys(current.layerData).forEach(key => newData[key] = clonePixelGrid(current.layerData[key]));
+    Object.keys(current.layerData).forEach(key => {
+      const src = current.layerData[key];
+      markPixelGridShared(src);
+      newData[key] = src;
+    });
     const newFrame: Frame = { id: `frame-${Date.now()}`, layerData: newData };
     const newFrames = [...state.frames]; newFrames.splice(state.activeFrameIndex + 1, 0, newFrame);
     updateState(
@@ -1326,7 +1351,11 @@ export function useProject() {
         const source = state.frames[idx];
         if (!source) return;
         const newData: Record<string, PixelGrid> = {};
-        Object.keys(source.layerData).forEach(key => newData[key] = clonePixelGrid(source.layerData[key]));
+        Object.keys(source.layerData).forEach(key => {
+          const src = source.layerData[key];
+          markPixelGridShared(src);
+          newData[key] = src;
+        });
         const newFrame: Frame = { id: `frame-${Date.now()}-${i}`, layerData: newData };
         newFrames.splice(offset + i, 0, newFrame);
         insertedIndices.push(offset + i);
@@ -1694,23 +1723,24 @@ export function useProject() {
      const newLayers = [...state.layers];
      newLayers.splice(layerIndex + 1, 0, newLayer); // Insert above
      
-     const newFrames = state.frames.map(f => {
-         const src = f.layerData[id];
-         if (!src) return f;
-         return {
-             ...f,
-             layerData: {
-                 ...f.layerData,
-                 [newId]: clonePixelGrid(src),
-             },
-         };
-     });
+      const newFrames = state.frames.map(f => {
+          const src = f.layerData[id];
+          if (!src) return f;
+          markPixelGridShared(src);
+          return {
+              ...f,
+              layerData: {
+                  ...f.layerData,
+                  [newId]: src,
+              },
+          };
+      });
 
-     updateState(
-         { ...state, layers: newLayers, frames: newFrames, activeLayerId: newId, selectedLayerIds: [newId] },
-         { action: 'Duplicate Layer' }
-     );
-  };
+      updateState(
+          { ...state, layers: newLayers, frames: newFrames, activeLayerId: newId, selectedLayerIds: [newId] },
+          { action: 'Duplicate Layer' }
+      );
+   };
 
   const duplicateSelectedLayers = () => {
     const { activeProjectId, state: rawState } = latestRef.current;
@@ -1723,7 +1753,7 @@ export function useProject() {
     const newFrames = state.frames.map(f => ({ ...f, layerData: { ...f.layerData } }));
     const duplicatedIds: string[] = [];
 
-    // Duplicate each selected layer
+    // Duplicate each selected layer via Copy-on-Write buffer sharing (0 bytes / 0 ms)
     selected.forEach((id, i) => {
         const layerIndex = newLayers.findIndex(l => l.id === id);
         const sourceLayer = newLayers[layerIndex];
@@ -1735,7 +1765,8 @@ export function useProject() {
         newFrames.forEach(f => {
             const src = f.layerData[id];
             if (src) {
-                f.layerData[newId] = clonePixelGrid(src);
+                markPixelGridShared(src);
+                f.layerData[newId] = src;
             }
         });
     });
@@ -2152,6 +2183,7 @@ export function useProject() {
       const box = selection 
           ? getSelectionBoundingBox(selection, width) 
           : { x: 0, y: 0, w: width, h: height };
+      if (box.w <= 0 || box.h <= 0) return;
 
       const layerPatches: PixelLayerPatch[] = [];
       const newFrames = frames.map((f, i) => {
@@ -2160,7 +2192,10 @@ export function useProject() {
           selectedLayerIds.forEach(lId => {
               const basePixels = f.layerData[lId];
               if (!basePixels) return;
-              const updatedPixels = clonePixelGrid(basePixels);
+              const { grid: updatedPixels, isInPlace } = prepareCoWGrid(basePixels, width * height);
+              const beforeRect = isInPlace
+                ? extractRectPatch(basePixels, width, box.x, box.y, box.w, box.h)
+                : null;
 
               if (selection) {
                   // Clear original selection pixels
@@ -2168,17 +2203,20 @@ export function useProject() {
               }
 
               for (let y = 0; y < box.h; y++) {
+                  const srcY = box.y + y;
+                  const destY = axis === 'v' ? box.y + box.h - 1 - y : srcY;
+                  const srcRowOff = srcY * width;
+                  const destRowOff = destY * width;
+                  const beforeRowOff = y * box.w;
                   for (let x = 0; x < box.w; x++) {
                       const srcX = box.x + x;
-                      const srcY = box.y + y;
                       const destX = axis === 'h' ? box.x + box.w - 1 - x : srcX;
-                      const destY = axis === 'v' ? box.y + box.h - 1 - y : srcY;
 
-                      const srcIdx = getIndex(srcX, srcY, width);
-                      const destIdx = getIndex(destX, destY, width);
+                      const srcIdx = srcRowOff + srcX;
+                      const destIdx = destRowOff + destX;
 
                       if (!selection || selection.has(srcIdx)) {
-                          const val = basePixels[srcIdx];
+                          const val = beforeRect ? beforeRect[beforeRowOff + x] : basePixels[srcIdx];
                           if (!selection || val !== EMPTY_PIXEL) {
                               updatedPixels[destIdx] = val;
                           }
@@ -2186,12 +2224,28 @@ export function useProject() {
                   }
               }
               newLayerData[lId] = updatedPixels;
-              const patch = buildLayerPatch(lId, basePixels, updatedPixels, width, height, {
-                minX: box.x,
-                minY: box.y,
-                maxX: box.x + box.w - 1,
-                maxY: box.y + box.h - 1,
-              });
+              let patch: PixelLayerPatch | null;
+              if (beforeRect) {
+                const afterRect = extractRectPatch(updatedPixels, width, box.x, box.y, box.w, box.h);
+                patch = buildLayerPatchFromRect(
+                  lId,
+                  box.x,
+                  box.y,
+                  box.w,
+                  box.h,
+                  beforeRect,
+                  afterRect,
+                  updatedPixels,
+                  basePixels
+                );
+              } else {
+                patch = buildLayerPatch(lId, basePixels, updatedPixels, width, height, {
+                  minX: box.x,
+                  minY: box.y,
+                  maxX: box.x + box.w - 1,
+                  maxY: box.y + box.h - 1,
+                });
+              }
               if (patch) {
                 markPixelGridDelta(updatedPixels, basePixels, { x: patch.x, y: patch.y, w: patch.w, h: patch.h });
                 layerPatches.push(patch);
@@ -2255,11 +2309,13 @@ export function useProject() {
       if (offsetX === 0 && offsetY === 0) return;
 
       const patchBounds = {
-        minX: Math.min(minX, targetX),
-        minY: Math.min(minY, targetY),
-        maxX: Math.max(maxX, targetX + contentW - 1),
-        maxY: Math.max(maxY, targetY + contentH - 1),
+        minX: Math.max(0, Math.min(minX, targetX)),
+        minY: Math.max(0, Math.min(minY, targetY)),
+        maxX: Math.min(width - 1, Math.max(maxX, targetX + contentW - 1)),
+        maxY: Math.min(height - 1, Math.max(maxY, targetY + contentH - 1)),
       };
+      const pbW = patchBounds.maxX - patchBounds.minX + 1;
+      const pbH = patchBounds.maxY - patchBounds.minY + 1;
       const layerPatches: PixelLayerPatch[] = [];
 
       const newFrames = frames.map((f, i) => {
@@ -2268,19 +2324,54 @@ export function useProject() {
           selectedLayerIds.forEach(lId => {
               const oldPixels = f.layerData[lId];
               if (!oldPixels) return;
-              const newPixels = createPixelGrid(width * height);
-              for (let y = minY; y <= maxY; y++) {
-                  const ny = y + offsetY;
-                  if (ny < 0 || ny >= height) continue;
-                  const srcOff = y * width + minX;
-                  const dstOff = ny * width + (minX + offsetX);
-                  newPixels.set(oldPixels.subarray(srcOff, srcOff + contentW), dstOff);
-              }
-              newLayerData[lId] = newPixels;
-              const patch = buildLayerPatch(lId, oldPixels, newPixels, width, height, patchBounds);
-              if (patch) {
-                markPixelGridDelta(newPixels, oldPixels, { x: patch.x, y: patch.y, w: patch.w, h: patch.h });
-                layerPatches.push(patch);
+              if (!isPixelGridBufferShared(oldPixels)) {
+                  const beforeRect = extractRectPatch(oldPixels, width, patchBounds.minX, patchBounds.minY, pbW, pbH);
+                  const newPixels = createAliasedPixelGridView(oldPixels);
+                  // Clear old content region (outside [minX..maxX, minY..maxY] is already empty)
+                  for (let y = minY; y <= maxY; y++) {
+                      const rowOff = y * width;
+                      newPixels.fill(EMPTY_PIXEL, rowOff + minX, rowOff + maxX + 1);
+                  }
+                  const srcXRel = minX - patchBounds.minX;
+                  for (let y = minY; y <= maxY; y++) {
+                      const ny = y + offsetY;
+                      if (ny < 0 || ny >= height) continue;
+                      const beforeRowOff = (y - patchBounds.minY) * pbW + srcXRel;
+                      const dstOff = ny * width + (minX + offsetX);
+                      newPixels.set(beforeRect.subarray(beforeRowOff, beforeRowOff + contentW), dstOff);
+                  }
+                  newLayerData[lId] = newPixels;
+                  const afterRect = extractRectPatch(newPixels, width, patchBounds.minX, patchBounds.minY, pbW, pbH);
+                  const patch = buildLayerPatchFromRect(
+                    lId,
+                    patchBounds.minX,
+                    patchBounds.minY,
+                    pbW,
+                    pbH,
+                    beforeRect,
+                    afterRect,
+                    newPixels,
+                    oldPixels
+                  );
+                  if (patch) {
+                    markPixelGridDelta(newPixels, oldPixels, { x: patch.x, y: patch.y, w: patch.w, h: patch.h });
+                    layerPatches.push(patch);
+                  }
+              } else {
+                  const newPixels = createPixelGrid(width * height);
+                  for (let y = minY; y <= maxY; y++) {
+                      const ny = y + offsetY;
+                      if (ny < 0 || ny >= height) continue;
+                      const srcOff = y * width + minX;
+                      const dstOff = ny * width + (minX + offsetX);
+                      newPixels.set(oldPixels.subarray(srcOff, srcOff + contentW), dstOff);
+                  }
+                  newLayerData[lId] = newPixels;
+                  const patch = buildLayerPatch(lId, oldPixels, newPixels, width, height, patchBounds);
+                  if (patch) {
+                    markPixelGridDelta(newPixels, oldPixels, { x: patch.x, y: patch.y, w: patch.w, h: patch.h });
+                    layerPatches.push(patch);
+                  }
               }
           });
           return { ...f, layerData: newLayerData };
@@ -2337,16 +2428,19 @@ export function useProject() {
 
       const strokeColor = resolveColorToPixel(primaryColor, colorMode, palette);
       const box = getSelectionBoundingBox(selection, width);
+      if (box.w <= 0 || box.h <= 0) return;
       const layerPatches: PixelLayerPatch[] = [];
 
       const newFrames = frames.map((f, i) => {
           if (i !== activeFrameIndex) return f;
           const newLayerData = { ...f.layerData };
-          const pixels = f.layerData[activeLayerId] || createPixelGrid(width * height);
-          const newPixels = clonePixelGrid(pixels);
+          const basePixels = f.layerData[activeLayerId];
+          const { grid: newPixels, isInPlace } = prepareCoWGrid(basePixels, width * height);
+          const beforeRect = isInPlace && basePixels
+            ? extractRectPatch(basePixels, width, box.x, box.y, box.w, box.h)
+            : null;
           
-          selection.forEach(idx => {
-              const { x, y } = getCoords(idx, width);
+          selection.forEachCoord((x, y, idx) => {
               const isEdge = x === 0 || x === width - 1 || y === 0 || y === height - 1 ||
                            !selection.has(y * width + (x - 1)) || 
                            !selection.has(y * width + (x + 1)) ||
@@ -2357,14 +2451,30 @@ export function useProject() {
               }
           });
           newLayerData[activeLayerId] = newPixels;
-          const patch = buildLayerPatch(activeLayerId, pixels, newPixels, width, height, {
-            minX: box.x,
-            minY: box.y,
-            maxX: box.x + box.w - 1,
-            maxY: box.y + box.h - 1,
-          });
+          let patch: PixelLayerPatch | null;
+          if (beforeRect) {
+            const afterRect = extractRectPatch(newPixels, width, box.x, box.y, box.w, box.h);
+            patch = buildLayerPatchFromRect(
+              activeLayerId,
+              box.x,
+              box.y,
+              box.w,
+              box.h,
+              beforeRect,
+              afterRect,
+              newPixels,
+              basePixels
+            );
+          } else {
+            patch = buildLayerPatch(activeLayerId, basePixels, newPixels, width, height, {
+              minX: box.x,
+              minY: box.y,
+              maxX: box.x + box.w - 1,
+              maxY: box.y + box.h - 1,
+            });
+          }
           if (patch) {
-            markPixelGridDelta(newPixels, pixels, { x: patch.x, y: patch.y, w: patch.w, h: patch.h });
+            markPixelGridDelta(newPixels, basePixels, { x: patch.x, y: patch.y, w: patch.w, h: patch.h });
             layerPatches.push(patch);
           }
           return { ...f, layerData: newLayerData };
@@ -2387,6 +2497,7 @@ export function useProject() {
       if (!selection || selection.size === 0) return;
 
       const box = getSelectionBoundingBox(selection, width);
+      if (box.w <= 0 || box.h <= 0) return;
       const bounds = { minX: box.x, minY: box.y, maxX: box.x + box.w - 1, maxY: box.y + box.h - 1 };
       const layerPatches: PixelLayerPatch[] = [];
 
@@ -2396,10 +2507,29 @@ export function useProject() {
           selectedLayerIds.forEach(lId => {
               const basePixels = f.layerData[lId];
               if (!basePixels) return;
-              const layerPixels = clonePixelGrid(basePixels);
+              const { grid: layerPixels, isInPlace } = prepareCoWGrid(basePixels, width * height);
+              const beforeRect = isInPlace
+                ? extractRectPatch(basePixels, width, box.x, box.y, box.w, box.h)
+                : null;
               selection.forEach(idx => { layerPixels[idx] = EMPTY_PIXEL; });
               newLayerData[lId] = layerPixels;
-              const patch = buildLayerPatch(lId, basePixels, layerPixels, width, height, bounds);
+              let patch: PixelLayerPatch | null;
+              if (beforeRect) {
+                const afterRect = extractRectPatch(layerPixels, width, box.x, box.y, box.w, box.h);
+                patch = buildLayerPatchFromRect(
+                  lId,
+                  box.x,
+                  box.y,
+                  box.w,
+                  box.h,
+                  beforeRect,
+                  afterRect,
+                  layerPixels,
+                  basePixels
+                );
+              } else {
+                patch = buildLayerPatch(lId, basePixels, layerPixels, width, height, bounds);
+              }
               if (patch) {
                 markPixelGridDelta(layerPixels, basePixels, { x: patch.x, y: patch.y, w: patch.w, h: patch.h });
                 layerPatches.push(patch);

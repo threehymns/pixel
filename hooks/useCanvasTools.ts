@@ -18,20 +18,24 @@ import {
   floodFillInPlace,
   bresenhamEllipse,
   forEachFilledEllipseSpan,
-  rotateSelectionPixels,
+  getRotatedSelectionBounds,
+  applyRotateSelectionInto,
   rotateSelectionMask,
   applyConvolution,
   hexToRgb,
   findNearestPaletteIndex,
-  scaleSelectionPixels,
+  applyScaleSelectionInto,
   scaleSelectionMask,
   isLayerVisible,
 } from '../utils';
 import {
+  buildLayerPatchFromRect,
   createAliasedPixelGridView,
   extractRectPatch,
   isPixelGridBufferShared,
+  markPixelGridContentFromPatch,
   markPixelGridDelta,
+  prepareCoWGrid,
 } from '../utils/pixelBuffer';
 import {
   resolveHydratedPixelGrid,
@@ -244,30 +248,83 @@ export function useCanvasTools(
       if (symmetry.y) variants.push({ x: x, y: height - 1 - y });
       if (symmetry.x && symmetry.y) variants.push({ x: width - 1 - x, y: height - 1 - y });
 
-      const workingGrid: PixelGrid = basePixels
-        ? clonePixelGrid(basePixels)
-        : createPixelGrid(width * height);
-      let anyChanged = false;
+      const fillBounds = { minX: width, minY: height, maxX: -1, maxY: -1 };
+      const canInPlaceSingle =
+        Boolean(basePixels && !isPixelGridBufferShared(basePixels)) &&
+        variants.length === 1 &&
+        inkType !== 'shading';
 
-      for (let vi = 0; vi < variants.length; vi++) {
-        const v = variants[vi];
-        if (inkType === 'shading') {
-          const startVal = workingGrid[getIndex(v.x, v.y, width)];
-          if (startVal === EMPTY_PIXEL) continue;
-          const nextVal = getShadedValue(startVal, !modifiers.ctrl);
-          if (nextVal === startVal) continue;
-          if (floodFillInPlace(workingGrid, v.x, v.y, nextVal, width, height, isContiguous, selection)) {
-            anyChanged = true;
-          }
-        } else {
-          if (floodFillInPlace(workingGrid, v.x, v.y, activeVal, width, height, isContiguous, selection)) {
-            anyChanged = true;
+      let workingGrid: PixelGrid;
+      let layerPatch: PixelLayerPatch | null = null;
+
+      if (canInPlaceSingle && basePixels) {
+        const startIdx = getIndex(x, y, width);
+        const origTargetVal = basePixels[startIdx];
+        const spans: number[] = [];
+        workingGrid = createAliasedPixelGridView(basePixels);
+        const changed = floodFillInPlace(
+          workingGrid,
+          x,
+          y,
+          activeVal,
+          width,
+          height,
+          isContiguous,
+          selection,
+          fillBounds,
+          spans
+        );
+        if (!changed || fillBounds.maxX < fillBounds.minX || fillBounds.maxY < fillBounds.minY) {
+          return;
+        }
+        const pw = fillBounds.maxX - fillBounds.minX + 1;
+        const ph = fillBounds.maxY - fillBounds.minY + 1;
+        const after = extractRectPatch(workingGrid, width, fillBounds.minX, fillBounds.minY, pw, ph);
+        const before = new Uint32Array(after);
+        for (let s = 0; s < spans.length; s += 3) {
+          const sy = spans[s] - fillBounds.minY;
+          const slx = spans[s + 1] - fillBounds.minX;
+          const srx = spans[s + 2] - fillBounds.minX;
+          const rowOff = sy * pw;
+          before.fill(origTargetVal, rowOff + slx, rowOff + srx + 1);
+        }
+        markPixelGridContentFromPatch(workingGrid, basePixels, after);
+        layerPatch = {
+          layerId: activeLayerId,
+          x: fillBounds.minX,
+          y: fillBounds.minY,
+          w: pw,
+          h: ph,
+          before,
+          after,
+        };
+      } else {
+        workingGrid = basePixels
+          ? clonePixelGrid(basePixels)
+          : createPixelGrid(width * height);
+        let anyChanged = false;
+
+        for (let vi = 0; vi < variants.length; vi++) {
+          const v = variants[vi];
+          if (inkType === 'shading') {
+            const startVal = workingGrid[getIndex(v.x, v.y, width)];
+            if (startVal === EMPTY_PIXEL) continue;
+            const nextVal = getShadedValue(startVal, !modifiers.ctrl);
+            if (nextVal === startVal) continue;
+            if (floodFillInPlace(workingGrid, v.x, v.y, nextVal, width, height, isContiguous, selection, fillBounds)) {
+              anyChanged = true;
+            }
+          } else {
+            if (floodFillInPlace(workingGrid, v.x, v.y, activeVal, width, height, isContiguous, selection, fillBounds)) {
+              anyChanged = true;
+            }
           }
         }
+
+        if (!anyChanged || fillBounds.maxX < fillBounds.minX || fillBounds.maxY < fillBounds.minY) return;
+        layerPatch = buildLayerPatch(activeLayerId, basePixels, workingGrid, width, height, fillBounds);
       }
 
-      if (!anyChanged) return;
-      const layerPatch = buildLayerPatch(activeLayerId, basePixels, workingGrid, width, height);
       if (!layerPatch) return;
       markPixelGridDelta(workingGrid, basePixels, {
         x: layerPatch.x,
@@ -786,7 +843,31 @@ export function useCanvasTools(
       if (!frame) return;
 
       const resolvedBase = basePixels ?? resolveHydratedPixelGrid(frame.layerData[targetLayerId]);
-      const workingGrid = resolvedBase ? clonePixelGrid(resolvedBase) : createPixelGrid(width * height);
+      const rawLeft = Math.min(pendingShape.originX, pendingShape.targetX);
+      const rawRight = Math.max(pendingShape.originX, pendingShape.targetX);
+      const rawTop = Math.min(pendingShape.originY, pendingShape.targetY);
+      const rawBottom = Math.max(pendingShape.originY, pendingShape.targetY);
+
+      let estMinX = Math.max(0, rawLeft);
+      let estMaxX = Math.min(width - 1, rawRight);
+      let estMinY = Math.max(0, rawTop);
+      let estMaxY = Math.min(height - 1, rawBottom);
+      if (symmetry.x) {
+        estMinX = Math.min(estMinX, Math.max(0, width - 1 - rawRight));
+        estMaxX = Math.max(estMaxX, Math.min(width - 1, width - 1 - rawLeft));
+      }
+      if (symmetry.y) {
+        estMinY = Math.min(estMinY, Math.max(0, height - 1 - rawBottom));
+        estMaxY = Math.max(estMaxY, Math.min(height - 1, height - 1 - rawTop));
+      }
+      if (estMaxX < estMinX || estMaxY < estMinY) return;
+
+      const { grid: workingGrid, isInPlace } = prepareCoWGrid(resolvedBase, width * height);
+      const estW = estMaxX - estMinX + 1;
+      const estH = estMaxY - estMinY + 1;
+      const beforeRect = isInPlace && resolvedBase
+        ? extractRectPatch(resolvedBase, width, estMinX, estMinY, estW, estH)
+        : null;
       const activeVal = resolvePixelValue(pendingShape.colorHex);
       const useShading = pendingShape.isShading;
       const moveForward = !pendingShape.ctrlKey;
@@ -837,12 +918,8 @@ export function useCanvasTools(
       };
 
       if (pendingShape.tool === 'filled-rect') {
-        const left = Math.min(pendingShape.originX, pendingShape.targetX);
-        const right = Math.max(pendingShape.originX, pendingShape.targetX);
-        const top = Math.min(pendingShape.originY, pendingShape.targetY);
-        const bottom = Math.max(pendingShape.originY, pendingShape.targetY);
-        for (let sy = top; sy <= bottom; sy++) {
-          fillSpanWithSymmetry(sy, left, right);
+        for (let sy = rawTop; sy <= rawBottom; sy++) {
+          fillSpanWithSymmetry(sy, rawLeft, rawRight);
         }
       } else {
         forEachFilledEllipseSpan(
@@ -856,7 +933,23 @@ export function useCanvasTools(
 
       if (dirtyMaxX < dirtyMinX || dirtyMaxY < dirtyMinY) return;
       const shapeBounds = { minX: dirtyMinX, minY: dirtyMinY, maxX: dirtyMaxX, maxY: dirtyMaxY };
-      const layerPatch = buildLayerPatch(targetLayerId, resolvedBase, workingGrid, width, height, shapeBounds);
+      let layerPatch: PixelLayerPatch | null;
+      if (beforeRect) {
+        const afterRect = extractRectPatch(workingGrid, width, estMinX, estMinY, estW, estH);
+        layerPatch = buildLayerPatchFromRect(
+          targetLayerId,
+          estMinX,
+          estMinY,
+          estW,
+          estH,
+          beforeRect,
+          afterRect,
+          workingGrid,
+          resolvedBase
+        );
+      } else {
+        layerPatch = buildLayerPatch(targetLayerId, resolvedBase, workingGrid, width, height, shapeBounds);
+      }
       if (!layerPatch) return;
       markPixelGridDelta(workingGrid, resolvedBase, {
         x: layerPatch.x,
@@ -921,6 +1014,7 @@ export function useCanvasTools(
                 before[(py - minY) * pw + (px - minX)] = origVal;
               }
             }
+            markPixelGridContentFromPatch(finalPixels, basePixels, after);
             layerPatch = { layerId: targetLayerId, x: minX, y: minY, w: pw, h: ph, before, after };
           }
         } else {
@@ -968,12 +1062,15 @@ export function useCanvasTools(
   const handleMovePixels = useCallback((selection: SelectionMask, offset: Position) => {
     const { activeFrameIndex, selectedLayerIds, frames, width, height } = stateRef.current;
     const oldBox = selection.size > 0 ? getSelectionBoundingBox(selection, width) : null;
-    const bounds = oldBox ? {
+    if (!oldBox || oldBox.w <= 0 || oldBox.h <= 0) return;
+    const bounds = {
       minX: Math.max(0, Math.min(oldBox.x, oldBox.x + offset.x)),
       minY: Math.max(0, Math.min(oldBox.y, oldBox.y + offset.y)),
       maxX: Math.min(width - 1, Math.max(oldBox.x + oldBox.w - 1, oldBox.x + oldBox.w - 1 + offset.x)),
       maxY: Math.min(height - 1, Math.max(oldBox.y + oldBox.h - 1, oldBox.y + oldBox.h - 1 + offset.y)),
-    } : undefined;
+    };
+    const bw = bounds.maxX - bounds.minX + 1;
+    const bh = bounds.maxY - bounds.minY + 1;
     const layerPatches: PixelLayerPatch[] = [];
     
     const newFrames = frames.map((f, i) => {
@@ -982,17 +1079,40 @@ export function useCanvasTools(
       selectedLayerIds.forEach(layerId => {
         const basePixels = resolveHydratedPixelGrid(f.layerData[layerId]);
         if (!basePixels) return;
-        const updatedPixels = clonePixelGrid(basePixels);
+        const { grid: updatedPixels, isInPlace } = prepareCoWGrid(basePixels, width * height);
+        const beforeRect = isInPlace && bw > 0 && bh > 0
+          ? extractRectPatch(basePixels, width, bounds.minX, bounds.minY, bw, bh)
+          : null;
+
         selection.forEach(idx => { updatedPixels[idx] = EMPTY_PIXEL; });
         selection.forEachCoord((x, y, idx) => {
           const nx = x + offset.x;
           const ny = y + offset.y;
           if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
-            updatedPixels[ny * width + nx] = basePixels[idx];
+            const val = beforeRect
+              ? beforeRect[(y - bounds.minY) * bw + (x - bounds.minX)]
+              : basePixels[idx];
+            updatedPixels[ny * width + nx] = val;
           }
         });
         newLayerData[layerId] = updatedPixels;
-        const patch = buildLayerPatch(layerId, basePixels, updatedPixels, width, height, bounds);
+        let patch: PixelLayerPatch | null;
+        if (beforeRect) {
+          const afterRect = extractRectPatch(updatedPixels, width, bounds.minX, bounds.minY, bw, bh);
+          patch = buildLayerPatchFromRect(
+            layerId,
+            bounds.minX,
+            bounds.minY,
+            bw,
+            bh,
+            beforeRect,
+            afterRect,
+            updatedPixels,
+            basePixels
+          );
+        } else {
+          patch = buildLayerPatch(layerId, basePixels, updatedPixels, width, height, bounds);
+        }
         if (patch) {
           markPixelGridDelta(updatedPixels, basePixels, { x: patch.x, y: patch.y, w: patch.w, h: patch.h });
           layerPatches.push(patch);
@@ -1021,6 +1141,18 @@ export function useCanvasTools(
 
   const handleRotatePixels = useCallback((selection: SelectionMask, angle: number, pivot: Position) => {
       const { activeFrameIndex, selectedLayerIds, frames, width, height, rotationAlgorithm } = stateRef.current;
+      const rotBounds = getRotatedSelectionBounds(selection, angle, pivot, width, height);
+      if (!rotBounds) return;
+      const { box: srcBox } = rotBounds;
+      const bounds = {
+        minX: Math.max(0, Math.min(srcBox.x, rotBounds.minX)),
+        minY: Math.max(0, Math.min(srcBox.y, rotBounds.minY)),
+        maxX: Math.min(width - 1, Math.max(srcBox.x + srcBox.w - 1, rotBounds.maxX)),
+        maxY: Math.min(height - 1, Math.max(srcBox.y + srcBox.h - 1, rotBounds.maxY)),
+      };
+      const bw = bounds.maxX - bounds.minX + 1;
+      const bh = bounds.maxY - bounds.minY + 1;
+
       const newSelection = rotateSelectionMask(selection, angle, pivot, width, height);
       const finalSelection = newSelection.size > 0 ? newSelection : null;
       const layerPatches: PixelLayerPatch[] = [];
@@ -1031,15 +1163,45 @@ export function useCanvasTools(
           selectedLayerIds.forEach(layerId => {
               const basePixels = resolveHydratedPixelGrid(f.layerData[layerId]);
               if (!basePixels) return;
-              const rotatedPixels = rotateSelectionPixels(selection, basePixels, angle, pivot, width, height, rotationAlgorithm);
-              const updatedPixels = clonePixelGrid(basePixels);
+              const { grid: updatedPixels, isInPlace } = prepareCoWGrid(basePixels, width * height);
+              const beforeRect = isInPlace && bw > 0 && bh > 0
+                ? extractRectPatch(basePixels, width, bounds.minX, bounds.minY, bw, bh)
+                : null;
+              const srcSnapshot = beforeRect
+                ? { x: bounds.minX, y: bounds.minY, w: bw, h: bh, data: beforeRect }
+                : null;
+
               selection.forEach(idx => { updatedPixels[idx] = EMPTY_PIXEL; });
-              for (let j = 0; j < rotatedPixels.length; j++) {
-                  const rv = rotatedPixels[j];
-                  if (rv !== EMPTY_PIXEL) updatedPixels[j] = rv;
-              }
+              applyRotateSelectionInto(
+                selection,
+                updatedPixels,
+                angle,
+                pivot,
+                width,
+                height,
+                rotationAlgorithm,
+                srcSnapshot,
+                beforeRect ? null : basePixels
+              );
+
               newLayerData[layerId] = updatedPixels;
-              const patch = buildLayerPatch(layerId, basePixels, updatedPixels, width, height);
+              let patch: PixelLayerPatch | null;
+              if (beforeRect) {
+                const afterRect = extractRectPatch(updatedPixels, width, bounds.minX, bounds.minY, bw, bh);
+                patch = buildLayerPatchFromRect(
+                  layerId,
+                  bounds.minX,
+                  bounds.minY,
+                  bw,
+                  bh,
+                  beforeRect,
+                  afterRect,
+                  updatedPixels,
+                  basePixels
+                );
+              } else {
+                patch = buildLayerPatch(layerId, basePixels, updatedPixels, width, height, bounds);
+              }
               if (patch) {
                 markPixelGridDelta(updatedPixels, basePixels, { x: patch.x, y: patch.y, w: patch.w, h: patch.h });
                 layerPatches.push(patch);
@@ -1072,6 +1234,8 @@ export function useCanvasTools(
       maxX: Math.min(width - 1, Math.ceil(Math.max(srcBox.x + srcBox.w, destBox.x + destBox.w))),
       maxY: Math.min(height - 1, Math.ceil(Math.max(srcBox.y + srcBox.h, destBox.y + destBox.h))),
     };
+    const bw = bounds.maxX - bounds.minX + 1;
+    const bh = bounds.maxY - bounds.minY + 1;
     const layerPatches: PixelLayerPatch[] = [];
 
     const newFrames = frames.map((f, i) => {
@@ -1080,15 +1244,44 @@ export function useCanvasTools(
       selectedLayerIds.forEach(layerId => {
         const basePixels = resolveHydratedPixelGrid(f.layerData[layerId]);
         if (!basePixels) return;
-        const scaledPixels = scaleSelectionPixels(selection, basePixels, srcBox, destBox, width, height);
-        const updatedPixels = clonePixelGrid(basePixels);
+        const { grid: updatedPixels, isInPlace } = prepareCoWGrid(basePixels, width * height);
+        const beforeRect = isInPlace && bw > 0 && bh > 0
+          ? extractRectPatch(basePixels, width, bounds.minX, bounds.minY, bw, bh)
+          : null;
+        const srcSnapshot = beforeRect
+          ? { x: bounds.minX, y: bounds.minY, w: bw, h: bh, data: beforeRect }
+          : null;
+
         selection.forEach(idx => { updatedPixels[idx] = EMPTY_PIXEL; });
-        for (let j = 0; j < scaledPixels.length; j++) {
-          const sv = scaledPixels[j];
-          if (sv !== EMPTY_PIXEL) updatedPixels[j] = sv;
-        }
+        applyScaleSelectionInto(
+          selection,
+          updatedPixels,
+          srcBox,
+          destBox,
+          width,
+          height,
+          srcSnapshot,
+          beforeRect ? null : basePixels
+        );
+
         newLayerData[layerId] = updatedPixels;
-        const patch = buildLayerPatch(layerId, basePixels, updatedPixels, width, height, bounds);
+        let patch: PixelLayerPatch | null;
+        if (beforeRect) {
+          const afterRect = extractRectPatch(updatedPixels, width, bounds.minX, bounds.minY, bw, bh);
+          patch = buildLayerPatchFromRect(
+            layerId,
+            bounds.minX,
+            bounds.minY,
+            bw,
+            bh,
+            beforeRect,
+            afterRect,
+            updatedPixels,
+            basePixels
+          );
+        } else {
+          patch = buildLayerPatch(layerId, basePixels, updatedPixels, width, height, bounds);
+        }
         if (patch) {
           markPixelGridDelta(updatedPixels, basePixels, { x: patch.x, y: patch.y, w: patch.w, h: patch.h });
           layerPatches.push(patch);

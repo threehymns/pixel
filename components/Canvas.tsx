@@ -20,6 +20,8 @@ import {
 } from '../utils';
 import {
   getPendingLayerBitmap,
+  getHydratedSeedBitmap,
+  releaseHydratedSeedBitmap,
   isHydratedReplacementFor,
   resolveHydratedPixelGrid,
 } from '../utils/layerBitmapCache';
@@ -58,6 +60,31 @@ interface TransformPreviewCache {
   box: { x: number; y: number; w: number; h: number };
   floatCanvas: HTMLCanvasElement;
   bgCanvas: HTMLCanvasElement;
+  overlayOnPresentSource: boolean;
+  effOpacity: number;
+}
+
+interface TransformDragState {
+  mode: 'move' | 'rotate' | 'scale';
+  moveStart: Position;
+  moveOffset: Position;
+  rotationPivot: Position;
+  rotationAngle: number;
+  scaleHandle: number;
+  initialBox: { x: number; y: number; w: number; h: number };
+  currentBox: { x: number; y: number; w: number; h: number };
+}
+
+interface CachedSelectionPath {
+  segments: Segment[];
+  zoom: number;
+  visMinX: number;
+  visMaxX: number;
+  visMinY: number;
+  visMaxY: number;
+  coversAll: boolean;
+  isRotated: boolean;
+  path: Path2D;
 }
 
 const LARGE_CANVAS_PIXELS = 1_000_000;
@@ -380,6 +407,10 @@ export const Canvas: React.FC<CanvasProps> = ({
     layerSig: string;
   } | null>(null);
   const transformPreviewRef = useRef<TransformPreviewCache | null>(null);
+  const transformDragRef = useRef<TransformDragState | null>(null);
+  const transformRafIdRef = useRef<number | null>(null);
+  const liveOpacityViewportModeRef = useRef<boolean>(false);
+  const selectionPathCacheRef = useRef<CachedSelectionPath | null>(null);
   const cursorRef = useRef<HTMLDivElement>(null);
   const mousePosRef = useRef<{x: number, y: number}>({ x: -100, y: -100 });
   const touchTimeoutRef = useRef<number | null>(null);
@@ -583,6 +614,13 @@ export const Canvas: React.FC<CanvasProps> = ({
         cancelAnimationFrame(touchRafIdRef.current);
         touchRafIdRef.current = null;
       }
+      if (transformRafIdRef.current !== null) {
+        cancelAnimationFrame(transformRafIdRef.current);
+        transformRafIdRef.current = null;
+      }
+      transformDragRef.current = null;
+      liveOpacityViewportModeRef.current = false;
+      selectionPathCacheRef.current = null;
       setLiveZoom(null);
 
       // Release all offscreen canvas GPU/backing buffers on unmount
@@ -652,22 +690,22 @@ export const Canvas: React.FC<CanvasProps> = ({
   const [startPos, setStartPos] = useState<Position | null>(null);
   const [polyPoints, setPolyPoints] = useState<Position[]>([]);
 
-  const [isMoving, setIsMoving] = useState(false);
-  const [moveStart, setMoveStart] = useState<Position | null>(null);
-  const [moveOffset, setMoveOffset] = useState<Position>({x: 0, y: 0});
-
-  const [isRotating, setIsRotating] = useState(false);
-  const [rotationPivot, setRotationPivot] = useState<Position | null>(null);
-  const [rotationAngle, setRotationAngle] = useState(0);
-
-  const [isScaling, setIsScaling] = useState(false);
-  const [scaleHandle, setScaleHandle] = useState<number | null>(null); // 0-7: TL, TC, TR, RC, BR, BC, BL, LC
-  const [initialBox, setInitialBox] = useState<{x: number, y: number, w: number, h: number} | null>(null);
-  const [currentBox, setCurrentBox] = useState<{x: number, y: number, w: number, h: number} | null>(null);
+  const [activeTransformMode, setActiveTransformMode] = useState<'move' | 'rotate' | 'scale' | null>(null);
 
   const releaseTransformPreview = useCallback(() => {
     const tp = transformPreviewRef.current;
     if (tp) {
+      if (presentSourceRef.current === tp.bgCanvas) {
+        presentSourceRef.current = null;
+      }
+      if (mipmapsRef.current.source === tp.bgCanvas) {
+        for (let i = 0; i < mipmapsRef.current.levels.length; i++) {
+          releaseCanvas(mipmapsRef.current.levels[i].canvas);
+        }
+        mipmapsRef.current.levels = [];
+        mipmapsRef.current.source = null;
+        mipmapsRef.current.dirty = true;
+      }
       releaseCanvas(tp.floatCanvas);
       releaseCanvas(tp.bgCanvas);
       transformPreviewRef.current = null;
@@ -678,33 +716,40 @@ export const Canvas: React.FC<CanvasProps> = ({
     (sel: SelectionMask, box: { x: number; y: number; w: number; h: number }) => {
       releaseTransformPreview();
       const frame = frames[activeFrameIndex];
-      const layerData = resolveHydratedPixelGrid(frame?.layerData?.[activeLayerId]);
+      const rawLayerData = frame?.layerData?.[activeLayerId];
+      const layerData = resolveHydratedPixelGrid(rawLayerData);
       if (!layerData || box.w <= 0 || box.h <= 0) return;
 
       const paletteUint32 = getPackedPalette255(palette);
-
-      // 1. Build tightly cropped floating selection canvas (box.w x box.h)
-      const floatCanvas = document.createElement('canvas');
-      floatCanvas.width = box.w;
-      floatCanvas.height = box.h;
-      const floatCtx = floatCanvas.getContext('2d');
-      if (!floatCtx) return;
-
-      const floatImg = floatCtx.createImageData(box.w, box.h);
-      const float32 = new Uint32Array(floatImg.data.buffer);
-      const isRgba = colorMode === 'rgba';
       const bx = box.x;
       const by = box.y;
       const bw = box.w;
-      sel.forEachCoord((px, py, idx) => {
-        const val = layerData[idx];
-        if (val !== 0) {
-          float32[(py - by) * bw + (px - bx)] = isRgba
-            ? val
-            : pixelToPackedImageData(val, paletteUint32);
-        }
-      });
-      floatCtx.putImageData(floatImg, 0, 0);
+      const bh = box.h;
+
+      // Check for an already-uploaded GPU source (layer cache or still-open hydrated ImageBitmap)
+      const cached = layerCanvasCacheRef.current.get(activeLayerId);
+      const cacheHit =
+        cached &&
+        cached.lastWidth === width &&
+        cached.lastHeight === height &&
+        (cached.lastPixels === layerData || isHydratedReplacementFor(layerData, cached.lastPixels)) &&
+        cached.lastColorMode === colorMode &&
+        (colorMode !== 'indexed' || cached.lastPalette === palette);
+
+      const seedBmp =
+        !cacheHit && colorMode === 'rgba' ? getHydratedSeedBitmap(layerData) : null;
+      const validSeedBmp =
+        seedBmp && seedBmp.width === width && seedBmp.height === height ? seedBmp : null;
+      const gpuSource: CanvasImageSource | null = cacheHit
+        ? cached.canvas
+        : validSeedBmp;
+
+      // 1. Build tightly cropped floating selection canvas (box.w x box.h)
+      const floatCanvas = document.createElement('canvas');
+      floatCanvas.width = bw;
+      floatCanvas.height = bh;
+      const floatCtx = floatCanvas.getContext('2d');
+      if (!floatCtx) return;
 
       // 2. Build background canvas (active layer with selected region punched out once)
       const bgCanvas = document.createElement('canvas');
@@ -716,17 +761,8 @@ export const Canvas: React.FC<CanvasProps> = ({
         return;
       }
 
-      const cached = layerCanvasCacheRef.current.get(activeLayerId);
-      const cacheHit =
-        cached &&
-        cached.lastWidth === width &&
-        cached.lastHeight === height &&
-        (cached.lastPixels === layerData || isHydratedReplacementFor(layerData, cached.lastPixels)) &&
-        cached.lastColorMode === colorMode &&
-        (colorMode !== 'indexed' || cached.lastPalette === palette);
-
-      if (cacheHit) {
-        bgCtx.drawImage(cached.canvas, 0, 0);
+      if (gpuSource) {
+        bgCtx.drawImage(gpuSource, 0, 0);
       } else {
         uploadPixelsToCanvas(bgCtx, layerData, width, height, colorMode, paletteUint32, () =>
           bgCtx.createImageData(width, height)
@@ -734,19 +770,28 @@ export const Canvas: React.FC<CanvasProps> = ({
       }
 
       if (sel.isRect) {
-        bgCtx.clearRect(bx, by, box.w, box.h);
+        // Fast GPU-to-GPU blit for rectangular selections (1ms even for 4K Select All!)
+        floatCtx.drawImage(gpuSource || bgCanvas, bx, by, bw, bh, 0, 0, bw, bh);
+        bgCtx.clearRect(bx, by, bw, bh);
       } else {
+        // Build selection mask canvas once and apply both destination-in (float) & destination-out (bg)
         const maskCanvas = document.createElement('canvas');
-        maskCanvas.width = box.w;
-        maskCanvas.height = box.h;
+        maskCanvas.width = bw;
+        maskCanvas.height = bh;
         const maskCtx = maskCanvas.getContext('2d');
         if (maskCtx) {
-          const maskImg = maskCtx.createImageData(box.w, box.h);
+          const maskImg = maskCtx.createImageData(bw, bh);
           const mask32 = new Uint32Array(maskImg.data.buffer);
           sel.forEachCoord((px, py) => {
             mask32[(py - by) * bw + (px - bx)] = 0xffffffff;
           });
           maskCtx.putImageData(maskImg, 0, 0);
+
+          floatCtx.drawImage(gpuSource || bgCanvas, bx, by, bw, bh, 0, 0, bw, bh);
+          floatCtx.globalCompositeOperation = 'destination-in';
+          floatCtx.drawImage(maskCanvas, 0, 0);
+          floatCtx.globalCompositeOperation = 'source-over';
+
           bgCtx.globalCompositeOperation = 'destination-out';
           bgCtx.drawImage(maskCanvas, bx, by);
           bgCtx.globalCompositeOperation = 'source-over';
@@ -759,6 +804,8 @@ export const Canvas: React.FC<CanvasProps> = ({
         box,
         floatCanvas,
         bgCanvas,
+        overlayOnPresentSource: false,
+        effOpacity: 100,
       };
     },
     [frames, activeFrameIndex, activeLayerId, palette, colorMode, width, height, releaseTransformPreview]
@@ -868,9 +915,17 @@ export const Canvas: React.FC<CanvasProps> = ({
         const rotHandleY = box.y - 2;
         if (Math.hypot(x - rotHandleX, y - rotHandleY) < 1.8) {
             buildTransformPreview(selectionMask, box);
-            setIsRotating(true);
-            setRotationPivot({ x: box.x + box.w / 2, y: box.y + box.h / 2 });
-            setRotationAngle(0);
+            transformDragRef.current = {
+              mode: 'rotate',
+              moveStart: { x, y },
+              moveOffset: { x: 0, y: 0 },
+              rotationPivot: { x: box.x + box.w / 2, y: box.y + box.h / 2 },
+              rotationAngle: 0,
+              scaleHandle: -1,
+              initialBox: { ...box },
+              currentBox: { ...box },
+            };
+            setActiveTransformMode('rotate');
             return;
         }
 
@@ -889,21 +944,36 @@ export const Canvas: React.FC<CanvasProps> = ({
         for (let i = 0; i < handles.length; i++) {
             if (Math.hypot(x - handles[i].x, y - handles[i].y) < 1.5) {
                 buildTransformPreview(selectionMask, box);
-                setIsScaling(true);
-                setScaleHandle(i);
-                setInitialBox({...box});
-                setCurrentBox({...box});
-                setMoveStart({x, y});
+                transformDragRef.current = {
+                  mode: 'scale',
+                  moveStart: { x, y },
+                  moveOffset: { x: 0, y: 0 },
+                  rotationPivot: { x: box.x + box.w / 2, y: box.y + box.h / 2 },
+                  rotationAngle: 0,
+                  scaleHandle: i,
+                  initialBox: { ...box },
+                  currentBox: { ...box },
+                };
+                setActiveTransformMode('scale');
                 return;
             }
         }
     }
 
     if (tool === 'move' && selectionMask && selectionBoundingBox && x >= 0 && x < width && y >= 0 && y < height && selectionMask.has(getIndex(x, y, width))) {
-      buildTransformPreview(selectionMask, selectionBoundingBox);
-      setIsMoving(true);
-      setMoveStart({x, y});
-      setMoveOffset({x: 0, y: 0});
+      const box = selectionBoundingBox;
+      buildTransformPreview(selectionMask, box);
+      transformDragRef.current = {
+        mode: 'move',
+        moveStart: { x, y },
+        moveOffset: { x: 0, y: 0 },
+        rotationPivot: { x: box.x + box.w / 2, y: box.y + box.h / 2 },
+        rotationAngle: 0,
+        scaleHandle: -1,
+        initialBox: { ...box },
+        currentBox: { ...box },
+      };
+      setActiveTransformMode('move');
       return;
     }
 
@@ -947,11 +1017,24 @@ export const Canvas: React.FC<CanvasProps> = ({
     });
   }, []);
 
+  const scheduleTransformRepaint = useCallback(() => {
+    if (transformRafIdRef.current !== null) return;
+    transformRafIdRef.current = requestAnimationFrame(() => {
+      transformRafIdRef.current = null;
+      presentArtViewportRef.current();
+      renderUIRef.current();
+    });
+  }, []);
+
   useEffect(() => {
     return () => {
       if (uiRafIdRef.current !== null) {
         cancelAnimationFrame(uiRafIdRef.current);
         uiRafIdRef.current = null;
+      }
+      if (transformRafIdRef.current !== null) {
+        cancelAnimationFrame(transformRafIdRef.current);
+        transformRafIdRef.current = null;
       }
     };
   }, []);
@@ -959,24 +1042,31 @@ export const Canvas: React.FC<CanvasProps> = ({
   const handlePointerMove = (clientX: number, clientY: number, modifiers: Modifiers) => {
     updateCustomCursor(clientX, clientY);
     const coords = getPixelCoords(clientX, clientY);
+    const activeDrag = transformDragRef.current;
     
     // Update cursor ref and schedule UI overlay repaint without triggering a React re-render
     const lastReported = lastReportedCoordsRef.current;
     if (!lastReported || !coords || lastReported.x !== coords.x || lastReported.y !== coords.y) {
       lastReportedCoordsRef.current = coords;
       cursorPosRef.current = coords;
-      scheduleRenderUI();
+      if (!activeDrag) {
+        scheduleRenderUI();
+      }
       if (onMousePosUpdate) onMousePosUpdate(coords);
     }
     if (!coords) return;
     const { x, y } = coords;
 
-    if (isScaling && initialBox && moveStart) {
-        let newBox = {...initialBox};
-        const dx = x - moveStart.x;
-        const dy = y - moveStart.y;
+    // Zero-React-render transform drag (Move / Rotate / Scale) via ref + RAF viewport blit
+    if (activeDrag) {
+      if (activeDrag.mode === 'scale') {
+        const initBox = activeDrag.initialBox;
+        const newBox = { ...initBox };
+        const dx = x - activeDrag.moveStart.x;
+        const dy = y - activeDrag.moveStart.y;
+        const handle = activeDrag.scaleHandle;
 
-        switch (scaleHandle) {
+        switch (handle) {
             case 0: // TL
                 newBox.x += dx; newBox.y += dy; newBox.w -= dx; newBox.h -= dy; break;
             case 1: // TC
@@ -996,9 +1086,9 @@ export const Canvas: React.FC<CanvasProps> = ({
         }
 
         if (modifiers.shift) {
-            const ratio = initialBox.w / initialBox.h;
-            if (scaleHandle === 3 || scaleHandle === 7) newBox.h = newBox.w / ratio;
-            else if (scaleHandle === 1 || scaleHandle === 5) newBox.w = newBox.h * ratio;
+            const ratio = initBox.w / initBox.h;
+            if (handle === 3 || handle === 7) newBox.h = newBox.w / ratio;
+            else if (handle === 1 || handle === 5) newBox.w = newBox.h * ratio;
             else {
                 const currentRatio = newBox.w / newBox.h;
                 if (currentRatio > ratio) newBox.w = newBox.h * ratio;
@@ -1008,19 +1098,23 @@ export const Canvas: React.FC<CanvasProps> = ({
         
         if (newBox.w < 1) newBox.w = 1;
         if (newBox.h < 1) newBox.h = 1;
-        setCurrentBox(newBox);
+        activeDrag.currentBox = newBox;
+        scheduleTransformRepaint();
         return;
-    }
+      }
 
-    if (isRotating && rotationPivot) {
-        const angle = Math.atan2(y - rotationPivot.y, x - rotationPivot.x) + Math.PI / 2;
-        setRotationAngle(angle);
+      if (activeDrag.mode === 'rotate') {
+        activeDrag.rotationAngle =
+          Math.atan2(y - activeDrag.rotationPivot.y, x - activeDrag.rotationPivot.x) + Math.PI / 2;
+        scheduleTransformRepaint();
         return;
-    }
+      }
 
-    if (isMoving && moveStart) {
-      setMoveOffset({ x: x - moveStart.x, y: y - moveStart.y });
-      return;
+      if (activeDrag.mode === 'move') {
+        activeDrag.moveOffset = { x: x - activeDrag.moveStart.x, y: y - activeDrag.moveStart.y };
+        scheduleTransformRepaint();
+        return;
+      }
     }
 
     if (isDrawing) {
@@ -1040,33 +1134,25 @@ export const Canvas: React.FC<CanvasProps> = ({
   };
 
   const handlePointerUp = () => {
-    if (isScaling && initialBox && currentBox && selectionMask) {
-        onScalePixels(selectionMask, initialBox, currentBox);
-        releaseTransformPreview();
-        setIsScaling(false);
-        setScaleHandle(null);
-        setInitialBox(null);
-        setCurrentBox(null);
-        return;
-    }
+    const activeDrag = transformDragRef.current;
+    if (activeDrag && selectionMask) {
+      if (transformRafIdRef.current !== null) {
+        cancelAnimationFrame(transformRafIdRef.current);
+        transformRafIdRef.current = null;
+      }
+      transformDragRef.current = null;
 
-    if (isRotating && rotationPivot && selectionMask) {
-        onRotatePixels(selectionMask, rotationAngle, rotationPivot);
-        releaseTransformPreview();
-        setIsRotating(false);
-        setRotationPivot(null);
-        setRotationAngle(0);
-        return;
-    }
-
-    if (isMoving && moveStart && selectionMask) {
-      if (moveOffset.x !== 0 || moveOffset.y !== 0) {
-        onMovePixels(selectionMask, moveOffset);
+      if (activeDrag.mode === 'scale') {
+        onScalePixels(selectionMask, activeDrag.initialBox, activeDrag.currentBox);
+      } else if (activeDrag.mode === 'rotate') {
+        onRotatePixels(selectionMask, activeDrag.rotationAngle, activeDrag.rotationPivot);
+      } else if (activeDrag.mode === 'move') {
+        if (activeDrag.moveOffset.x !== 0 || activeDrag.moveOffset.y !== 0) {
+          onMovePixels(selectionMask, activeDrag.moveOffset);
+        }
       }
       releaseTransformPreview();
-      setIsMoving(false);
-      setMoveStart(null);
-      setMoveOffset({x:0, y:0});
+      setActiveTransformMode(null);
       return;
     }
 
@@ -1417,11 +1503,10 @@ export const Canvas: React.FC<CanvasProps> = ({
     []
   );
 
-  // Present the active art source (direct single-layer canvas/ImageBitmap or composited offscreen)
-  // onto the viewport-sized artCanvasRef, using zoomed-out mipmaps for large images when zoom <= 0.5.
+  // Present the active art source (direct single-layer canvas/ImageBitmap, composited offscreen,
+  // or viewport-direct multi-layer composite during live opacity/transform drags) onto artCanvasRef.
   const presentArtViewport = useCallback(() => {
     const canvas = artCanvasRef.current;
-    const source = presentSourceRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d', { alpha: true });
     if (!ctx) return;
@@ -1435,14 +1520,156 @@ export const Canvas: React.FC<CanvasProps> = ({
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-    const baseAlpha = presentSourceAlphaRef.current;
-    if (!source || baseAlpha <= 0) return;
-
     const curPan = panRef.current;
     const curZoom = zoomRef.current;
+    const tp = transformPreviewRef.current;
+    const drag = transformDragRef.current;
+
+    const drawTransformFloat = (
+      targetCtx: CanvasRenderingContext2D,
+      preview: TransformPreviewCache,
+      dragState: TransformDragState,
+      offsetX: number,
+      offsetY: number
+    ) => {
+      if (dragState.mode === 'scale') {
+        targetCtx.drawImage(
+          preview.floatCanvas,
+          offsetX + dragState.currentBox.x * curZoom,
+          offsetY + dragState.currentBox.y * curZoom,
+          dragState.currentBox.w * curZoom,
+          dragState.currentBox.h * curZoom
+        );
+      } else if (dragState.mode === 'rotate') {
+        targetCtx.save();
+        targetCtx.translate(
+          offsetX + dragState.rotationPivot.x * curZoom,
+          offsetY + dragState.rotationPivot.y * curZoom
+        );
+        targetCtx.rotate(dragState.rotationAngle);
+        targetCtx.drawImage(
+          preview.floatCanvas,
+          (preview.box.x - dragState.rotationPivot.x) * curZoom,
+          (preview.box.y - dragState.rotationPivot.y) * curZoom,
+          preview.box.w * curZoom,
+          preview.box.h * curZoom
+        );
+        targetCtx.restore();
+      } else {
+        targetCtx.drawImage(
+          preview.floatCanvas,
+          offsetX + (preview.box.x + dragState.moveOffset.x) * curZoom,
+          offsetY + (preview.box.y + dragState.moveOffset.y) * curZoom,
+          preview.box.w * curZoom,
+          preview.box.h * curZoom
+        );
+      }
+    };
 
     ctx.setTransform(dprNow, 0, 0, dprNow, 0, 0);
     ctx.imageSmoothingEnabled = curZoom < 1;
+
+    // Viewport-direct multi-layer composite path:
+    // Used during live multi-layer opacity drags OR transform drags under upper layers / blend modes.
+    // Composites ONLY the visible viewport pixels directly to artCanvasRef (zero 4K offscreen/mipmap churn!).
+    const useViewportMultiLayer =
+      liveOpacityViewportModeRef.current ||
+      (tp !== null && drag !== null && !tp.overlayOnPresentSource);
+
+    if (useViewportMultiLayer) {
+      const { layers: curLayers, frames: curFrames, activeFrameIndex: curFrameIdx } = liveStateRef.current;
+      const curFrame = curFrames[curFrameIdx];
+      if (!curFrame) return;
+
+      const parentMap = getLayerParentMap(curLayers);
+      const liveOp = liveLayerOpacityRef.current;
+      const hasOnion =
+        onionSkinValidRef.current &&
+        onionSkinCanvasRef.current !== null &&
+        onionSkinCanvasRef.current.width === w &&
+        onionSkinCanvasRef.current.height === h;
+
+      const drawViewportMultiLayerInstance = (offsetX: number, offsetY: number, tileAlpha: number) => {
+        const sx0 = Math.max(0, Math.floor(-offsetX / curZoom));
+        const sy0 = Math.max(0, Math.floor(-offsetY / curZoom));
+        const sx1 = Math.min(w, Math.ceil((vw - offsetX) / curZoom));
+        const sy1 = Math.min(h, Math.ceil((vh - offsetY) / curZoom));
+        if (sx1 <= sx0 || sy1 <= sy0) return;
+
+        const sw = sx1 - sx0;
+        const sh = sy1 - sy0;
+        const dx = offsetX + sx0 * curZoom;
+        const dy = offsetY + sy0 * curZoom;
+        const dw = sw * curZoom;
+        const dh = sh * curZoom;
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(offsetX, offsetY, w * curZoom, h * curZoom);
+        ctx.clip();
+
+        if (hasOnion && onionSkinCanvasRef.current) {
+          ctx.globalCompositeOperation = 'source-over';
+          ctx.globalAlpha = tileAlpha * (80 / 255);
+          ctx.drawImage(onionSkinCanvasRef.current, sx0, sy0, sw, sh, dx, dy, dw, dh);
+        }
+
+        for (let i = 0; i < curLayers.length; i++) {
+          const layer = curLayers[i];
+          if (layer.type === 'group') continue;
+          if (!isLayerVisible(layer, curLayers, parentMap)) continue;
+          const effOpacity = getLiveEffectiveLayerOpacity(layer, curLayers, parentMap, liveOp);
+          if (effOpacity <= 0) continue;
+
+          const compositeOp = getCompositeOp(layer.blendMode);
+          if (tp && drag && layer.id === tp.layerId) {
+            ctx.globalCompositeOperation = compositeOp;
+            ctx.globalAlpha = tileAlpha * (effOpacity / 100);
+            ctx.drawImage(tp.bgCanvas, sx0, sy0, sw, sh, dx, dy, dw, dh);
+            drawTransformFloat(ctx, tp, drag, offsetX, offsetY);
+            continue;
+          }
+
+          const pixels = curFrame.layerData[layer.id];
+          if (!pixels) continue;
+          const pendingBmp = getPendingLayerBitmap(pixels);
+          let drawSrc: CanvasImageSource | null =
+            pendingBmp && pendingBmp.bitmap.width === w && pendingBmp.bitmap.height === h
+              ? pendingBmp.bitmap
+              : null;
+          if (!drawSrc) {
+            const cached = layerCanvasCacheRef.current.get(layer.id);
+            if (cached && cached.lastWidth === w && cached.lastHeight === h) {
+              drawSrc = cached.canvas;
+            }
+          }
+          if (!drawSrc) continue;
+
+          ctx.globalCompositeOperation = compositeOp;
+          ctx.globalAlpha = tileAlpha * (effOpacity / 100);
+          ctx.drawImage(drawSrc, sx0, sy0, sw, sh, dx, dy, dw, dh);
+        }
+
+        ctx.restore();
+      };
+
+      if (isTiled) {
+        const tileW = w * curZoom;
+        const tileH = h * curZoom;
+        for (let i = 0; i < TILE_OFFSETS.length; i++) {
+          const { tx, ty } = TILE_OFFSETS[i];
+          drawViewportMultiLayerInstance(curPan.x + tx * tileW, curPan.y + ty * tileH, 0.4);
+        }
+      }
+      drawViewportMultiLayerInstance(curPan.x, curPan.y, 1);
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = 'source-over';
+      return;
+    }
+
+    const source = presentSourceRef.current;
+    const baseAlpha = presentSourceAlphaRef.current;
+    if (!source || baseAlpha <= 0) return;
 
     const mipLevel = getMipmapForZoom(source, w, h, curZoom);
     const drawSource: CanvasImageSource = mipLevel ? mipLevel.canvas : source;
@@ -1450,6 +1677,7 @@ export const Canvas: React.FC<CanvasProps> = ({
     const srcScaleY = mipLevel ? mipLevel.height / h : 1;
     const maxSrcW = mipLevel ? mipLevel.width : w;
     const maxSrcH = mipLevel ? mipLevel.height : h;
+    const overlayTransform = tp !== null && drag !== null && tp.overlayOnPresentSource && tp.effOpacity > 0;
 
     const drawClippedInstance = (offsetX: number, offsetY: number, alpha: number) => {
       const sx0 = Math.max(0, Math.floor(-offsetX / curZoom));
@@ -1473,6 +1701,16 @@ export const Canvas: React.FC<CanvasProps> = ({
 
       ctx.globalAlpha = alpha * baseAlpha;
       ctx.drawImage(drawSource, msx, msy, msw, msh, dx, dy, dw, dh);
+
+      if (overlayTransform && tp && drag) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(offsetX, offsetY, w * curZoom, h * curZoom);
+        ctx.clip();
+        ctx.globalAlpha = alpha * (tp.effOpacity / 100);
+        drawTransformFloat(ctx, tp, drag, offsetX, offsetY);
+        ctx.restore();
+      }
     };
 
     if (isTiled) {
@@ -1495,11 +1733,7 @@ export const Canvas: React.FC<CanvasProps> = ({
   const currentArtFrame = frames[activeFrameIndex];
   const prevOnionFrame =
     onionSkin && activeFrameIndex > 0 ? (frames[activeFrameIndex - 1] ?? null) : null;
-  const isTransformActive = isMoving || isRotating || isScaling;
-  const transformMoveOffset = isMoving ? moveOffset : null;
-  const transformRotationAngle = isRotating ? rotationAngle : 0;
-  const transformRotationPivot = isRotating ? rotationPivot : null;
-  const transformCurrentBox = isScaling ? currentBox : null;
+  const isTransformActive = activeTransformMode !== null;
 
   // Art Rendering Effect (Direct Single-Layer GPU Present + Sub-Rect Dirty Uploads + Multi-Layer Compositor)
   useEffect(() => {
@@ -1612,6 +1846,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         isHydratedReplacementFor(layerPixels, layerCache.lastPixels)
       ) {
         layerCache.lastPixels = layerPixels;
+        releaseHydratedSeedBitmap(layerPixels);
         return { cache: layerCache, changed: false, dirtyRect: null };
       }
 
@@ -1631,39 +1866,49 @@ export const Canvas: React.FC<CanvasProps> = ({
         layerCache.ctx.clearRect(0, 0, width, height);
         layerCache.ctx.drawImage(pendingBmp.bitmap, 0, 0);
       } else {
-        const canCheckDelta =
-          !newlyCreated &&
-          layerCache.lastPixels !== null &&
-          layerCache.lastColorMode === colorMode &&
-          (colorMode !== 'indexed' || layerCache.lastPalette === palette);
-        const deltaRect = canCheckDelta
-          ? getPixelGridDelta(layerPixels, layerCache.lastPixels)
-          : null;
-
-        if (
-          deltaRect &&
-          deltaRect.w * deltaRect.h < totalPixels * 0.5
-        ) {
-          appliedDirtyRect = uploadDirtyRectToCanvas(
-            layerCache.ctx,
-            layerPixels,
-            width,
-            height,
-            colorMode,
-            paletteUint32,
-            deltaRect,
-            dirtyUploadImageDataRef
-          );
+        // Fast GPU-to-GPU seed handoff: if background worker hydration just completed for an
+        // opened photo, blit its still-open GPU ImageBitmap into layerCache (1-2ms GPU copy)
+        // instead of a 33MB CPU->GPU putImageData upload.
+        const seedBmp = colorMode === 'rgba' ? getHydratedSeedBitmap(layerPixels) : null;
+        if (seedBmp && seedBmp.width === width && seedBmp.height === height) {
+          layerCache.ctx.clearRect(0, 0, width, height);
+          layerCache.ctx.drawImage(seedBmp, 0, 0);
+          releaseHydratedSeedBitmap(layerPixels);
         } else {
-          uploadPixelsToCanvas(
-            layerCache.ctx,
-            layerPixels,
-            width,
-            height,
-            colorMode,
-            paletteUint32,
-            getSharedUploadImageData
-          );
+          const canCheckDelta =
+            !newlyCreated &&
+            layerCache.lastPixels !== null &&
+            layerCache.lastColorMode === colorMode &&
+            (colorMode !== 'indexed' || layerCache.lastPalette === palette);
+          const deltaRect = canCheckDelta
+            ? getPixelGridDelta(layerPixels, layerCache.lastPixels)
+            : null;
+
+          if (
+            deltaRect &&
+            deltaRect.w * deltaRect.h < totalPixels * 0.5
+          ) {
+            appliedDirtyRect = uploadDirtyRectToCanvas(
+              layerCache.ctx,
+              layerPixels,
+              width,
+              height,
+              colorMode,
+              paletteUint32,
+              deltaRect,
+              dirtyUploadImageDataRef
+            );
+          } else {
+            uploadPixelsToCanvas(
+              layerCache.ctx,
+              layerPixels,
+              width,
+              height,
+              colorMode,
+              paletteUint32,
+              getSharedUploadImageData
+            );
+          }
         }
       }
 
@@ -1691,63 +1936,101 @@ export const Canvas: React.FC<CanvasProps> = ({
     // Especially huge for 4K photos: goes directly from GPU ImageBitmap or single layerCache to viewport.
     if (
       !prevOnionFrame &&
-      !tp &&
       visibleDrawables.length === 1 &&
-      visibleDrawables[0].layer.blendMode === 'normal' &&
-      visibleDrawables[0].pixels
+      visibleDrawables[0].layer.blendMode === 'normal'
     ) {
       const { layer, effOpacity, pixels: layerPixels } = visibleDrawables[0];
-      const pendingBmp = getPendingLayerBitmap(layerPixels);
 
-      if (isLargeCanvas && offscreenCanvasRef.current) {
-        releaseCanvas(offscreenCanvasRef.current);
-        offscreenCanvasRef.current = null;
-      }
-      lastCompositeMetaRef.current = null;
-
-      if (pendingBmp) {
-        // Zero extra GPU surfaces: present ImageBitmap straight to artCanvasRef!
+      // Single-layer transform fast path: present tp.bgCanvas directly (zero offscreen allocation!)
+      // and overlay tp.floatCanvas at 60 FPS inside presentArtViewport.
+      if (tp && layer.id === tp.layerId) {
+        tp.overlayOnPresentSource = true;
+        tp.effOpacity = effOpacity;
+        if (isLargeCanvas && offscreenCanvasRef.current) {
+          releaseCanvas(offscreenCanvasRef.current);
+          offscreenCanvasRef.current = null;
+        }
+        lastCompositeMetaRef.current = null;
+        directLayerIdRef.current = null;
         const prevSource = presentSourceRef.current;
-        presentSourceRef.current = pendingBmp.bitmap;
+        presentSourceRef.current = tp.bgCanvas;
         presentSourceAlphaRef.current = effOpacity / 100;
-        directLayerIdRef.current = layer.id;
-        if (prevSource !== pendingBmp.bitmap) {
-          invalidateMipmaps(pendingBmp.bitmap, width, height);
+        if (prevSource !== tp.bgCanvas) {
+          invalidateMipmaps(tp.bgCanvas, width, height);
         }
         presentArtViewport();
         return;
       }
 
-      const getSharedUploadImageData = (): ImageData => {
-        let img = sharedUploadImageDataRef.current;
-        if (!img || img.width !== width || img.height !== height) {
-          const tmpCanvas = layerCanvasCacheRef.current.get(layer.id)?.canvas;
-          const tmpCtx = tmpCanvas?.getContext('2d');
-          img = tmpCtx ? tmpCtx.createImageData(width, height) : new ImageData(width, height);
-          sharedUploadImageDataRef.current = img;
+      if (!tp && layerPixels) {
+        const pendingBmp = getPendingLayerBitmap(layerPixels);
+
+        if (isLargeCanvas && offscreenCanvasRef.current) {
+          releaseCanvas(offscreenCanvasRef.current);
+          offscreenCanvasRef.current = null;
         }
-        return img;
-      };
+        lastCompositeMetaRef.current = null;
 
-      const prevSource = presentSourceRef.current;
-      const { cache, changed, dirtyRect } = syncLayerCanvas(
-        layer.id,
-        layerPixels,
-        getSharedUploadImageData
-      );
-      presentSourceRef.current = cache.canvas;
-      presentSourceAlphaRef.current = effOpacity / 100;
-      directLayerIdRef.current = layer.id;
+        if (pendingBmp) {
+          // Zero extra GPU surfaces: present ImageBitmap straight to artCanvasRef!
+          const prevSource = presentSourceRef.current;
+          presentSourceRef.current = pendingBmp.bitmap;
+          presentSourceAlphaRef.current = effOpacity / 100;
+          directLayerIdRef.current = layer.id;
+          if (prevSource !== pendingBmp.bitmap) {
+            invalidateMipmaps(pendingBmp.bitmap, width, height);
+          }
+          presentArtViewport();
+          return;
+        }
 
-      if (changed || prevSource !== cache.canvas) {
-        invalidateMipmaps(cache.canvas, width, height, prevSource === cache.canvas ? dirtyRect : null);
+        const getSharedUploadImageData = (): ImageData => {
+          let img = sharedUploadImageDataRef.current;
+          if (!img || img.width !== width || img.height !== height) {
+            const tmpCanvas = layerCanvasCacheRef.current.get(layer.id)?.canvas;
+            const tmpCtx = tmpCanvas?.getContext('2d');
+            img = tmpCtx ? tmpCtx.createImageData(width, height) : new ImageData(width, height);
+            sharedUploadImageDataRef.current = img;
+          }
+          return img;
+        };
+
+        const prevSource = presentSourceRef.current;
+        // Detect if background hydration is handing off the exact GPU ImageBitmap currently presented;
+        // if so, re-parent existing mipmaps onto cache.canvas so zero mipmap rebuild occurs!
+        const seedBmpBeforeSync = colorMode === 'rgba' ? getHydratedSeedBitmap(layerPixels) : null;
+        const seededFromPresentedBitmap =
+          seedBmpBeforeSync !== null &&
+          seedBmpBeforeSync === prevSource &&
+          seedBmpBeforeSync.width === width &&
+          seedBmpBeforeSync.height === height;
+
+        const { cache, changed, dirtyRect } = syncLayerCanvas(
+          layer.id,
+          layerPixels,
+          getSharedUploadImageData
+        );
+        presentSourceRef.current = cache.canvas;
+        presentSourceAlphaRef.current = effOpacity / 100;
+        directLayerIdRef.current = layer.id;
+
+        if (seededFromPresentedBitmap) {
+          const mip = mipmapsRef.current;
+          if (mip.source === prevSource && !mip.dirty && mip.width === width && mip.height === height) {
+            mip.source = cache.canvas;
+          } else {
+            invalidateMipmaps(cache.canvas, width, height);
+          }
+        } else if (changed || prevSource !== cache.canvas) {
+          invalidateMipmaps(cache.canvas, width, height, prevSource === cache.canvas ? dirtyRect : null);
+        }
+
+        if (isLargeCanvas) {
+          sharedUploadImageDataRef.current = null;
+        }
+        presentArtViewport();
+        return;
       }
-
-      if (isLargeCanvas) {
-        sharedUploadImageDataRef.current = null;
-      }
-      presentArtViewport();
-      return;
     }
 
     // MULTI-LAYER / ONION SKIN / TRANSFORM COMPOSITE PATH
@@ -1976,6 +2259,62 @@ export const Canvas: React.FC<CanvasProps> = ({
       presentSourceRef.current = offscreen;
       presentSourceAlphaRef.current = 1;
       invalidateMipmaps(offscreen, width, height, { x: rx, y: ry, w: rw, h: rh });
+    } else if (tp) {
+      // Transform-active multi-layer setup (runs ONCE on pointerdown, never during drag!).
+      // If active transform layer is top-most with normal blendMode, composite static base ONCE
+      // into offscreenCanvasRef + mipmaps and overlay tp.floatCanvas at 60 FPS in presentArtViewport.
+      // Otherwise, presentArtViewport composites visible viewport slice directly from synced layer caches.
+      const transformIdx = syncedDrawables.findIndex((d) => d.isTransform);
+      const transformDrawable = transformIdx >= 0 ? syncedDrawables[transformIdx] : null;
+      const canOverlayOnOffscreen =
+        transformDrawable !== null &&
+        transformIdx === syncedDrawables.length - 1 &&
+        transformDrawable.layer.blendMode === 'normal';
+
+      tp.overlayOnPresentSource = canOverlayOnOffscreen;
+      tp.effOpacity = transformDrawable ? transformDrawable.effOpacity : 0;
+
+      if (canOverlayOnOffscreen) {
+        offCtx.globalCompositeOperation = 'source-over';
+        offCtx.globalAlpha = 1;
+        offCtx.clearRect(0, 0, width, height);
+
+        if (prevOnionFrame && onionSkinValidRef.current && onionSkinCanvasRef.current) {
+          offCtx.globalAlpha = 80 / 255;
+          offCtx.drawImage(onionSkinCanvasRef.current, 0, 0);
+          offCtx.globalAlpha = 1;
+        }
+
+        for (let i = 0; i < syncedDrawables.length; i++) {
+          const d = syncedDrawables[i];
+          const compositeOp = getCompositeOp(d.layer.blendMode);
+          if (d.isTransform) {
+            offCtx.globalAlpha = d.effOpacity / 100;
+            offCtx.globalCompositeOperation = compositeOp;
+            offCtx.drawImage(tp.bgCanvas, 0, 0);
+            offCtx.globalAlpha = 1;
+            offCtx.globalCompositeOperation = 'source-over';
+            continue;
+          }
+          if (!d.canvas) continue;
+          offCtx.globalAlpha = d.effOpacity / 100;
+          offCtx.globalCompositeOperation = compositeOp;
+          offCtx.drawImage(d.canvas, 0, 0);
+          offCtx.globalAlpha = 1;
+          offCtx.globalCompositeOperation = 'source-over';
+        }
+
+        presentSourceRef.current = offscreen;
+        presentSourceAlphaRef.current = 1;
+        invalidateMipmaps(offscreen, width, height);
+      }
+      // Force full recomposite once transform commits
+      lastCompositeMetaRef.current = null;
+      if (isLargeCanvas) {
+        sharedUploadImageDataRef.current = null;
+      }
+      presentArtViewport();
+      return;
     } else {
       // Full composite pass
       offCtx.globalCompositeOperation = 'source-over';
@@ -1990,50 +2329,9 @@ export const Canvas: React.FC<CanvasProps> = ({
 
       for (let i = 0; i < syncedDrawables.length; i++) {
         const d = syncedDrawables[i];
-        const compositeOp = getCompositeOp(d.layer.blendMode);
-
-        if (d.isTransform && tp) {
-          offCtx.globalAlpha = d.effOpacity / 100;
-          offCtx.globalCompositeOperation = compositeOp;
-          offCtx.imageSmoothingEnabled = false;
-          offCtx.drawImage(tp.bgCanvas, 0, 0);
-
-          if (isScaling && transformCurrentBox) {
-            offCtx.drawImage(
-              tp.floatCanvas,
-              transformCurrentBox.x,
-              transformCurrentBox.y,
-              transformCurrentBox.w,
-              transformCurrentBox.h
-            );
-          } else if (isRotating && transformRotationPivot) {
-            offCtx.save();
-            offCtx.translate(transformRotationPivot.x, transformRotationPivot.y);
-            offCtx.rotate(transformRotationAngle);
-            offCtx.drawImage(
-              tp.floatCanvas,
-              tp.box.x - transformRotationPivot.x,
-              tp.box.y - transformRotationPivot.y
-            );
-            offCtx.restore();
-          } else if (isMoving && transformMoveOffset) {
-            offCtx.drawImage(
-              tp.floatCanvas,
-              tp.box.x + transformMoveOffset.x,
-              tp.box.y + transformMoveOffset.y
-            );
-          } else {
-            offCtx.drawImage(tp.floatCanvas, tp.box.x, tp.box.y);
-          }
-
-          offCtx.globalAlpha = 1;
-          offCtx.globalCompositeOperation = 'source-over';
-          continue;
-        }
-
         if (!d.canvas) continue;
         offCtx.globalAlpha = d.effOpacity / 100;
-        offCtx.globalCompositeOperation = compositeOp;
+        offCtx.globalCompositeOperation = getCompositeOp(d.layer.blendMode);
         offCtx.drawImage(d.canvas, 0, 0);
         offCtx.globalAlpha = 1;
         offCtx.globalCompositeOperation = 'source-over';
@@ -2070,13 +2368,6 @@ export const Canvas: React.FC<CanvasProps> = ({
     width,
     height,
     isTransformActive,
-    isMoving,
-    isRotating,
-    isScaling,
-    transformMoveOffset,
-    transformRotationAngle,
-    transformRotationPivot,
-    transformCurrentBox,
     presentArtViewport,
     invalidateMipmaps,
     releaseMipmaps,
@@ -2113,6 +2404,9 @@ export const Canvas: React.FC<CanvasProps> = ({
 
       let layerCache = layerCanvasCacheRef.current.get(live.layerId);
       let needsFullRaster = Boolean(live.fullRedraw || !live.dirtyRect);
+      let seededFromDirectBitmap = false;
+      const prevDirectSource = isDirectSingle ? presentSourceRef.current : null;
+
       if (!layerCache || layerCache.lastWidth !== width || layerCache.lastHeight !== height) {
         if (layerCache) releaseCanvas(layerCache.canvas);
         const c = document.createElement('canvas');
@@ -2129,7 +2423,28 @@ export const Canvas: React.FC<CanvasProps> = ({
           lastHeight: height,
         };
         layerCanvasCacheRef.current.set(live.layerId, layerCache);
-        needsFullRaster = true;
+
+        // If user starts painting on a freshly opened 4K photo before idle hydration finished,
+        // GPU-blit the already-presented ImageBitmap into layerCache and only upload the tiny brush dirtyRect!
+        if (
+          !live.fullRedraw &&
+          live.dirtyRect &&
+          curColorMode === 'rgba' &&
+          prevDirectSource &&
+          typeof ImageBitmap !== 'undefined' &&
+          prevDirectSource instanceof ImageBitmap &&
+          prevDirectSource.width === width &&
+          prevDirectSource.height === height
+        ) {
+          cCtx.drawImage(prevDirectSource, 0, 0);
+          seededFromDirectBitmap = true;
+          const mip = mipmapsRef.current;
+          if (mip.source === prevDirectSource && !mip.dirty && mip.width === width && mip.height === height) {
+            mip.source = c;
+          }
+        } else {
+          needsFullRaster = true;
+        }
       } else if (
         layerCache.lastColorMode !== curColorMode ||
         (curColorMode === 'indexed' && layerCache.lastPalette !== palette) ||
@@ -2192,7 +2507,7 @@ export const Canvas: React.FC<CanvasProps> = ({
           layerCache.canvas,
           width,
           height,
-          prevSource === layerCache.canvas ? dirtyRegion : null
+          prevSource === layerCache.canvas || seededFromDirectBitmap ? dirtyRegion : null
         );
         presentArtViewport();
         return;
@@ -2288,7 +2603,7 @@ export const Canvas: React.FC<CanvasProps> = ({
     return subscribeLiveStroke(handleLiveStroke);
   }, [presentArtViewport, invalidateMipmaps]);
 
-  // Direct Live Layer Opacity Subscriber (60fps GPU-only opacity drag with zero React/history/autosave churn)
+  // Direct Live Layer Opacity Subscriber (60fps viewport-direct opacity drag with zero 4K offscreen/mipmap churn)
   useEffect(() => {
     const handleLiveOpacity = (preview: LiveLayerOpacityPreview | null) => {
       liveLayerOpacityRef.current = preview;
@@ -2296,6 +2611,12 @@ export const Canvas: React.FC<CanvasProps> = ({
       const { width, height, layers, frames: curFrames, activeFrameIndex: curFrameIdx, palette, colorMode: curColorMode } = curState;
       const currentFrame = curFrames[curFrameIdx];
       if (!currentFrame || width <= 0 || height <= 0) return;
+
+      if (preview === null) {
+        liveOpacityViewportModeRef.current = false;
+        presentArtViewport();
+        return;
+      }
 
       const parentMap = getLayerParentMap(layers);
 
@@ -2320,42 +2641,21 @@ export const Canvas: React.FC<CanvasProps> = ({
         }
 
         if (visibleCount === 0) {
+          liveOpacityViewportModeRef.current = false;
           presentSourceAlphaRef.current = 0;
           presentArtViewport();
           return;
         }
         if (visibleCount === 1 && singleVisibleId === directId) {
+          liveOpacityViewportModeRef.current = false;
           presentSourceAlphaRef.current = singleEffOpacity / 100;
           presentArtViewport();
           return;
         }
       }
 
-      // Multi-layer GPU recomposite using cached layer canvases (zero full CPU pixel uploads unless layer was previously 0% opacity)
-      if (!offscreenCanvasRef.current) offscreenCanvasRef.current = document.createElement('canvas');
-      const offscreen = offscreenCanvasRef.current;
-      if (offscreen.width !== width || offscreen.height !== height) {
-        offscreen.width = width;
-        offscreen.height = height;
-      }
-      const offCtx = offscreen.getContext('2d');
-      if (!offCtx) return;
-
-      offCtx.globalCompositeOperation = 'source-over';
-      offCtx.globalAlpha = 1;
-      offCtx.clearRect(0, 0, width, height);
-
-      if (
-        onionSkinValidRef.current &&
-        onionSkinCanvasRef.current &&
-        onionSkinCanvasRef.current.width === width &&
-        onionSkinCanvasRef.current.height === height
-      ) {
-        offCtx.globalAlpha = 80 / 255;
-        offCtx.drawImage(onionSkinCanvasRef.current, 0, 0);
-        offCtx.globalAlpha = 1;
-      }
-
+      // Multi-layer opacity drag: ensure visible layers exist in layerCanvasCache (once) and composite
+      // ONLY the visible viewport pixels inside presentArtViewport — zero 4K offscreen or mipmap rebuilds!
       const paletteUint32 = getPackedPalette255(palette);
       for (let i = 0; i < layers.length; i++) {
         const layer = layers[i];
@@ -2366,51 +2666,64 @@ export const Canvas: React.FC<CanvasProps> = ({
         const effOpacity = getLiveEffectiveLayerOpacity(layer, layers, parentMap, preview);
         if (effOpacity <= 0) continue;
 
-        const pendingBmp = getPendingLayerBitmap(pixels);
-        let drawSrc: CanvasImageSource | null = pendingBmp ? pendingBmp.bitmap : null;
+        if (getPendingLayerBitmap(pixels)) continue;
 
-        if (!drawSrc) {
-          let cached = layerCanvasCacheRef.current.get(layer.id);
-          if (!cached || cached.lastWidth !== width || cached.lastHeight !== height || cached.lastPixels !== pixels) {
-            if (cached) releaseCanvas(cached.canvas);
-            const c = document.createElement('canvas');
-            c.width = width;
-            c.height = height;
-            const cCtx = c.getContext('2d')!;
+        let cached = layerCanvasCacheRef.current.get(layer.id);
+        if (
+          cached &&
+          cached.lastWidth === width &&
+          cached.lastHeight === height &&
+          cached.lastPixels !== pixels &&
+          cached.lastColorMode === curColorMode &&
+          (curColorMode !== 'indexed' || cached.lastPalette === palette) &&
+          isHydratedReplacementFor(pixels, cached.lastPixels)
+        ) {
+          cached.lastPixels = pixels;
+          releaseHydratedSeedBitmap(pixels);
+          continue;
+        }
+
+        if (
+          !cached ||
+          cached.lastWidth !== width ||
+          cached.lastHeight !== height ||
+          cached.lastPixels !== pixels ||
+          cached.lastColorMode !== curColorMode ||
+          (curColorMode === 'indexed' && cached.lastPalette !== palette)
+        ) {
+          if (cached) releaseCanvas(cached.canvas);
+          const c = document.createElement('canvas');
+          c.width = width;
+          c.height = height;
+          const cCtx = c.getContext('2d')!;
+          const seedBmp = curColorMode === 'rgba' ? getHydratedSeedBitmap(pixels) : null;
+          if (seedBmp && seedBmp.width === width && seedBmp.height === height) {
+            cCtx.drawImage(seedBmp, 0, 0);
+            releaseHydratedSeedBitmap(pixels);
+          } else {
             uploadPixelsToCanvas(cCtx, pixels, width, height, curColorMode, paletteUint32, () =>
               cCtx.createImageData(width, height)
             );
-            cached = {
-              canvas: c,
-              ctx: cCtx,
-              lastPixels: pixels,
-              lastPalette: palette,
-              lastColorMode: curColorMode,
-              lastWidth: width,
-              lastHeight: height,
-            };
-            layerCanvasCacheRef.current.set(layer.id, cached);
           }
-          drawSrc = cached.canvas;
+          cached = {
+            canvas: c,
+            ctx: cCtx,
+            lastPixels: pixels,
+            lastPalette: palette,
+            lastColorMode: curColorMode,
+            lastWidth: width,
+            lastHeight: height,
+          };
+          layerCanvasCacheRef.current.set(layer.id, cached);
         }
-
-        offCtx.globalAlpha = effOpacity / 100;
-        offCtx.globalCompositeOperation = getCompositeOp(layer.blendMode);
-        offCtx.drawImage(drawSrc, 0, 0);
-        offCtx.globalAlpha = 1;
-        offCtx.globalCompositeOperation = 'source-over';
       }
 
-      directLayerIdRef.current = null;
-      lastCompositeMetaRef.current = null;
-      presentSourceRef.current = offscreen;
-      presentSourceAlphaRef.current = 1;
-      invalidateMipmaps(offscreen, width, height);
+      liveOpacityViewportModeRef.current = true;
       presentArtViewport();
     };
 
     return subscribeLiveLayerOpacity(handleLiveOpacity);
-  }, [presentArtViewport, invalidateMipmaps]);
+  }, [presentArtViewport]);
 
   // Subscribe to lightweight live filled-shape vector previews (zero React re-renders during drag)
   useEffect(() => {
@@ -2484,77 +2797,172 @@ export const Canvas: React.FC<CanvasProps> = ({
         ctx.restore();
     }
 
-    // 3. Draw Selection (Marching Ants)
+    // 3. Draw Selection (Marching Ants with cached Path2D & sub-pixel decimation for 4K selections)
+    const drag = transformDragRef.current;
+    const dragIsScaling = drag?.mode === 'scale';
+    const dragIsRotating = drag?.mode === 'rotate';
+    const dragIsMoving = drag?.mode === 'move';
+    const dragCurrentBox = dragIsScaling ? drag.currentBox : null;
+    const dragRotationPivot = dragIsRotating ? drag.rotationPivot : null;
+    const dragRotationAngle = dragIsRotating ? drag.rotationAngle : 0;
+    const dragMoveOffset = dragIsMoving ? drag.moveOffset : null;
+
     if (selectionMask && selectionMask.size > 0) {
       ctx.save();
       ctx.translate(px, py);
       
-      if (isScaling && currentBox) {
+      if (dragIsScaling && dragCurrentBox) {
           ctx.beginPath();
-          ctx.rect(currentBox.x * z, currentBox.y * z, currentBox.w * z, currentBox.h * z);
+          ctx.rect(dragCurrentBox.x * z, dragCurrentBox.y * z, dragCurrentBox.w * z, dragCurrentBox.h * z);
           ctx.lineWidth = 1;
           ctx.setLineDash([]); ctx.strokeStyle = '#000000'; ctx.stroke();
           ctx.setLineDash([4, 4]); ctx.lineDashOffset = -dashOffset; ctx.strokeStyle = '#ffffff'; ctx.stroke();
       } else {
-          if (isRotating && rotationPivot) {
-            const rpx = rotationPivot.x * z; const rpy = rotationPivot.y * z;
-            ctx.translate(rpx, rpy); ctx.rotate(rotationAngle); ctx.translate(-rpx, -rpy);
+          if (dragIsRotating && dragRotationPivot) {
+            const rpx = dragRotationPivot.x * z; const rpy = dragRotationPivot.y * z;
+            ctx.translate(rpx, rpy); ctx.rotate(dragRotationAngle); ctx.translate(-rpx, -rpy);
           }
           
-          ctx.beginPath(); ctx.lineWidth = 1;
-          const ox = (isMoving && !isRotating) ? moveOffset.x : 0;
-          const oy = (isMoving && !isRotating) ? moveOffset.y : 0;
+          const ox = dragMoveOffset ? dragMoveOffset.x : 0;
+          const oy = dragMoveOffset ? dragMoveOffset.y : 0;
           
-          if (selectionBorderSegments) {
-            if (!isRotating) {
-              const cWidth = containerSize.width || canvas.width / dpr;
-              const cHeight = containerSize.height || canvas.height / dpr;
-              const visMinX = (-px) / z - ox - 2;
-              const visMaxX = (cWidth - px) / z - ox + 2;
-              const visMinY = (-py) / z - oy - 2;
-              const visMaxY = (cHeight - py) / z - oy + 2;
+          if (selectionBorderSegments && selectionBorderSegments.length > 0) {
+            const cWidth = containerSize.width || canvas.width / dpr;
+            const cHeight = containerSize.height || canvas.height / dpr;
+            const reqMinX = (-px) / z - ox - 2;
+            const reqMaxX = (cWidth - px) / z - ox + 2;
+            const reqMinY = (-py) / z - oy - 2;
+            const reqMaxY = (cHeight - py) / z - oy + 2;
 
-              for (let i = 0; i < selectionBorderSegments.length; i++) {
-                const seg = selectionBorderSegments[i];
-                const sMinX = seg.x1 < seg.x2 ? seg.x1 : seg.x2;
-                const sMaxX = seg.x1 > seg.x2 ? seg.x1 : seg.x2;
-                const sMinY = seg.y1 < seg.y2 ? seg.y1 : seg.y2;
-                const sMaxY = seg.y1 > seg.y2 ? seg.y1 : seg.y2;
-                if (sMaxX < visMinX || sMinX > visMaxX || sMaxY < visMinY || sMinY > visMaxY) {
-                  continue;
+            let cachedPath = selectionPathCacheRef.current;
+            const pathCacheHit =
+              cachedPath !== null &&
+              cachedPath.segments === selectionBorderSegments &&
+              cachedPath.zoom === z &&
+              cachedPath.isRotated === dragIsRotating &&
+              (dragIsRotating ||
+                cachedPath.coversAll ||
+                (reqMinX >= cachedPath.visMinX &&
+                  reqMaxX <= cachedPath.visMaxX &&
+                  reqMinY >= cachedPath.visMinY &&
+                  reqMaxY <= cachedPath.visMaxY));
+
+            if (!pathCacheHit) {
+              const path = new Path2D();
+              const segCount = selectionBorderSegments.length;
+              const padX = (cWidth / Math.max(z, 0.05)) * 0.25;
+              const padY = (cHeight / Math.max(z, 0.05)) * 0.25;
+              const padMinX = reqMinX - padX;
+              const padMaxX = reqMaxX + padX;
+              const padMinY = reqMinY - padY;
+              const padMaxY = reqMaxY + padY;
+
+              const coversAll = dragIsRotating || segCount <= 20_000;
+              const shouldCull = !coversAll;
+              // For huge zoomed-out 4K magic-wand selections, deduplicate sub-pixel segments
+              // into 2x2 screen-pixel cells so Path2D stroking stays <1ms at 25 FPS.
+              const useScreenDecimation = segCount > 8_000 && z < 1;
+
+              let decGrid: Uint32Array | null = null;
+              let decOriginX = 0;
+              let decOriginY = 0;
+              let decGridW = 0;
+              let decGridH = 0;
+              let decCellPx = 2;
+
+              if (useScreenDecimation) {
+                const spanMinX = shouldCull ? Math.max(0, padMinX) : 0;
+                const spanMaxX = shouldCull ? Math.min(width, padMaxX) : width;
+                const spanMinY = shouldCull ? Math.max(0, padMinY) : 0;
+                const spanMaxY = shouldCull ? Math.min(height, padMaxY) : height;
+                decOriginX = Math.floor((spanMinX * z) / decCellPx);
+                decOriginY = Math.floor((spanMinY * z) / decCellPx);
+                decGridW = Math.max(1, Math.ceil(((spanMaxX - spanMinX) * z) / decCellPx) + 2);
+                decGridH = Math.max(1, Math.ceil(((spanMaxY - spanMinY) * z) / decCellPx) + 2);
+                if (decGridW * decGridH > 2_000_000) {
+                  decCellPx = 4;
+                  decOriginX = Math.floor((spanMinX * z) / decCellPx);
+                  decOriginY = Math.floor((spanMinY * z) / decCellPx);
+                  decGridW = Math.max(1, Math.ceil(((spanMaxX - spanMinX) * z) / decCellPx) + 2);
+                  decGridH = Math.max(1, Math.ceil(((spanMaxY - spanMinY) * z) / decCellPx) + 2);
                 }
-                ctx.moveTo((seg.x1 + ox) * z, (seg.y1 + oy) * z);
-                ctx.lineTo((seg.x2 + ox) * z, (seg.y2 + oy) * z);
+                decGrid = new Uint32Array(((decGridW * decGridH) + 31) >>> 5);
               }
-            } else {
-              for (let i = 0; i < selectionBorderSegments.length; i++) {
-                const seg = selectionBorderSegments[i];
-                ctx.moveTo((seg.x1 + ox) * z, (seg.y1 + oy) * z);
-                ctx.lineTo((seg.x2 + ox) * z, (seg.y2 + oy) * z);
-              }
-            }
-          }
-          // 1st pass: Solid black line for crisp contrast
-          ctx.setLineDash([]);
-          ctx.strokeStyle = '#000000';
-          ctx.stroke();
 
-          // 2nd pass: Animated white dashed marching ants
-          ctx.setLineDash([4, 4]);
-          ctx.lineDashOffset = -dashOffset;
-          ctx.strokeStyle = '#ffffff';
-          ctx.stroke();
+              for (let i = 0; i < segCount; i++) {
+                const seg = selectionBorderSegments[i];
+                if (shouldCull) {
+                  const sMinX = seg.x1 < seg.x2 ? seg.x1 : seg.x2;
+                  const sMaxX = seg.x1 > seg.x2 ? seg.x1 : seg.x2;
+                  const sMinY = seg.y1 < seg.y2 ? seg.y1 : seg.y2;
+                  const sMaxY = seg.y1 > seg.y2 ? seg.y1 : seg.y2;
+                  if (sMaxX < padMinX || sMinX > padMaxX || sMaxY < padMinY || sMinY > padMaxY) {
+                    continue;
+                  }
+                }
+                const sx1 = seg.x1 * z;
+                const sy1 = seg.y1 * z;
+                const sx2 = seg.x2 * z;
+                const sy2 = seg.y2 * z;
+
+                if (decGrid && Math.abs(sx2 - sx1) + Math.abs(sy2 - sy1) < 1.5) {
+                  const cx = Math.floor(((sx1 + sx2) * 0.5) / decCellPx) - decOriginX;
+                  const cy = Math.floor(((sy1 + sy2) * 0.5) / decCellPx) - decOriginY;
+                  if (cx >= 0 && cx < decGridW && cy >= 0 && cy < decGridH) {
+                    const bitIdx = cy * decGridW + cx;
+                    const wordIdx = bitIdx >>> 5;
+                    const mask = 1 << (bitIdx & 31);
+                    if ((decGrid[wordIdx] & mask) !== 0) continue;
+                    decGrid[wordIdx] |= mask;
+                  }
+                }
+
+                path.moveTo(sx1, sy1);
+                path.lineTo(sx2, sy2);
+              }
+
+              cachedPath = {
+                segments: selectionBorderSegments,
+                zoom: z,
+                visMinX: padMinX,
+                visMaxX: padMaxX,
+                visMinY: padMinY,
+                visMaxY: padMaxY,
+                coversAll,
+                isRotated: dragIsRotating,
+                path,
+              };
+              selectionPathCacheRef.current = cachedPath;
+            }
+
+            ctx.save();
+            if (ox !== 0 || oy !== 0) {
+              ctx.translate(ox * z, oy * z);
+            }
+            ctx.lineWidth = 1;
+            // 1st pass: Solid black line for crisp contrast
+            ctx.setLineDash([]);
+            ctx.strokeStyle = '#000000';
+            ctx.stroke(cachedPath.path);
+
+            // 2nd pass: Animated white dashed marching ants
+            ctx.setLineDash([4, 4]);
+            ctx.lineDashOffset = -dashOffset;
+            ctx.strokeStyle = '#ffffff';
+            ctx.stroke(cachedPath.path);
+            ctx.restore();
+          }
       }
 
       // Transformation Handles
-      if (tool === 'move' && !isMoving) {
-          const box = isScaling && currentBox ? currentBox : selectionBoundingBox;
+      if (tool === 'move' && !dragIsMoving) {
+          const box = dragIsScaling && dragCurrentBox ? dragCurrentBox : selectionBoundingBox;
           if (box) {
-            if (!isScaling) {
+            if (!dragIsScaling) {
                 const hx = (box.x + box.w / 2) * z;
                 const hy = (box.y - 1.5) * z;
                 ctx.setLineDash([]); ctx.strokeStyle = 'white'; ctx.beginPath(); ctx.moveTo(hx, box.y * z); ctx.lineTo(hx, hy); ctx.stroke();
-                ctx.fillStyle = isRotating ? 'white' : 'rgba(255,255,255,0.8)';
+                ctx.fillStyle = dragIsRotating ? 'white' : 'rgba(255,255,255,0.8)';
                 ctx.beginPath(); ctx.arc(hx, hy, 4, 0, Math.PI * 2); ctx.fill(); ctx.strokeStyle = 'black'; ctx.stroke();
             }
             const hs = 4;
@@ -2571,6 +2979,8 @@ export const Canvas: React.FC<CanvasProps> = ({
           }
       }
       ctx.restore();
+    } else {
+      selectionPathCacheRef.current = null;
     }
 
     // 4. Draw Active Selection Preview (Rect/Ellipse/Lasso)
@@ -2683,7 +3093,7 @@ export const Canvas: React.FC<CanvasProps> = ({
     // 6. Draw Brush Preview (Optimized with direct rect & contour caching)
     const isBrushTool = ['pencil', 'eraser', 'smudge', 'blur', 'sharpen', 'color-replace'].includes(tool);
     const isOtherToolWithPreview = ['bucket', 'line', 'rect', 'filled-rect', 'ellipse', 'filled-ellipse', 'eyedropper'].includes(tool);
-    if (cursorPos && !isMoving && !isRotating && !isScaling && (isBrushTool || (!isDrawing && isOtherToolWithPreview))) {
+    if (cursorPos && !drag && (isBrushTool || (!isDrawing && isOtherToolWithPreview))) {
         const { x, y } = cursorPos;
         const size = (tool === 'bucket' || tool === 'eyedropper') ? 1 : brushSize;
         const startOffset = Math.floor(size / 2);
@@ -2727,7 +3137,7 @@ export const Canvas: React.FC<CanvasProps> = ({
     }
 
     ctx.restore();
-  }, [projectId, containerSize, showGrid, width, height, symmetryX, symmetryY, tool, brushSize, brushShape, selectionMask, selectionBorderSegments, selectionBoundingBox, startPos, polyPoints, isMoving, isDrawing, moveOffset, isRotating, rotationAngle, rotationPivot, isScaling, currentBox]);
+  }, [projectId, containerSize, showGrid, width, height, symmetryX, symmetryY, tool, brushSize, brushShape, selectionMask, selectionBorderSegments, selectionBoundingBox, startPos, polyPoints, isDrawing, activeTransformMode]);
 
   useLayoutEffect(() => {
     renderUIRef.current = renderUI;

@@ -27,6 +27,11 @@ import {
   extractRectPatch,
   applyRectPatch,
   buildLayerPatch,
+  buildLayerPatchFromRect,
+  prepareCoWGrid,
+  getPixelGridHasContent,
+  setPixelGridHasContent,
+  markPixelGridContentFromPatch,
 } from './utils/pixelBuffer';
 import { parseAsepriteAsync, decodeImageFileAsync } from './utils/asepriteWorkerClient';
 import {
@@ -61,6 +66,11 @@ export {
   extractRectPatch,
   applyRectPatch,
   buildLayerPatch,
+  buildLayerPatchFromRect,
+  prepareCoWGrid,
+  getPixelGridHasContent,
+  setPixelGridHasContent,
+  markPixelGridContentFromPatch,
   SelectionMask,
 };
 export type { SelectionBounds };
@@ -345,7 +355,9 @@ export const floodFillInPlace = (
   width: number,
   height: number,
   contiguous: boolean = true,
-  selection?: SelectionMask | null
+  selection?: SelectionMask | null,
+  outBounds?: { minX: number; minY: number; maxX: number; maxY: number } | null,
+  recordSpans?: number[] | null
 ): boolean => {
   if (startX < 0 || startX >= width || startY < 0 || startY >= height) return false;
   const startIndex = startY * width + startX;
@@ -357,17 +369,56 @@ export const floodFillInPlace = (
   if (!contiguous) {
     let changed = false;
     if (selection) {
-      selection.forEach((i) => {
+      selection.forEachCoord((x, y, i) => {
         if (pixels[i] === targetValue) {
           pixels[i] = fillValue;
           changed = true;
+          if (outBounds) {
+            if (x < outBounds.minX) outBounds.minX = x;
+            if (x > outBounds.maxX) outBounds.maxX = x;
+            if (y < outBounds.minY) outBounds.minY = y;
+            if (y > outBounds.maxY) outBounds.maxY = y;
+          }
+          if (recordSpans) {
+            recordSpans.push(y, x, x);
+          }
         }
       });
     } else {
-      for (let i = 0; i < pixels.length; i++) {
-        if (pixels[i] === targetValue) {
-          pixels[i] = fillValue;
-          changed = true;
+      for (let y = 0; y < height; y++) {
+        const rowOff = y * width;
+        let runStart = -1;
+        for (let x = 0; x < width; x++) {
+          const i = rowOff + x;
+          if (pixels[i] === targetValue) {
+            pixels[i] = fillValue;
+            changed = true;
+            if (runStart === -1) runStart = x;
+          } else if (runStart !== -1) {
+            const runEnd = x - 1;
+            if (outBounds) {
+              if (runStart < outBounds.minX) outBounds.minX = runStart;
+              if (runEnd > outBounds.maxX) outBounds.maxX = runEnd;
+              if (y < outBounds.minY) outBounds.minY = y;
+              if (y > outBounds.maxY) outBounds.maxY = y;
+            }
+            if (recordSpans) {
+              recordSpans.push(y, runStart, runEnd);
+            }
+            runStart = -1;
+          }
+        }
+        if (runStart !== -1) {
+          const runEnd = width - 1;
+          if (outBounds) {
+            if (runStart < outBounds.minX) outBounds.minX = runStart;
+            if (runEnd > outBounds.maxX) outBounds.maxX = runEnd;
+            if (y < outBounds.minY) outBounds.minY = y;
+            if (y > outBounds.maxY) outBounds.maxY = y;
+          }
+          if (recordSpans) {
+            recordSpans.push(y, runStart, runEnd);
+          }
         }
       }
     }
@@ -401,6 +452,15 @@ export const floodFillInPlace = (
     }
 
     pixels.fill(fillValue, rowOff + lx, rowOff + rx + 1);
+    if (outBounds) {
+      if (lx < outBounds.minX) outBounds.minX = lx;
+      if (rx > outBounds.maxX) outBounds.maxX = rx;
+      if (y < outBounds.minY) outBounds.minY = y;
+      if (y > outBounds.maxY) outBounds.maxY = y;
+    }
+    if (recordSpans) {
+      recordSpans.push(y, lx, rx);
+    }
 
     // Enqueue seed spans on row above and row below
     if (y > 0) {
@@ -1564,25 +1624,19 @@ export const prepareRotSpriteBuffer = (
   return { pixels: scaled.pixels, width: scaled.width, height: scaled.height, scale: 1 << passes, box };
 };
 
-export const rotateSelectionPixels = (
-    selection: SelectionMask, 
-    layerPixels: PixelGrid, 
-    angleRad: number, 
+export const getRotatedSelectionBounds = (
+    selection: SelectionMask,
+    angleRad: number,
     pivot: Position,
     width: number,
-    height: number,
-    algorithm: 'nearest' | 'rotsprite',
-    precomputedScale8x?: RotSpritePrecomputedBuffer | null
-): PixelGrid => {
-    const newPixels = createPixelGrid(width * height);
-    if (!selection || selection.size === 0) return newPixels;
+    height: number
+): { minX: number; minY: number; maxX: number; maxY: number; box: { x: number; y: number; w: number; h: number } } | null => {
+    if (!selection || selection.size === 0) return null;
+    const box = getSelectionBoundingBox(selection, width);
+    if (box.w <= 0 || box.h <= 0) return null;
 
     const cos = Math.cos(angleRad);
     const sin = Math.sin(angleRad);
-
-    const box = precomputedScale8x ? precomputedScale8x.box : getSelectionBoundingBox(selection, width);
-    if (box.w <= 0 || box.h <= 0) return newPixels;
-
     const corners = [
         { x: box.x, y: box.y },
         { x: box.x + box.w, y: box.y },
@@ -1592,7 +1646,6 @@ export const rotateSelectionPixels = (
 
     let minTargetX = Infinity, maxTargetX = -Infinity;
     let minTargetY = Infinity, maxTargetY = -Infinity;
-
     for (let i = 0; i < 4; i++) {
         const tx = corners[i].x - pivot.x;
         const ty = corners[i].y - pivot.y;
@@ -1608,11 +1661,66 @@ export const rotateSelectionPixels = (
     const maxX = Math.min(width - 1, Math.ceil(maxTargetX) + 1);
     const minY = Math.max(0, Math.floor(minTargetY) - 1);
     const maxY = Math.min(height - 1, Math.ceil(maxTargetY) + 1);
+    return { minX, minY, maxX, maxY, box };
+};
 
-    const effectiveRotSprite =
-      algorithm === 'rotsprite'
-        ? (precomputedScale8x ?? prepareRotSpriteBuffer(selection, layerPixels, width))
-        : null;
+/**
+ * Writes rotated selection pixels directly into targetPixels (preserving non-zero overlays),
+ * reading source pixels from a tight snapshot rect (srcRect) or full-canvas sourcePixels.
+ * Eliminates the extra 33 MB intermediate rotatedPixels buffer and 8.3M-pixel merge loop on 4K.
+ */
+export const applyRotateSelectionInto = (
+    selection: SelectionMask,
+    targetPixels: PixelGrid,
+    angleRad: number,
+    pivot: Position,
+    width: number,
+    height: number,
+    algorithm: 'nearest' | 'rotsprite',
+    srcRect: { x: number; y: number; w: number; h: number; data: Uint32Array } | null,
+    fullSourcePixels: PixelGrid | null,
+    precomputedScale8x?: RotSpritePrecomputedBuffer | null
+): void => {
+    const rotBounds = getRotatedSelectionBounds(selection, angleRad, pivot, width, height);
+    if (!rotBounds) return;
+    const { minX, minY, maxX, maxY, box } = rotBounds;
+    if (maxX < minX || maxY < minY) return;
+
+    const readSource = (sx: number, sy: number): PixelValue => {
+      if (srcRect) {
+        return srcRect.data[(sy - srcRect.y) * srcRect.w + (sx - srcRect.x)];
+      }
+      return fullSourcePixels ? fullSourcePixels[sy * width + sx] : EMPTY_PIXEL;
+    };
+
+    const cos = Math.cos(angleRad);
+    const sin = Math.sin(angleRad);
+
+    let effectiveRotSprite: RotSpritePrecomputedBuffer | null = null;
+    if (algorithm === 'rotsprite') {
+      if (precomputedScale8x) {
+        effectiveRotSprite = precomputedScale8x;
+      } else {
+        const passes = getSafeRotSpritePasses(box.w, box.h);
+        if (passes > 0) {
+          const subGrid = createPixelGrid(box.w * box.h);
+          selection.forEachCoord((x, y) => {
+            subGrid[(y - box.y) * box.w + (x - box.x)] = readSource(x, y);
+          });
+          let scaled = { pixels: subGrid, width: box.w, height: box.h };
+          for (let i = 0; i < passes; i++) {
+            scaled = scale2xPass(scaled.pixels, scaled.width, scaled.height);
+          }
+          effectiveRotSprite = {
+            pixels: scaled.pixels,
+            width: scaled.width,
+            height: scaled.height,
+            scale: 1 << passes,
+            box,
+          };
+        }
+      }
+    }
 
     if (effectiveRotSprite) {
         const scale = effectiveRotSprite.scale;
@@ -1626,12 +1734,13 @@ export const rotateSelectionPixels = (
                 const tx = x + 0.5 - pivot.x;
                 const srcX_orig = tx * cos + ty * sin + pivot.x;
                 const srcY_orig = -tx * sin + ty * cos + pivot.y;
-                
                 const floorX = Math.floor((srcX_orig - box.x) * scale);
                 const floorY = Math.floor((srcY_orig - box.y) * scale);
-                
                 if (floorX >= 0 && floorX < scaledW && floorY >= 0 && floorY < scaledH) {
-                    newPixels[rowOff + x] = scaledPx[floorY * scaledW + floorX];
+                    const rv = scaledPx[floorY * scaledW + floorX];
+                    if (rv !== EMPTY_PIXEL) {
+                        targetPixels[rowOff + x] = rv;
+                    }
                 }
             }
         }
@@ -1643,16 +1752,32 @@ export const rotateSelectionPixels = (
                 const tx = x + 0.5 - pivot.x;
                 const srcX = Math.floor(tx * cos + ty * sin + pivot.x);
                 const srcY = Math.floor(-tx * sin + ty * cos + pivot.y);
-                
                 if (srcX >= 0 && srcX < width && srcY >= 0 && srcY < height) {
                     const srcIdx = srcY * width + srcX;
                     if (selection.has(srcIdx)) {
-                        newPixels[rowOff + x] = layerPixels[srcIdx] ?? EMPTY_PIXEL;
+                        const rv = readSource(srcX, srcY);
+                        if (rv !== EMPTY_PIXEL) {
+                            targetPixels[rowOff + x] = rv;
+                        }
                     }
                 }
             }
         }
     }
+};
+
+export const rotateSelectionPixels = (
+    selection: SelectionMask, 
+    layerPixels: PixelGrid, 
+    angleRad: number, 
+    pivot: Position,
+    width: number,
+    height: number,
+    algorithm: 'nearest' | 'rotsprite',
+    precomputedScale8x?: RotSpritePrecomputedBuffer | null
+): PixelGrid => {
+    const newPixels = createPixelGrid(width * height);
+    applyRotateSelectionInto(selection, newPixels, angleRad, pivot, width, height, algorithm, null, layerPixels, precomputedScale8x);
     return newPixels;
 };
 
@@ -1728,18 +1853,21 @@ export const rotateSelectionMask = (
 };
 
 /**
- * Scales selection pixels using Nearest Neighbor reverse-mapping.
+ * Writes scaled selection pixels directly into targetPixels (preserving non-zero overlays),
+ * reading source pixels from a tight snapshot rect (srcRect) or full-canvas sourcePixels.
+ * Eliminates the extra 33 MB intermediate scaledPixels buffer and 8.3M-pixel merge loop on 4K.
  */
-export const scaleSelectionPixels = (
+export const applyScaleSelectionInto = (
     selection: SelectionMask,
-    layerPixels: PixelGrid,
+    targetPixels: PixelGrid,
     srcBox: { x: number, y: number, w: number, h: number },
     destBox: { x: number, y: number, w: number, h: number },
     width: number,
-    height: number
-): PixelGrid => {
-    const newPixels = createPixelGrid(width * height);
-    if (srcBox.w <= 0 || srcBox.h <= 0 || destBox.w <= 0 || destBox.h <= 0) return newPixels;
+    height: number,
+    srcRect: { x: number; y: number; w: number; h: number; data: Uint32Array } | null,
+    fullSourcePixels: PixelGrid | null
+): void => {
+    if (srcBox.w <= 0 || srcBox.h <= 0 || destBox.w <= 0 || destBox.h <= 0) return;
 
     const invDestW = srcBox.w / destBox.w;
     const invDestH = srcBox.h / destBox.h;
@@ -1760,11 +1888,31 @@ export const scaleSelectionPixels = (
             if (sx >= srcBox.x && sx < srcBox.x + srcBox.w) {
                 const srcIdx = srcRow + sx;
                 if (selection.has(srcIdx)) {
-                    newPixels[dstRow + targetX] = layerPixels[srcIdx];
+                    const sv = srcRect
+                      ? srcRect.data[(sy - srcRect.y) * srcRect.w + (sx - srcRect.x)]
+                      : (fullSourcePixels ? fullSourcePixels[srcIdx] : EMPTY_PIXEL);
+                    if (sv !== EMPTY_PIXEL) {
+                        targetPixels[dstRow + targetX] = sv;
+                    }
                 }
             }
         }
     }
+};
+
+/**
+ * Scales selection pixels using Nearest Neighbor reverse-mapping.
+ */
+export const scaleSelectionPixels = (
+    selection: SelectionMask,
+    layerPixels: PixelGrid,
+    srcBox: { x: number, y: number, w: number, h: number },
+    destBox: { x: number, y: number, w: number, h: number },
+    width: number,
+    height: number
+): PixelGrid => {
+    const newPixels = createPixelGrid(width * height);
+    applyScaleSelectionInto(selection, newPixels, srcBox, destBox, width, height, null, layerPixels);
     return newPixels;
 };
 

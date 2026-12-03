@@ -112,6 +112,69 @@ export const createAliasedPixelGridView = (grid: PixelGrid): PixelGrid =>
   new Uint32Array(grid.buffer, grid.byteOffset, grid.length);
 
 /**
+ * Prepares a writable PixelGrid using Copy-on-Write:
+ * - If basePixels is unshared, aliases its ArrayBuffer (0-byte allocation) for in-place mutation.
+ * - Otherwise clones basePixels (or allocates a fresh grid if absent).
+ */
+export const prepareCoWGrid = (
+  basePixels: PixelGrid | null | undefined,
+  totalPixels: number
+): { grid: PixelGrid; isInPlace: boolean } => {
+  if (basePixels && !isPixelGridBufferShared(basePixels)) {
+    return { grid: createAliasedPixelGridView(basePixels), isInPlace: true };
+  }
+  return {
+    grid: basePixels ? clonePixelGrid(basePixels) : createPixelGrid(totalPixels),
+    isInPlace: false,
+  };
+};
+
+// Tracks whether a PixelGrid is known to contain at least one non-empty pixel,
+// avoiding 8.3M-pixel scans in Timeline.tsx on every stroke of a 4K image.
+const gridHasContentCache = new WeakMap<PixelGrid, boolean>();
+
+export const setPixelGridHasContent = (
+  grid: PixelGrid | null | undefined,
+  hasContent: boolean
+): void => {
+  if (grid && grid.length > 0) {
+    gridHasContentCache.set(grid, hasContent);
+  }
+};
+
+export const markPixelGridContentFromPatch = (
+  grid: PixelGrid | null | undefined,
+  beforeGrid: PixelGrid | null | undefined,
+  patchData: Uint32Array
+): void => {
+  if (!grid || grid.length === 0) return;
+  for (let i = 0; i < patchData.length; i++) {
+    if (patchData[i] !== EMPTY_PIXEL) {
+      gridHasContentCache.set(grid, true);
+      return;
+    }
+  }
+  if (beforeGrid && gridHasContentCache.get(beforeGrid) === false) {
+    gridHasContentCache.set(grid, false);
+  }
+};
+
+export const getPixelGridHasContent = (grid: PixelGrid | null | undefined): boolean => {
+  if (!grid || grid.length === 0) return false;
+  const cached = gridHasContentCache.get(grid);
+  if (cached !== undefined) return cached;
+  let found = false;
+  for (let i = 0; i < grid.length; i++) {
+    if (grid[i] !== EMPTY_PIXEL) {
+      found = true;
+      break;
+    }
+  }
+  gridHasContentCache.set(grid, found);
+  return found;
+};
+
+/**
  * Creates a zero-copy ImageData view directly over a little-endian RGBA PixelGrid's ArrayBuffer.
  * Avoids allocating and copying a full 33MB scratch ImageData buffer on 4K canvases.
  */
@@ -555,13 +618,87 @@ export const buildLayerPatch = (
   const w = maxX - minX + 1;
   const h = maxY - minY + 1;
 
+  const before = beforeGrid ? extractRectPatch(beforeGrid, width, minX, minY, w, h) : new Uint32Array(w * h);
+  const after = extractRectPatch(afterGrid, width, minX, minY, w, h);
+  markPixelGridContentFromPatch(afterGrid, beforeGrid, after);
+
   return {
     layerId,
     x: minX,
     y: minY,
     w,
     h,
-    before: beforeGrid ? extractRectPatch(beforeGrid, width, minX, minY, w, h) : new Uint32Array(w * h),
-    after: extractRectPatch(afterGrid, width, minX, minY, w, h),
+    before,
+    after,
+  };
+};
+
+/**
+ * Builds a minimal dirty-rect PixelLayerPatch by comparing two already-extracted rectangular
+ * buffers covering (rx, ry, rw, rh). Used by CoW in-place mutations that snapshot only the
+ * affected bounding box instead of cloning a full 33 MB 4K grid.
+ */
+export const buildLayerPatchFromRect = (
+  layerId: string,
+  rx: number,
+  ry: number,
+  rw: number,
+  rh: number,
+  beforeRect: Uint32Array,
+  afterRect: Uint32Array,
+  afterGrid?: PixelGrid | null,
+  beforeGrid?: PixelGrid | null
+): PixelLayerPatch | null => {
+  if (rw <= 0 || rh <= 0) return null;
+
+  let minX = rw;
+  let minY = rh;
+  let maxX = -1;
+  let maxY = -1;
+
+  for (let y = 0; y < rh; y++) {
+    const rowOff = y * rw;
+    for (let x = 0; x < rw; x++) {
+      const idx = rowOff + x;
+      if (beforeRect[idx] !== afterRect[idx]) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+
+  if (maxX < minX || maxY < minY) return null;
+
+  const tw = maxX - minX + 1;
+  const th = maxY - minY + 1;
+
+  let before: Uint32Array;
+  let after: Uint32Array;
+  if (minX === 0 && minY === 0 && tw === rw && th === rh) {
+    before = beforeRect;
+    after = afterRect;
+  } else {
+    before = new Uint32Array(tw * th);
+    after = new Uint32Array(tw * th);
+    for (let row = 0; row < th; row++) {
+      const srcStart = (minY + row) * rw + minX;
+      const dstStart = row * tw;
+      before.set(beforeRect.subarray(srcStart, srcStart + tw), dstStart);
+      after.set(afterRect.subarray(srcStart, srcStart + tw), dstStart);
+    }
+  }
+
+  markPixelGridContentFromPatch(afterGrid, beforeGrid, after);
+
+  return {
+    layerId,
+    x: rx + minX,
+    y: ry + minY,
+    w: tw,
+    h: th,
+    before,
+    after,
   };
 };

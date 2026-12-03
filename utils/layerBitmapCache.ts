@@ -1,5 +1,5 @@
 import { PixelGrid, ProjectState } from '../types';
-import { createPixelGrid, isLittleEndian } from './pixelBuffer';
+import { createPixelGrid, isLittleEndian, setPixelGridHasContent } from './pixelBuffer';
 import { decodeImageFileAsync } from './asepriteWorkerClient';
 
 export interface PendingLayerBitmap {
@@ -10,6 +10,9 @@ export interface PendingLayerBitmap {
   hydratedGrid: PixelGrid | null;
   released: boolean;
   closed: boolean;
+  bitmapClosed: boolean;
+  hydrationStarted: boolean;
+  seedCleanupTimer: number | null;
   onHydrated?: (hydrated: PixelGrid) => void;
   notified: boolean;
 }
@@ -19,6 +22,25 @@ const pendingBitmapByPlaceholder = new WeakMap<PixelGrid, PendingLayerBitmap>();
 
 // Hydrated PixelGrid -> original placeholder PixelGrid whose ImageBitmap was already drawn to layerCanvasCache
 const placeholderByHydratedGrid = new WeakMap<PixelGrid, PixelGrid>();
+
+// Hydrated PixelGrid -> entry whose GPU ImageBitmap is still open for fast GPU-to-GPU seeding into layerCanvasCache
+const seedEntryByHydratedGrid = new WeakMap<PixelGrid, PendingLayerBitmap>();
+
+const SEED_BITMAP_CLEANUP_MS = 15_000;
+
+function closeEntryBitmap(entry: PendingLayerBitmap): void {
+  if (entry.seedCleanupTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(entry.seedCleanupTimer);
+    entry.seedCleanupTimer = null;
+  }
+  if (entry.bitmapClosed) return;
+  entry.bitmapClosed = true;
+  try {
+    entry.bitmap.close();
+  } catch {
+    // Ignore already-closed bitmap
+  }
+}
 
 function notifyHydrated(entry: PendingLayerBitmap, hydrated: PixelGrid): void {
   if (entry.notified || entry.closed) return;
@@ -41,11 +63,22 @@ function finalizeHydration(
   entry.hydratedGrid = hydrated;
   entry.released = true;
   placeholderByHydratedGrid.set(hydrated, placeholder);
-  try {
-    entry.bitmap.close();
-  } catch {
-    // Ignore already-closed bitmap
+
+  // Keep entry.bitmap open briefly so Canvas can GPU-blit it into layerCanvasCache
+  // (1-2 ms GPU copy instead of 33 MB CPU->GPU putImageData + mipmap rebuild),
+  // with an automatic safety timeout if the tab is never rendered.
+  if (!entry.closed && !entry.bitmapClosed) {
+    seedEntryByHydratedGrid.set(hydrated, entry);
+    if (typeof window !== 'undefined' && entry.seedCleanupTimer === null) {
+      entry.seedCleanupTimer = window.setTimeout(() => {
+        entry.seedCleanupTimer = null;
+        closeEntryBitmap(entry);
+      }, SEED_BITMAP_CLEANUP_MS);
+    }
+  } else {
+    closeEntryBitmap(entry);
   }
+
   notifyHydrated(entry, hydrated);
   return hydrated;
 }
@@ -62,7 +95,9 @@ function extractBitmapToPixelGridSync(
   if (!ctx) {
     canvas.width = 0;
     canvas.height = 0;
-    return createPixelGrid(width * height);
+    const empty = createPixelGrid(width * height);
+    setPixelGridHasContent(empty, false);
+    return empty;
   }
   ctx.drawImage(bitmap, 0, 0);
   const imageData = ctx.getImageData(0, 0, width, height);
@@ -71,13 +106,18 @@ function extractBitmapToPixelGridSync(
 
   const raw = imageData.data;
   const pixelCount = width * height;
+  let hasContent = false;
   if (isLittleEndian && raw.byteOffset === 0 && raw.byteLength === raw.buffer.byteLength) {
     const u32 = new Uint32Array(raw.buffer);
     for (let i = 0; i < pixelCount; i++) {
-      if ((u32[i] >>> 24) === 0) {
+      const val = u32[i];
+      if ((val >>> 24) === 0) {
         u32[i] = 0;
+      } else {
+        hasContent = true;
       }
     }
+    setPixelGridHasContent(u32, hasContent);
     return u32;
   }
 
@@ -86,8 +126,10 @@ function extractBitmapToPixelGridSync(
     const a = raw[p + 3];
     if (a !== 0) {
       pixels[i] = ((a << 24) | (raw[p + 2] << 16) | (raw[p + 1] << 8) | raw[p]) >>> 0;
+      hasContent = true;
     }
   }
+  setPixelGridHasContent(pixels, hasContent);
   return pixels;
 }
 
@@ -111,6 +153,9 @@ export function createPendingBitmapGrid(
     hydratedGrid: null,
     released: false,
     closed: false,
+    bitmapClosed: false,
+    hydrationStarted: false,
+    seedCleanupTimer: null,
     notified: false,
   });
   return placeholder;
@@ -119,8 +164,28 @@ export function createPendingBitmapGrid(
 export function getPendingLayerBitmap(grid: PixelGrid | null | undefined): PendingLayerBitmap | null {
   if (!grid || grid.length !== 0) return null;
   const entry = pendingBitmapByPlaceholder.get(grid);
-  if (!entry || entry.released || entry.closed) return null;
+  if (!entry || entry.released || entry.closed || entry.bitmapClosed) return null;
   return entry;
+}
+
+/**
+ * Returns the still-open GPU ImageBitmap for a recently hydrated PixelGrid so Canvas can
+ * seed its per-layer GPU canvas via drawImage() instead of a 33 MB CPU->GPU putImageData.
+ * Call releaseHydratedSeedBitmap(grid) immediately after blitting.
+ */
+export function getHydratedSeedBitmap(grid: PixelGrid | null | undefined): ImageBitmap | null {
+  if (!grid || grid.length === 0) return null;
+  const entry = seedEntryByHydratedGrid.get(grid);
+  if (!entry || entry.closed || entry.bitmapClosed) return null;
+  return entry.bitmap;
+}
+
+export function releaseHydratedSeedBitmap(grid: PixelGrid | null | undefined): void {
+  if (!grid || grid.length === 0) return;
+  const entry = seedEntryByHydratedGrid.get(grid);
+  if (!entry) return;
+  seedEntryByHydratedGrid.delete(grid);
+  closeEntryBitmap(entry);
 }
 
 /**
@@ -137,7 +202,7 @@ export function isHydratedReplacementFor(
 
 /**
  * Returns the real PixelGrid for a layer. If the layer is still backed by a pending ImageBitmap
- * (e.g. user clicked a tool in the first ~150ms after opening a 4K photo), synchronously hydrates
+ * (e.g. user clicked a tool in the first ~250ms after opening a 4K photo), synchronously hydrates
  * it on demand so no tool or export ever sees empty pixels.
  */
 export function resolveHydratedPixelGrid(grid: PixelGrid | null | undefined): PixelGrid | null {
@@ -150,7 +215,9 @@ export function resolveHydratedPixelGrid(grid: PixelGrid | null | undefined): Pi
     notifyHydrated(entry, entry.hydratedGrid);
     return entry.hydratedGrid;
   }
-  if (entry.released || entry.closed) return createPixelGrid(entry.width * entry.height);
+  if (entry.released || entry.closed || entry.bitmapClosed) {
+    return createPixelGrid(entry.width * entry.height);
+  }
 
   const hydrated = extractBitmapToPixelGridSync(entry.bitmap, entry.width, entry.height);
   return finalizeHydration(grid, entry, hydrated);
@@ -217,7 +284,6 @@ export function samplePendingBitmapPixel(
 /**
  * Registers lazy on-demand hydration callbacks for any pending ImageBitmap layers
  * WITHOUT triggering an immediate second file decode or 33 MB CPU readback on open.
- * CPU hydration runs only when the user actually edits, reads pixels, or saves .aseprite.
  */
 export function registerProjectHydrationCallback(
   state: ProjectState,
@@ -261,7 +327,8 @@ export function startBackgroundProjectHydration(
         notifyHydrated(entry, entry.hydratedGrid);
         continue;
       }
-      if (entry.released) continue;
+      if (entry.released || entry.hydrationStarted) continue;
+      entry.hydrationStarted = true;
 
       decodeImageFileAsync(entry.file)
         .then((decoded) => {
@@ -282,7 +349,7 @@ export function startBackgroundProjectHydration(
             notifyHydrated(entry, entry.hydratedGrid);
             return;
           }
-          if (entry.released) return;
+          if (entry.released || entry.bitmapClosed) return;
           const hydrated = extractBitmapToPixelGridSync(entry.bitmap, entry.width, entry.height);
           finalizeHydration(placeholder, entry, hydrated);
         });
@@ -291,25 +358,86 @@ export function startBackgroundProjectHydration(
 }
 
 /**
- * Releases any still-pending ImageBitmaps when a project is closed before hydration completes.
+ * Registers immediate sync-fallback callbacks on open, then schedules off-main-thread
+ * worker hydration once the initial paint settles (via delay + requestIdleCallback).
+ * Eliminates the 150-400ms first-click freeze on opened 4K photos without slowing initial paint.
+ */
+export function scheduleBackgroundProjectHydration(
+  state: ProjectState,
+  onHydrated: (frameIndex: number, layerId: string, placeholder: PixelGrid, hydrated: PixelGrid) => void,
+  delayMs: number = 250
+): () => void {
+  registerProjectHydrationCallback(state, onHydrated);
+
+  let cancelled = false;
+  let timerId: number | null = null;
+  let idleId: number | null = null;
+
+  const kickOff = () => {
+    if (cancelled) return;
+    startBackgroundProjectHydration(state, onHydrated);
+  };
+
+  if (typeof window !== 'undefined') {
+    timerId = window.setTimeout(() => {
+      timerId = null;
+      if (cancelled) return;
+      const ric = (window as unknown as {
+        requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      }).requestIdleCallback;
+      if (typeof ric === 'function') {
+        idleId = ric(() => {
+          idleId = null;
+          kickOff();
+        }, { timeout: 1000 });
+      } else {
+        kickOff();
+      }
+    }, delayMs);
+  } else {
+    kickOff();
+  }
+
+  return () => {
+    cancelled = true;
+    if (timerId !== null && typeof window !== 'undefined') {
+      window.clearTimeout(timerId);
+      timerId = null;
+    }
+    if (idleId !== null && typeof window !== 'undefined') {
+      const cic = (window as unknown as { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback;
+      if (typeof cic === 'function') {
+        cic(idleId);
+      }
+      idleId = null;
+    }
+  };
+}
+
+/**
+ * Releases any still-pending or seed ImageBitmaps when a project is closed.
  */
 export function releasePendingProjectBitmaps(state: ProjectState): void {
   for (let fIdx = 0; fIdx < state.frames.length; fIdx++) {
     const layerData = state.frames[fIdx].layerData;
     for (const layerId in layerData) {
       const grid = layerData[layerId];
-      if (!grid || grid.length !== 0) continue;
-      const entry = pendingBitmapByPlaceholder.get(grid);
-      if (entry) {
-        entry.closed = true;
-        entry.onHydrated = undefined;
-        if (!entry.released) {
+      if (!grid) continue;
+      if (grid.length === 0) {
+        const entry = pendingBitmapByPlaceholder.get(grid);
+        if (entry) {
+          entry.closed = true;
+          entry.onHydrated = undefined;
           entry.released = true;
-          try {
-            entry.bitmap.close();
-          } catch {
-            // Ignore already-closed bitmap
-          }
+          closeEntryBitmap(entry);
+        }
+      } else {
+        const seedEntry = seedEntryByHydratedGrid.get(grid);
+        if (seedEntry) {
+          seedEntry.closed = true;
+          seedEntry.onHydrated = undefined;
+          seedEntryByHydratedGrid.delete(grid);
+          closeEntryBitmap(seedEntry);
         }
       }
     }
