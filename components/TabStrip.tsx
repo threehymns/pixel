@@ -1,4 +1,4 @@
-import React, { useRef, useEffect } from 'react';
+import React, { useRef, useEffect, useState } from 'react';
 import { ProjectTabItem } from '../hooks/useProject';
 import { Plus, X, Home } from './Icons';
 import { Tabs, TabsList, TabsTab } from './ui/tabs';
@@ -6,6 +6,7 @@ import { IconButton } from './ui/button';
 import { Separator } from './ui/separator';
 import { Tooltip, TooltipTrigger, TooltipContent } from './ui/tooltip';
 import { cn } from '../lib/utils';
+import { isFileDragEvent, extractDroppedFiles } from '../utils/fileDrop';
 
 interface TabStripProps {
   tabs: ProjectTabItem[];
@@ -13,6 +14,7 @@ interface TabStripProps {
   onSelectProject: (id: string) => void;
   onCloseProject: (id: string) => void;
   onNewProject: () => void;
+  onDropFiles?: (files: File[]) => void;
 }
 
 export const TabStrip: React.FC<TabStripProps> = ({
@@ -21,8 +23,54 @@ export const TabStrip: React.FC<TabStripProps> = ({
   onSelectProject,
   onCloseProject,
   onNewProject,
+  onDropFiles,
 }) => {
   const scrollRef = useRef<HTMLDivElement>(null);
+  const [isFileDragOver, setIsFileDragOver] = useState(false);
+
+  useEffect(() => {
+    if (!isFileDragOver) return;
+    const clear = () => setIsFileDragOver(false);
+    window.addEventListener('drop', clear);
+    window.addEventListener('dragend', clear);
+    return () => {
+      window.removeEventListener('drop', clear);
+      window.removeEventListener('dragend', clear);
+    };
+  }, [isFileDragOver]);
+
+  const handleDragEnter = (e: React.DragEvent) => {
+    if (!onDropFiles || !isFileDragEvent(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setIsFileDragOver(true);
+  };
+
+  const handleDragOver = (e: React.DragEvent) => {
+    if (!onDropFiles || !isFileDragEvent(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'copy';
+    if (!isFileDragOver) setIsFileDragOver(true);
+  };
+
+  const handleDragLeave = (e: React.DragEvent) => {
+    if (!isFileDragOver) return;
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setIsFileDragOver(false);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent) => {
+    if (!onDropFiles || !isFileDragEvent(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setIsFileDragOver(false);
+    const files = extractDroppedFiles(e);
+    if (files.length > 0) {
+      onDropFiles(files);
+    }
+  };
 
   useEffect(() => {
     if (scrollRef.current && activeProjectId !== 'home') {
@@ -39,7 +87,14 @@ export const TabStrip: React.FC<TabStripProps> = ({
       onValueChange={(next) => {
         if (next) onSelectProject(next);
       }}
-      className="flex h-8 shrink-0 items-end gap-1 overflow-hidden border-b border-border bg-background px-2 select-none"
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+      className={cn(
+        'flex h-8 shrink-0 items-end gap-1 overflow-hidden border-b border-border bg-background px-2 select-none transition-colors',
+        isFileDragOver && 'bg-primary/10 border-b-primary ring-1 ring-inset ring-primary/50'
+      )}
     >
       <TabsList
         aria-label="Open projects"
@@ -139,6 +194,12 @@ export const TabStrip: React.FC<TabStripProps> = ({
               </div>
             );
           })}
+          {isFileDragOver && (
+            <div className="pointer-events-none flex h-7 shrink-0 items-center gap-1.5 rounded-t-md border border-b-0 border-dashed border-primary bg-primary/15 px-2.5 text-xs font-medium text-primary">
+              <Plus size={12} />
+              <span>Open in new tab</span>
+            </div>
+          )}
         </div>
       </TabsList>
 

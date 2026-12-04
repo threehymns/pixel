@@ -21,7 +21,9 @@ import {
   ChevronsUpDown,
   X,
   Tag,
+  Layers,
 } from './Icons';
+import { isFileDragEvent, extractDroppedFiles } from '../utils/fileDrop';
 import {
   getPackedPalette255,
   pixelToPackedImageData,
@@ -341,6 +343,7 @@ interface LayersPanelProps {
   onRevertLayerPreview?: (id: string, snapshot: Partial<Layer>) => void;
   density?: 'compact' | 'touch';
   className?: string;
+  onDropImageFiles?: (files: File[]) => void;
 }
 
 interface DragState {
@@ -440,11 +443,9 @@ const LayerRow: React.FC<LayerRowProps> = ({
             draggable={!isAnyEditing && !isTouch}
             onDragStart={(e) => onDragStart(e, layer.id)}
             onDragOver={(e) => {
-              e.stopPropagation();
               onDragOver(e, layer);
             }}
             onDrop={(e) => {
-              e.stopPropagation();
               onDrop(e);
             }}
             onDragEnd={onDragEnd}
@@ -725,9 +726,55 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
   onRevertLayerPreview,
   density = 'compact',
   className,
+  onDropImageFiles,
 }) => {
   const isTouch = density === 'touch';
   const [dragState, setDragState] = useState<DragState | null>(null);
+  const [isFileDragOver, setIsFileDragOver] = useState(false);
+
+  useEffect(() => {
+    if (!isFileDragOver) return;
+    const clear = () => setIsFileDragOver(false);
+    window.addEventListener('drop', clear);
+    window.addEventListener('dragend', clear);
+    return () => {
+      window.removeEventListener('drop', clear);
+      window.removeEventListener('dragend', clear);
+    };
+  }, [isFileDragOver]);
+
+  const handlePanelFileDragEnter = (e: React.DragEvent) => {
+    if (!onDropImageFiles || !isFileDragEvent(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setIsFileDragOver(true);
+  };
+
+  const handlePanelFileDragOver = (e: React.DragEvent) => {
+    if (!onDropImageFiles || !isFileDragEvent(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'copy';
+    if (!isFileDragOver) setIsFileDragOver(true);
+  };
+
+  const handlePanelFileDragLeave = (e: React.DragEvent) => {
+    if (!isFileDragOver) return;
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setIsFileDragOver(false);
+    }
+  };
+
+  const handlePanelFileDrop = (e: React.DragEvent) => {
+    if (!onDropImageFiles || !isFileDragEvent(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setIsFileDragOver(false);
+    const files = extractDroppedFiles(e);
+    if (files.length > 0) {
+      onDropImageFiles(files);
+    }
+  };
   const dragStateRef = useRef<DragState | null>(null);
   const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
 
@@ -995,7 +1042,13 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
   const isAnyEditing = editingId !== null;
 
   return (
-    <div className={cn('flex flex-col bg-card select-none', className)}>
+    <div
+      onDragEnter={handlePanelFileDragEnter}
+      onDragOver={handlePanelFileDragOver}
+      onDragLeave={handlePanelFileDragLeave}
+      onDrop={handlePanelFileDrop}
+      className={cn('relative flex flex-col bg-card select-none', className)}
+    >
       <div
         className={cn(
           'flex shrink-0 items-center justify-between border-b border-border bg-background/50 px-2.5',
@@ -1349,6 +1402,15 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
           )}
         </ContextMenuContent>
       </ContextMenu>
+
+      {isFileDragOver && (
+        <div className="pointer-events-none absolute inset-1.5 z-50 flex flex-col items-center justify-center gap-1.5 rounded-md border-2 border-dashed border-primary bg-primary/15 px-3 text-center backdrop-blur-[1px]">
+          <Layers size={18} className="text-primary" />
+          <span className="text-xs font-semibold text-foreground">
+            Drop to add as layers
+          </span>
+        </div>
+      )}
     </div>
   );
 };

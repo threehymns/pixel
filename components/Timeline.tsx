@@ -22,8 +22,10 @@ import {
   ArrowRightLeft,
   ChevronsRightLeft,
   ChevronsLeftRight,
+  Layers,
 } from './Icons';
 import { getLayerParentMap, isLayerVisible } from '../utils';
+import { isFileDragEvent, extractDroppedFiles } from '../utils/fileDrop';
 import { getPendingLayerBitmap } from '../utils/layerBitmapCache';
 import { getPixelGridHasContent } from '../utils/pixelBuffer';
 import { Tooltip, TooltipTrigger, TooltipContent } from './ui/tooltip';
@@ -78,6 +80,7 @@ interface TimelineProps {
   ) => void;
   onReorderFrames: (fromIndex: number, toIndex: number) => void;
   density?: 'compact' | 'touch';
+  onDropImageFiles?: (files: File[]) => void;
 }
 
 interface DragState {
@@ -611,11 +614,9 @@ const TimelineLayerRow: React.FC<TimelineLayerRowProps> = ({
       draggable
       onDragStart={(e) => onDragStart(e, layer.id)}
       onDragOver={(e) => {
-        e.stopPropagation();
         onDragOver(e, layer);
       }}
       onDrop={(e) => {
-        e.stopPropagation();
         onDrop(e, layer.id);
       }}
       onDragEnd={onDragEnd}
@@ -876,9 +877,55 @@ export const Timeline: React.FC<TimelineProps> = ({
   onReorderLayers,
   onReorderFrames,
   density = 'compact',
+  onDropImageFiles,
 }) => {
   const isTouch = density === 'touch';
   const [dragState, setDragState] = useState<DragState | null>(null);
+  const [isFileDragOver, setIsFileDragOver] = useState(false);
+
+  useEffect(() => {
+    if (!isFileDragOver) return;
+    const clear = () => setIsFileDragOver(false);
+    window.addEventListener('drop', clear);
+    window.addEventListener('dragend', clear);
+    return () => {
+      window.removeEventListener('drop', clear);
+      window.removeEventListener('dragend', clear);
+    };
+  }, [isFileDragOver]);
+
+  const handleLayersFileDragEnter = (e: React.DragEvent) => {
+    if (!onDropImageFiles || !isFileDragEvent(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setIsFileDragOver(true);
+  };
+
+  const handleLayersFileDragOver = (e: React.DragEvent) => {
+    if (!onDropImageFiles || !isFileDragEvent(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'copy';
+    if (!isFileDragOver) setIsFileDragOver(true);
+  };
+
+  const handleLayersFileDragLeave = (e: React.DragEvent) => {
+    if (!isFileDragOver) return;
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setIsFileDragOver(false);
+    }
+  };
+
+  const handleLayersFileDrop = (e: React.DragEvent) => {
+    if (!onDropImageFiles || !isFileDragEvent(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setIsFileDragOver(false);
+    const files = extractDroppedFiles(e);
+    if (files.length > 0) {
+      onDropImageFiles(files);
+    }
+  };
   const [tagPopover, setTagPopover] = useState<{
     isOpen: boolean;
     tag: FrameTag;
@@ -1915,10 +1962,17 @@ export const Timeline: React.FC<TimelineProps> = ({
           >
             <Allotment.Pane minSize={100} preferredSize={sidebarWidth} priority={1 as any}>
               <div
-                ref={layersScrollRef}
-                onScroll={handleLayersScroll}
-                className="no-scrollbar flex h-full w-full flex-col overflow-x-hidden overflow-y-auto border-r border-border bg-card"
+                onDragEnter={handleLayersFileDragEnter}
+                onDragOver={handleLayersFileDragOver}
+                onDragLeave={handleLayersFileDragLeave}
+                onDrop={handleLayersFileDrop}
+                className="relative h-full w-full"
               >
+                <div
+                  ref={layersScrollRef}
+                  onScroll={handleLayersScroll}
+                  className="no-scrollbar flex h-full w-full flex-col overflow-x-hidden overflow-y-auto border-r border-border bg-card"
+                >
                 <div
                   onDragOver={handleLayerContainerDragOver}
                   onDrop={handleLayerContainerDrop}
@@ -1975,6 +2029,15 @@ export const Timeline: React.FC<TimelineProps> = ({
                         </button>
                       </>
                 </div>
+              </div>
+                {isFileDragOver && (
+                  <div className="pointer-events-none absolute inset-1 z-50 flex flex-col items-center justify-center gap-1 rounded-md border-2 border-dashed border-primary bg-primary/15 px-2 text-center backdrop-blur-[1px]">
+                    <Layers size={16} className="text-primary" />
+                    <span className="text-[11px] font-semibold text-foreground">
+                      Drop as layers
+                    </span>
+                  </div>
+                )}
               </div>
             </Allotment.Pane>
 

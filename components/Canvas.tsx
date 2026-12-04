@@ -30,6 +30,8 @@ import {
   PixelDirtyRect,
 } from '../utils/pixelBuffer';
 import { setLiveZoom } from '../hooks/useCursorStore';
+import { Layers } from './Icons';
+import { isFileDragEvent, extractDroppedFiles } from '../utils/fileDrop';
 import {
   subscribeLiveStroke,
   getLiveStroke,
@@ -317,6 +319,7 @@ interface CanvasProps {
   onZoom: (zoom: number) => void;
   onMousePosUpdate?: (pos: Position | null) => void;
   fitTrigger?: number;
+  onDropImageFiles?: (files: File[]) => void;
 }
 
 const TILE_OFFSETS = [
@@ -364,7 +367,54 @@ export const Canvas: React.FC<CanvasProps> = ({
   onZoom,
   onMousePosUpdate,
   fitTrigger,
+  onDropImageFiles,
 }) => {
+  const [isFileDragOver, setIsFileDragOver] = useState(false);
+
+  useEffect(() => {
+    if (!isFileDragOver) return;
+    const clear = () => setIsFileDragOver(false);
+    window.addEventListener('drop', clear);
+    window.addEventListener('dragend', clear);
+    return () => {
+      window.removeEventListener('drop', clear);
+      window.removeEventListener('dragend', clear);
+    };
+  }, [isFileDragOver]);
+
+  const handleCanvasDragEnter = (e: React.DragEvent) => {
+    if (!onDropImageFiles || !isFileDragEvent(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setIsFileDragOver(true);
+  };
+
+  const handleCanvasDragOver = (e: React.DragEvent) => {
+    if (!onDropImageFiles || !isFileDragEvent(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'copy';
+    if (!isFileDragOver) setIsFileDragOver(true);
+  };
+
+  const handleCanvasDragLeave = (e: React.DragEvent) => {
+    if (!isFileDragOver) return;
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setIsFileDragOver(false);
+    }
+  };
+
+  const handleCanvasDrop = (e: React.DragEvent) => {
+    if (!onDropImageFiles || !isFileDragEvent(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setIsFileDragOver(false);
+    const files = extractDroppedFiles(e);
+    if (files.length > 0) {
+      onDropImageFiles(files);
+    }
+  };
+
   const containerRef = useRef<HTMLDivElement>(null);
   const containerRectRef = useRef<DOMRect | null>(null);
   const checkerboardRef = useRef<HTMLDivElement>(null);
@@ -3193,6 +3243,10 @@ export const Canvas: React.FC<CanvasProps> = ({
         onMouseMove={(e) => handlePointerMove(e.clientX, e.clientY, getModifiers(e))}
         onMouseUp={handlePointerUp}
         onDoubleClick={() => { if (tool === 'poly-lasso-select' && polyPoints.length > 2) { combineSelection(getPolygonSelection(polyPoints, width, height)); setPolyPoints([]); } }}
+        onDragEnter={handleCanvasDragEnter}
+        onDragOver={handleCanvasDragOver}
+        onDragLeave={handleCanvasDragLeave}
+        onDrop={handleCanvasDrop}
     >
       {/* Reference Image Layer */}
       {referenceImage && referenceImage.visible && (
@@ -3262,6 +3316,16 @@ export const Canvas: React.FC<CanvasProps> = ({
             backgroundRepeat: 'no-repeat',
           }}
         />
+      )}
+      {isFileDragOver && (
+        <div className="pointer-events-none absolute inset-2 z-50 flex flex-col items-center justify-center gap-2 rounded-lg border-2 border-dashed border-primary bg-primary/10 backdrop-blur-[1px]">
+          <div className="flex items-center gap-2 rounded-md border border-primary/40 bg-card/95 px-3.5 py-2 shadow-lg">
+            <Layers size={16} className="text-primary" />
+            <span className="text-xs font-semibold text-foreground">
+              Drop image(s) to add as layers
+            </span>
+          </div>
+        </div>
       )}
     </div>
   );

@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { CommandPalette } from './components/CommandPalette';
 import { NewProjectDialog } from './components/NewProjectDialog';
 import { CanvasResizeDialog } from './components/CanvasResizeDialog';
@@ -31,6 +31,7 @@ import { useMobile } from './hooks/useMobile';
 import { useLayout } from './hooks/useLayout';
 import { setCursorMousePos, setCursorDragStartPos } from './hooks/useCursorStore';
 import { setStatusMessage } from './hooks/useStatusStore';
+import { isFileDragEvent, isImageFile, isOpenableFile } from './utils/fileDrop';
 
 const EMPTY_COMMANDS: any[] = [];
 const CLOSED_LAYER_PROPS = { isOpen: false, layer: null };
@@ -311,6 +312,20 @@ export default function App() {
 
   const canvasTools = useCanvasTools(state, updateStateWithStatus);
 
+  useEffect(() => {
+    const preventFileDropDefault = (e: DragEvent) => {
+      if (isFileDragEvent(e)) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener('dragover', preventFileDropDefault);
+    window.addEventListener('drop', preventFileDropDefault);
+    return () => {
+      window.removeEventListener('dragover', preventFileDropDefault);
+      window.removeEventListener('drop', preventFileDropDefault);
+    };
+  }, []);
+
   const handleOpenFile = () => {
     fileInputRef.current?.click();
   };
@@ -323,6 +338,74 @@ export default function App() {
     } else {
       setStatusMessage({ text: `Failed to open ${file.name}`, type: 'error' });
       toast.error(`Failed to open ${file.name}`);
+    }
+  };
+
+  const handleImportFiles = async (files: File[]) => {
+    const supported = files.filter(isOpenableFile);
+    if (supported.length === 0) {
+      const msg = 'Unsupported file type. Drop an image or project file.';
+      setStatusMessage({ text: msg, type: 'error' });
+      toast.error(msg);
+      return;
+    }
+
+    let openedCount = 0;
+    let failedCount = 0;
+    for (const file of supported) {
+      const ok = await projectActions.loadProjectFromFile(file);
+      if (ok) openedCount++;
+      else failedCount++;
+    }
+
+    if (openedCount === 1 && failedCount === 0) {
+      const msg = `Opened ${supported[0].name}`;
+      setStatusMessage({ text: msg, type: 'success' });
+      toast.success(msg);
+    } else if (openedCount > 1 && failedCount === 0) {
+      const msg = `Opened ${openedCount} files in new tabs`;
+      setStatusMessage({ text: msg, type: 'success' });
+      toast.success(msg);
+    } else if (openedCount > 0 && failedCount > 0) {
+      const msg = `Opened ${openedCount} file(s); ${failedCount} failed`;
+      setStatusMessage({ text: msg, type: 'info' });
+      toast.info(msg);
+    } else {
+      const msg =
+        supported.length === 1
+          ? `Failed to open ${supported[0].name}`
+          : 'Failed to open dropped files';
+      setStatusMessage({ text: msg, type: 'error' });
+      toast.error(msg);
+    }
+  };
+
+  const handleAddImageLayers = async (files: File[]) => {
+    const imageFiles = files.filter(isImageFile);
+    if (imageFiles.length === 0) {
+      const msg = 'Drop image files to add them as layers.';
+      setStatusMessage({ text: msg, type: 'error' });
+      toast.error(msg);
+      return;
+    }
+
+    const result = await projectActions.addLayersFromFiles(imageFiles);
+    if (result.addedCount === 1 && result.failedCount === 0) {
+      const msg = `Added layer "${result.layerNames[0]}"`;
+      setStatusMessage({ text: msg, type: 'success' });
+      toast.success(msg);
+    } else if (result.addedCount > 1 && result.failedCount === 0) {
+      const msg = `Added ${result.addedCount} layers`;
+      setStatusMessage({ text: msg, type: 'success' });
+      toast.success(msg);
+    } else if (result.addedCount > 0 && result.failedCount > 0) {
+      const msg = `Added ${result.addedCount} layer(s); ${result.failedCount} failed`;
+      setStatusMessage({ text: msg, type: 'info' });
+      toast.info(msg);
+    } else if (result.failedCount > 0) {
+      const msg = 'Failed to import dropped image(s) as layers';
+      setStatusMessage({ text: msg, type: 'error' });
+      toast.error(msg);
     }
   };
 
@@ -717,6 +800,8 @@ export default function App() {
           onZoomFit={handleZoomFit}
           onQuickCreate={handleQuickCreate}
           onImportFile={handleImportFile}
+          onImportFiles={handleImportFiles}
+          onAddImageLayers={handleAddImageLayers}
           onPreviewLayer={handlePreviewLayer}
           onRevertLayerPreview={handleRevertLayerPreview}
           onPreviewTag={handlePreviewTag}
@@ -762,6 +847,8 @@ export default function App() {
           onZoomFit={handleZoomFit}
           onQuickCreate={handleQuickCreate}
           onImportFile={handleImportFile}
+          onImportFiles={handleImportFiles}
+          onAddImageLayers={handleAddImageLayers}
           onPreviewLayer={handlePreviewLayer}
           onRevertLayerPreview={handleRevertLayerPreview}
           onPreviewTag={handlePreviewTag}

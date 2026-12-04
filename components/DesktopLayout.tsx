@@ -176,6 +176,8 @@ interface DesktopLayoutProps {
   onZoomFit?: () => void;
   onQuickCreate?: (width: number, height: number) => void;
   onImportFile?: (file: File) => void;
+  onImportFiles?: (files: File[]) => void;
+  onAddImageLayers?: (files: File[]) => void;
   onPreviewLayer?: (id: string, updates: any) => void;
   onRevertLayerPreview?: (id: string, snapshot: any) => void;
   onPreviewTag?: (tag: any) => void;
@@ -1623,6 +1625,7 @@ interface DesktopWorkspaceProps {
   onRevertLayerPreview?: (id: string, snapshot: any) => void;
   onPreviewTag?: (tag: any) => void;
   onRevertTagPreview?: (snapshotTag: any) => void;
+  onAddImageLayers?: (files: File[]) => void;
   tabMenu: ReturnType<typeof createMenuController<TabMenuPayload>>;
 }
 
@@ -1682,6 +1685,7 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
   onRevertLayerPreview,
   onPreviewTag,
   onRevertTagPreview,
+  onAddImageLayers,
   tabMenu,
 }) => {
   const isPreviewDocked = Object.values(slots).some(
@@ -1890,6 +1894,7 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
       onOpenLayerProperties={projectActions.openLayerPropertiesDialog}
       layerPropertiesState={layerPropertiesState}
       onCloseLayerProperties={onCloseLayerProperties}
+      onDropImageFiles={onAddImageLayers}
       className="h-full w-full flex-1"
     />
   );
@@ -1937,6 +1942,7 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
       onToggleLayerLock={handleTimelineToggleLayerLock}
       onReorderLayers={projectActions.reorderLayers}
       onReorderFrames={projectActions.reorderFrames}
+      onDropImageFiles={onAddImageLayers}
     />
   );
 
@@ -2121,6 +2127,7 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
       onZoom={handleCanvasZoom}
       onMousePosUpdate={setMousePos}
       fitTrigger={fitTrigger}
+      onDropImageFiles={onAddImageLayers}
     />
   );
 
@@ -2337,6 +2344,8 @@ export const DesktopLayout: React.FC<DesktopLayoutProps> = ({
   onZoomFit,
   onQuickCreate,
   onImportFile,
+  onImportFiles,
+  onAddImageLayers,
   onPreviewLayer,
   onRevertLayerPreview,
   onPreviewTag,
@@ -2413,6 +2422,7 @@ export const DesktopLayout: React.FC<DesktopLayoutProps> = ({
         onSelectProject={projectActions.setActiveProjectId}
         onCloseProject={projectActions.closeProject}
         onNewProject={projectActions.createProject}
+        onDropFiles={onImportFiles}
       />
 
       {isHome ? (
@@ -2455,6 +2465,7 @@ export const DesktopLayout: React.FC<DesktopLayoutProps> = ({
           onRevertLayerPreview={onRevertLayerPreview}
           onPreviewTag={onPreviewTag}
           onRevertTagPreview={onRevertTagPreview}
+          onAddImageLayers={onAddImageLayers}
           tabMenu={tabMenu}
         />
       )}

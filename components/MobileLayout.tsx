@@ -127,6 +127,8 @@ interface MobileLayoutProps {
   onZoomFit?: () => void;
   onQuickCreate?: (width: number, height: number) => void;
   onImportFile?: (file: File) => void;
+  onImportFiles?: (files: File[]) => void;
+  onAddImageLayers?: (files: File[]) => void;
   onPreviewLayer?: (id: string, updates: any) => void;
   onRevertLayerPreview?: (id: string, snapshot: any) => void;
   onPreviewTag?: (tag: any) => void;
@@ -228,6 +230,7 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
   onRevertLayerPreview,
   onPreviewTag,
   onRevertTagPreview,
+  onAddImageLayers,
 }) => {
   const [activePanel, setActivePanel] = useState<MobilePanel>(null);
   const [isSettingsExpanded, setIsSettingsExpanded] = useState(false);
@@ -550,6 +553,7 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
           onZoom={handleCanvasZoom}
           onMousePosUpdate={setMousePos}
           fitTrigger={fitTrigger}
+          onDropImageFiles={onAddImageLayers}
         />
 
         {/* Contextual Selection Bar */}
@@ -1119,6 +1123,7 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
                 onOpenLayerProperties={projectActions.openLayerPropertiesDialog}
                 layerPropertiesState={layerPropertiesState}
                 onCloseLayerProperties={onCloseLayerProperties}
+                onDropImageFiles={onAddImageLayers}
                 className="h-full w-full flex-1"
               />
             )}
@@ -1181,6 +1186,7 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
                 }
                 onReorderLayers={projectActions.reorderLayers}
                 onReorderFrames={projectActions.reorderFrames}
+                onDropImageFiles={onAddImageLayers}
               />
             )}
 
@@ -1633,6 +1639,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
   onZoomFit,
   onQuickCreate,
   onImportFile,
+  onAddImageLayers,
   onPreviewLayer,
   onRevertLayerPreview,
   onPreviewTag,
@@ -1699,6 +1706,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
           onRevertLayerPreview={onRevertLayerPreview}
           onPreviewTag={onPreviewTag}
           onRevertTagPreview={onRevertTagPreview}
+          onAddImageLayers={onAddImageLayers}
         />
       )}
     </div>

@@ -56,6 +56,8 @@ import {
 } from '../utils/layerBitmapCache';
 import { saveRecentProject, getRecentProjects, loadRecentProjectState, clearAllRecents } from '../utils/storage';
 import { DEFAULT_OUTLINE_MATRIX } from '../utils/outline';
+import { convertLayerColorMode } from '../utils/colorMode';
+import { decodeImageFileFittedToCanvas, isImageFile } from '../utils/fileDrop';
 import { toast } from '../components/ui/toast';
 
 interface PersistedDocSignature {
@@ -327,7 +329,7 @@ async function loadAndNormalizeProjectFile(
   handle?: FileSystemFileHandle
 ): Promise<ProjectState> {
   const newState = await fileToProjectState(file);
-  newState.id = `project-${Date.now()}`;
+  newState.id = `project-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
   if (handle) {
     newState.fileHandle = handle;
@@ -1634,6 +1636,176 @@ export function useProject() {
     );
   };
 
+  const addLayersFromFiles = async (
+    files: File[]
+  ): Promise<{ addedCount: number; failedCount: number; layerNames: string[] }> => {
+    const initial = latestRef.current;
+    if (initial.activeProjectId === 'home') {
+      return { addedCount: 0, failedCount: 0, layerNames: [] };
+    }
+    const targetProjectId = initial.activeProjectId;
+    const imageFiles = files.filter(isImageFile);
+    if (imageFiles.length === 0) {
+      return { addedCount: 0, failedCount: 0, layerNames: [] };
+    }
+
+    let decodeW = initial.state.width;
+    let decodeH = initial.state.height;
+    const decoded: Array<{ file: File; baseName: string; grid: PixelGrid }> = [];
+    let failedCount = 0;
+
+    for (const file of imageFiles) {
+      try {
+        const grid = await decodeImageFileFittedToCanvas(file, decodeW, decodeH);
+        const stripped = file.name.replace(/\.[^/.]+$/, '').trim();
+        decoded.push({ file, baseName: stripped || 'Layer', grid });
+      } catch (err) {
+        console.error('Failed to decode dropped image layer:', file.name, err);
+        failedCount++;
+      }
+    }
+
+    if (decoded.length === 0) {
+      return { addedCount: 0, failedCount, layerNames: [] };
+    }
+
+    const current = latestRef.current;
+    if (current.activeProjectId !== targetProjectId) {
+      return { addedCount: 0, failedCount, layerNames: [] };
+    }
+
+    const curState = current.state;
+    // If canvas dimensions changed while decoding, re-fit to the latest dimensions
+    if (curState.width !== decodeW || curState.height !== decodeH) {
+      decodeW = curState.width;
+      decodeH = curState.height;
+      for (let i = decoded.length - 1; i >= 0; i--) {
+        try {
+          decoded[i].grid = await decodeImageFileFittedToCanvas(decoded[i].file, decodeW, decodeH);
+        } catch (err) {
+          console.error('Failed to re-decode image layer after resize:', decoded[i].file.name, err);
+          decoded.splice(i, 1);
+          failedCount++;
+        }
+      }
+      if (decoded.length === 0 || latestRef.current.activeProjectId !== targetProjectId) {
+        return { addedCount: 0, failedCount, layerNames: [] };
+      }
+    }
+
+    const freshState = latestRef.current.state;
+    const activeL = freshState.layers.find((l) => l.id === freshState.activeLayerId);
+    const activeIdx = activeL ? freshState.layers.findIndex((l) => l.id === activeL.id) : -1;
+
+    let childLevel = 0;
+    let parentId: string | null = null;
+    let insertIndex = -1;
+
+    if (activeL) {
+      if (activeL.type === 'group') {
+        childLevel = (activeL.childLevel ?? 0) + 1;
+        parentId = activeL.id;
+        insertIndex = activeIdx;
+      } else {
+        childLevel = activeL.childLevel ?? 0;
+        parentId = activeL.parentId ?? null;
+        insertIndex = activeIdx + 1;
+      }
+    }
+
+    const existingNames = new Set(freshState.layers.map((l) => l.name));
+    const now = Date.now();
+    const addedLayers: Layer[] = [];
+    const addedLayerGrids: Record<string, PixelGrid> = {};
+
+    decoded.forEach((item, idx) => {
+      let name = item.baseName;
+      if (existingNames.has(name)) {
+        let suffix = 2;
+        while (existingNames.has(`${item.baseName} ${suffix}`)) {
+          suffix++;
+        }
+        name = `${item.baseName} ${suffix}`;
+      }
+      existingNames.add(name);
+
+      const newId = `layer-${now}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
+      const layerGrid =
+        freshState.colorMode === 'indexed' && freshState.palette.length > 0
+          ? convertLayerColorMode(
+              item.grid,
+              freshState.width,
+              freshState.height,
+              'indexed',
+              freshState.palette,
+              freshState.ditheringEnabled
+            )
+          : item.grid;
+
+      addedLayers.push({
+        id: newId,
+        name,
+        visible: true,
+        locked: false,
+        opacity: 100,
+        blendMode: 'normal',
+        childLevel,
+        parentId,
+      });
+      addedLayerGrids[newId] = layerGrid;
+    });
+
+    const newLayers = [...freshState.layers];
+    if (insertIndex >= 0 && insertIndex <= newLayers.length) {
+      newLayers.splice(insertIndex, 0, ...addedLayers);
+    } else {
+      newLayers.push(...addedLayers);
+    }
+
+    if (activeL && activeL.type === 'group') {
+      const gIdx = newLayers.findIndex((l) => l.id === activeL.id);
+      if (gIdx !== -1) {
+        newLayers[gIdx] = { ...newLayers[gIdx], collapsed: false };
+      }
+    }
+
+    const newFrames = freshState.frames.map((frame, fIdx) => {
+      if (fIdx !== freshState.activeFrameIndex) return frame;
+      return {
+        ...frame,
+        layerData: {
+          ...frame.layerData,
+          ...addedLayerGrids,
+        },
+      };
+    });
+
+    const addedIds = addedLayers.map((l) => l.id);
+    const topAddedId = addedIds[addedIds.length - 1];
+
+    updateState(
+      {
+        ...freshState,
+        layers: newLayers,
+        frames: newFrames,
+        activeLayerId: topAddedId,
+        selectedLayerIds: addedIds,
+      },
+      {
+        action:
+          addedLayers.length === 1
+            ? `Import Layer: ${addedLayers[0].name}`
+            : `Import ${addedLayers.length} Layers`,
+      }
+    );
+
+    return {
+      addedCount: addedLayers.length,
+      failedCount,
+      layerNames: addedLayers.map((l) => l.name),
+    };
+  };
+
   const addGroupLayer = () => {
     const { activeProjectId, state } = latestRef.current;
     if (activeProjectId === 'home') return;
@@ -2744,6 +2916,7 @@ export function useProject() {
     updateSpriteProperties,
     updateSlices,
     addLayer,
+    addLayersFromFiles,
     addGroupLayer,
     groupSelectedLayers,
     ungroupSelectedLayers,
@@ -2811,6 +2984,7 @@ export function useProject() {
     updateSpriteProperties,
     updateSlices,
     addLayer,
+    addLayersFromFiles,
     addGroupLayer,
     groupSelectedLayers,
     ungroupSelectedLayers,
