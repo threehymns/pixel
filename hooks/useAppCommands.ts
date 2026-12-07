@@ -14,9 +14,21 @@ interface UseAppCommandsProps {
         canRedo: boolean;
         addLayer: () => void;
         addGroupLayer?: () => void;
+        duplicateLayer?: (id: string) => void;
+        duplicateSelectedLayers?: () => void;
         groupSelectedLayers?: () => void;
         ungroupSelectedLayers?: () => void;
         toggleCollapseAllGroups?: () => void;
+        toggleAlphaLock?: (ids?: string[]) => void;
+        showAllLayers?: () => void;
+        mergeDown?: (layerId?: string) => void;
+        mergeSelectedLayers?: () => void;
+        mergeVisibleLayers?: () => void;
+        stampVisibleLayer?: () => void;
+        flattenImage?: () => void;
+        clearLayer?: (layerId?: string) => void;
+        moveLayerInStack?: (direction: 'up' | 'down' | 'top' | 'bottom') => void;
+        selectAdjacentLayer?: (direction: 'up' | 'down', extend?: boolean) => void;
         addFrame: () => void;
         duplicateFrame: () => void;
         tweenFrames: () => void;
@@ -299,6 +311,18 @@ export function useAppCommands({
             id: 'layer.newGroup', label: 'New Layer Group', category: 'Layer',
             perform: () => latestRef.current.projectActions.addGroupLayer?.()
         },
+        {
+            id: 'layer.duplicate', label: 'Duplicate Layer(s)', category: 'Layer', hotkey: 'Ctrl+J', keys: ['Control+j', 'Meta+j'],
+            perform: () => {
+                const s = latestRef.current.state;
+                const actions = latestRef.current.projectActions;
+                if (s.selectedLayerIds.length > 1) {
+                    actions.duplicateSelectedLayers?.();
+                } else {
+                    actions.duplicateLayer?.(s.activeLayerId);
+                }
+            }
+        },
         { 
             id: 'layer.groupSelected', label: 'Group Selected Layers', category: 'Layer', hotkey: 'Ctrl+G', keys: ['Control+g', 'Meta+g'],
             perform: () => latestRef.current.projectActions.groupSelectedLayers?.()
@@ -310,6 +334,65 @@ export function useAppCommands({
         { 
             id: 'layer.toggleCollapseAll', label: 'Collapse / Expand All Groups', category: 'Layer',
             perform: () => latestRef.current.projectActions.toggleCollapseAllGroups?.()
+        },
+        {
+            id: 'layer.toggleAlphaLock', label: 'Lock Transparent Pixels', category: 'Layer', hotkey: '/', keys: ['/'],
+            perform: () => latestRef.current.projectActions.toggleAlphaLock?.(),
+            checked: Boolean(state.layers.find((l) => l.id === state.activeLayerId)?.lockAlpha)
+        },
+        {
+            id: 'layer.showAll', label: 'Show All Layers', category: 'Layer',
+            perform: () => latestRef.current.projectActions.showAllLayers?.(),
+            disabled: !state.layers.some((l) => !l.visible)
+        },
+        {
+            id: 'layer.mergeDown', label: 'Merge Down', category: 'Layer', hotkey: 'Ctrl+M', keys: ['Control+m', 'Meta+m'],
+            perform: () => latestRef.current.projectActions.mergeDown?.()
+        },
+        {
+            id: 'layer.mergeSelected', label: 'Merge Selected Layers', category: 'Layer', hotkey: 'Ctrl+Shift+M', keys: ['Control+Shift+M', 'Meta+Shift+M'],
+            perform: () => latestRef.current.projectActions.mergeSelectedLayers?.(),
+            disabled: state.selectedLayerIds.length < 2
+        },
+        {
+            id: 'layer.mergeVisible', label: 'Merge Visible', category: 'Layer', hotkey: 'Ctrl+Shift+E', keys: ['Control+Shift+E', 'Meta+Shift+E'],
+            perform: () => latestRef.current.projectActions.mergeVisibleLayers?.()
+        },
+        {
+            id: 'layer.stampVisible', label: 'Stamp Visible to New Layer', category: 'Layer', hotkey: 'Ctrl+Alt+Shift+E', keys: ['Control+Alt+Shift+E', 'Meta+Alt+Shift+E'],
+            perform: () => latestRef.current.projectActions.stampVisibleLayer?.()
+        },
+        {
+            id: 'layer.flatten', label: 'Flatten Image', category: 'Layer',
+            perform: () => latestRef.current.projectActions.flattenImage?.()
+        },
+        {
+            id: 'layer.moveUp', label: 'Move Layer Up', category: 'Layer', hotkey: 'Ctrl+]', keys: ['Control+]', 'Meta+]'],
+            perform: () => latestRef.current.projectActions.moveLayerInStack?.('up')
+        },
+        {
+            id: 'layer.moveDown', label: 'Move Layer Down', category: 'Layer', hotkey: 'Ctrl+[', keys: ['Control+[', 'Meta+['],
+            perform: () => latestRef.current.projectActions.moveLayerInStack?.('down')
+        },
+        {
+            id: 'layer.moveTop', label: 'Bring Layer to Top', category: 'Layer', hotkey: 'Ctrl+Shift+]', keys: ['Control+Shift+}', 'Meta+Shift+}', 'Control+Shift+]', 'Meta+Shift+]'],
+            perform: () => latestRef.current.projectActions.moveLayerInStack?.('top')
+        },
+        {
+            id: 'layer.moveBottom', label: 'Send Layer to Bottom', category: 'Layer', hotkey: 'Ctrl+Shift+[', keys: ['Control+Shift+{', 'Meta+Shift+{', 'Control+Shift+[', 'Meta+Shift+['],
+            perform: () => latestRef.current.projectActions.moveLayerInStack?.('bottom')
+        },
+        {
+            id: 'layer.selectAbove', label: 'Select Layer Above', category: 'Layer', hotkey: 'Alt+]', keys: ['Alt+]'],
+            perform: () => latestRef.current.projectActions.selectAdjacentLayer?.('up', false)
+        },
+        {
+            id: 'layer.selectBelow', label: 'Select Layer Below', category: 'Layer', hotkey: 'Alt+[', keys: ['Alt+['],
+            perform: () => latestRef.current.projectActions.selectAdjacentLayer?.('down', false)
+        },
+        {
+            id: 'layer.clear', label: 'Clear Active Layer', category: 'Layer',
+            perform: () => latestRef.current.projectActions.clearLayer?.()
         },
         { 
             id: 'layer.centerContent', label: 'Center Content', category: 'Layer',

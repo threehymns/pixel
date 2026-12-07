@@ -64,6 +64,7 @@ export interface Layer {
   colorTag?: string;
   isBackground?: boolean;
   lockMovement?: boolean;
+  lockAlpha?: boolean;
   preferLinkedCels?: boolean;
   isReference?: boolean;
 }

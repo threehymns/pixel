@@ -22,6 +22,7 @@ import { Button, IconButton } from './ui/button';
 import { Field, FieldLabel } from './ui/field';
 import { StudioNumberInput } from './ui/number-input';
 import { ColorSwatchField } from './ui/color-picker';
+import { AlphaLockIcon } from './layers/AlphaLockIcon';
 import { cn } from '../lib/utils';
 
 export interface LayerPropertiesDialogProps {
@@ -82,6 +83,7 @@ export const LayerPropertiesDialogContent: React.FC<{
   const [blendMode, setBlendMode] = useState<LayerBlendMode>(layer.blendMode || 'normal');
   const [visible, setVisible] = useState(layer.visible ?? true);
   const [locked, setLocked] = useState(layer.locked ?? false);
+  const [lockAlpha, setLockAlpha] = useState(layer.lockAlpha ?? false);
   const [lockMovement, setLockMovement] = useState(layer.lockMovement ?? false);
   const [isBackground, setIsBackground] = useState(layer.isBackground ?? false);
   const [preferLinkedCels, setPreferLinkedCels] = useState(layer.preferLinkedCels ?? false);
@@ -130,6 +132,7 @@ export const LayerPropertiesDialogContent: React.FC<{
     setBlendMode(layer.blendMode || 'normal');
     setVisible(layer.visible ?? true);
     setLocked(layer.locked ?? false);
+    setLockAlpha(layer.lockAlpha ?? false);
     setLockMovement(layer.lockMovement ?? false);
     setIsBackground(layer.isBackground ?? false);
     setPreferLinkedCels(layer.preferLinkedCels ?? false);
@@ -186,6 +189,7 @@ export const LayerPropertiesDialogContent: React.FC<{
       blendMode,
       visible,
       locked,
+      lockAlpha: layer.type === 'group' ? undefined : lockAlpha,
       lockMovement,
       isBackground,
       preferLinkedCels,
@@ -358,6 +362,16 @@ export const LayerPropertiesDialogContent: React.FC<{
                   icon: <Eye size={12} />,
                 },
                 { label: 'Locked', checked: locked, setter: setLocked, icon: <Lock size={12} /> },
+                ...(layer.type !== 'group'
+                  ? [
+                      {
+                        label: 'Lock Alpha',
+                        checked: lockAlpha,
+                        setter: setLockAlpha,
+                        icon: <AlphaLockIcon size={12} />,
+                      },
+                    ]
+                  : []),
                 {
                   label: 'Lock Motion',
                   checked: lockMovement,

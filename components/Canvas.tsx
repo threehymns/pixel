@@ -20,7 +20,8 @@ import {
   getCompositePixelsForWand, getLayersContentBounds,
   getPackedPalette255, pixelToPackedImageData, createRgbaImageDataView,
   getMergedSelectionSegments, Segment, getSelectionBoundingBox,
-  getLayerParentMap, isLayerVisible, getEffectiveLayerOpacity, SelectionMask,
+  getLayerParentMap, isLayerVisible, getEffectiveLayerOpacity, isLayerMovementLocked,
+  getCompositeOp, applyCustomBlendOnCanvas, SelectionMask,
 } from '../utils';
 import {
   getPendingLayerBitmap,
@@ -200,14 +201,15 @@ function releaseCanvas(canvas: HTMLCanvasElement | null): void {
   canvas.height = 0;
 }
 
-function getCompositeOp(blendMode: Layer['blendMode']): GlobalCompositeOperation {
-  return blendMode === 'normal'
-    ? 'source-over'
-    : blendMode === 'addition'
-      ? 'lighter'
-      : blendMode === 'subtract' || blendMode === 'divide'
-        ? 'source-over'
-        : (blendMode as GlobalCompositeOperation);
+function isLayerMatchedByLivePreview(
+  layerId: string,
+  livePreview: LiveLayerOpacityPreview | null
+): boolean {
+  if (!livePreview) return false;
+  if (livePreview.layerIds && livePreview.layerIds.length > 0) {
+    return livePreview.layerIds.includes(layerId);
+  }
+  return livePreview.layerId === layerId;
 }
 
 function getLiveEffectiveLayerOpacity(
@@ -216,22 +218,31 @@ function getLiveEffectiveLayerOpacity(
   parentMap: Map<string, Layer | null>,
   liveOpacity: LiveLayerOpacityPreview | null
 ): number {
-  if (!liveOpacity) {
+  if (!liveOpacity || liveOpacity.opacity === undefined) {
     return getEffectiveLayerOpacity(layer, layers, parentMap);
   }
   let opacity = 1;
   let current: Layer | null | undefined = layer;
   while (current) {
-    const rawOp =
-      current.id === liveOpacity.layerId
-        ? liveOpacity.opacity
-        : current.opacity != null && !isNaN(current.opacity)
-          ? current.opacity
-          : 100;
+    const rawOp = isLayerMatchedByLivePreview(current.id, liveOpacity)
+      ? liveOpacity.opacity
+      : current.opacity != null && !isNaN(current.opacity)
+        ? current.opacity
+        : 100;
     opacity *= Math.max(0, Math.min(100, rawOp)) / 100;
     current = parentMap.get(current.id) ?? null;
   }
   return opacity * 100;
+}
+
+function getLiveLayerBlendMode(
+  layer: Layer,
+  livePreview: LiveLayerOpacityPreview | null
+): Layer['blendMode'] {
+  if (livePreview?.blendMode && isLayerMatchedByLivePreview(layer.id, livePreview)) {
+    return livePreview.blendMode;
+  }
+  return layer.blendMode;
 }
 
 function uploadPixelsToCanvas(
@@ -662,9 +673,10 @@ export const Canvas: React.FC<CanvasProps> = ({
   const editableTransformLayerIds = useMemo(() => {
     const candidates = selectedLayerIds && selectedLayerIds.length > 0 ? selectedLayerIds : [activeLayerId];
     const layerMap = new Map<string, Layer>(layers.map((l) => [l.id, l]));
+    const parentMap = getLayerParentMap(layers);
     return candidates.filter((id) => {
       const layer = layerMap.get(id);
-      return layer && layer.type !== 'group' && !layer.locked;
+      return layer && layer.type !== 'group' && !isLayerMovementLocked(layer, layers, parentMap);
     });
   }, [layers, selectedLayerIds, activeLayerId]);
 
@@ -2774,7 +2786,8 @@ export const Canvas: React.FC<CanvasProps> = ({
           const effOpacity = getLiveEffectiveLayerOpacity(layer, curLayers, parentMap, liveOp);
           if (effOpacity <= 0) continue;
 
-          const compositeOp = getCompositeOp(layer.blendMode);
+          const effBlendMode = getLiveLayerBlendMode(layer, liveOp);
+          const compositeOp = getCompositeOp(effBlendMode);
           const tpEntry = tp && drag ? tp.layers.get(layer.id) : undefined;
           if (tp && drag && tpEntry) {
             ctx.globalCompositeOperation = compositeOp;
@@ -2799,9 +2812,26 @@ export const Canvas: React.FC<CanvasProps> = ({
           }
           if (!drawSrc) continue;
 
-          ctx.globalCompositeOperation = compositeOp;
-          ctx.globalAlpha = tileAlpha * (effOpacity / 100);
-          ctx.drawImage(drawSrc, sx0, sy0, sw, sh, dx, dy, dw, dh);
+          if (effBlendMode === 'subtract' || effBlendMode === 'divide') {
+            applyCustomBlendOnCanvas(
+              ctx,
+              drawSrc,
+              effBlendMode,
+              tileAlpha * (effOpacity / 100),
+              sx0,
+              sy0,
+              sw,
+              sh,
+              dx * dprNow,
+              dy * dprNow,
+              dw * dprNow,
+              dh * dprNow
+            );
+          } else {
+            ctx.globalCompositeOperation = compositeOp;
+            ctx.globalAlpha = tileAlpha * (effOpacity / 100);
+            ctx.drawImage(drawSrc, sx0, sy0, sw, sh, dx, dy, dw, dh);
+          }
         }
 
         ctx.restore();
@@ -3412,9 +3442,26 @@ export const Canvas: React.FC<CanvasProps> = ({
       for (let i = 0; i < syncedDrawables.length; i++) {
         const d = syncedDrawables[i];
         if (!d.canvas) continue;
-        offCtx.globalAlpha = d.effOpacity / 100;
-        offCtx.globalCompositeOperation = getCompositeOp(d.layer.blendMode);
-        offCtx.drawImage(d.canvas, rx, ry, rw, rh, rx, ry, rw, rh);
+        if (d.layer.blendMode === 'subtract' || d.layer.blendMode === 'divide') {
+          applyCustomBlendOnCanvas(
+            offCtx,
+            d.canvas,
+            d.layer.blendMode,
+            d.effOpacity / 100,
+            rx,
+            ry,
+            rw,
+            rh,
+            rx,
+            ry,
+            rw,
+            rh
+          );
+        } else {
+          offCtx.globalAlpha = d.effOpacity / 100;
+          offCtx.globalCompositeOperation = getCompositeOp(d.layer.blendMode);
+          offCtx.drawImage(d.canvas, rx, ry, rw, rh, rx, ry, rw, rh);
+        }
         offCtx.globalAlpha = 1;
         offCtx.globalCompositeOperation = 'source-over';
       }
@@ -3456,17 +3503,25 @@ export const Canvas: React.FC<CanvasProps> = ({
           const d = syncedDrawables[i];
           const compositeOp = getCompositeOp(d.layer.blendMode);
           if (d.isTransform) {
-            offCtx.globalAlpha = d.effOpacity / 100;
-            offCtx.globalCompositeOperation = compositeOp;
-            offCtx.drawImage(singleEntry.bgCanvas, 0, 0);
+            if (d.layer.blendMode === 'subtract' || d.layer.blendMode === 'divide') {
+              applyCustomBlendOnCanvas(offCtx, singleEntry.bgCanvas, d.layer.blendMode, d.effOpacity / 100, 0, 0, width, height, 0, 0, width, height);
+            } else {
+              offCtx.globalAlpha = d.effOpacity / 100;
+              offCtx.globalCompositeOperation = compositeOp;
+              offCtx.drawImage(singleEntry.bgCanvas, 0, 0);
+            }
             offCtx.globalAlpha = 1;
             offCtx.globalCompositeOperation = 'source-over';
             continue;
           }
           if (!d.canvas) continue;
-          offCtx.globalAlpha = d.effOpacity / 100;
-          offCtx.globalCompositeOperation = compositeOp;
-          offCtx.drawImage(d.canvas, 0, 0);
+          if (d.layer.blendMode === 'subtract' || d.layer.blendMode === 'divide') {
+            applyCustomBlendOnCanvas(offCtx, d.canvas, d.layer.blendMode, d.effOpacity / 100, 0, 0, width, height, 0, 0, width, height);
+          } else {
+            offCtx.globalAlpha = d.effOpacity / 100;
+            offCtx.globalCompositeOperation = compositeOp;
+            offCtx.drawImage(d.canvas, 0, 0);
+          }
           offCtx.globalAlpha = 1;
           offCtx.globalCompositeOperation = 'source-over';
         }
@@ -3497,9 +3552,13 @@ export const Canvas: React.FC<CanvasProps> = ({
       for (let i = 0; i < syncedDrawables.length; i++) {
         const d = syncedDrawables[i];
         if (!d.canvas) continue;
-        offCtx.globalAlpha = d.effOpacity / 100;
-        offCtx.globalCompositeOperation = getCompositeOp(d.layer.blendMode);
-        offCtx.drawImage(d.canvas, 0, 0);
+        if (d.layer.blendMode === 'subtract' || d.layer.blendMode === 'divide') {
+          applyCustomBlendOnCanvas(offCtx, d.canvas, d.layer.blendMode, d.effOpacity / 100, 0, 0, width, height, 0, 0, width, height);
+        } else {
+          offCtx.globalAlpha = d.effOpacity / 100;
+          offCtx.globalCompositeOperation = getCompositeOp(d.layer.blendMode);
+          offCtx.drawImage(d.canvas, 0, 0);
+        }
         offCtx.globalAlpha = 1;
         offCtx.globalCompositeOperation = 'source-over';
       }
@@ -3725,9 +3784,13 @@ export const Canvas: React.FC<CanvasProps> = ({
           const cached = layerCanvasCacheRef.current.get(layer.id);
           if (!cached || cached.lastWidth !== width || cached.lastHeight !== height) continue;
 
-          offCtx.globalAlpha = layerEffOpacity / 100;
-          offCtx.globalCompositeOperation = getCompositeOp(layer.blendMode);
-          offCtx.drawImage(cached.canvas, rx, ry, rw, rh, rx, ry, rw, rh);
+          if (layer.blendMode === 'subtract' || layer.blendMode === 'divide') {
+            applyCustomBlendOnCanvas(offCtx, cached.canvas, layer.blendMode, layerEffOpacity / 100, rx, ry, rw, rh, rx, ry, rw, rh);
+          } else {
+            offCtx.globalAlpha = layerEffOpacity / 100;
+            offCtx.globalCompositeOperation = getCompositeOp(layer.blendMode);
+            offCtx.drawImage(cached.canvas, rx, ry, rw, rh, rx, ry, rw, rh);
+          }
           offCtx.globalAlpha = 1;
           offCtx.globalCompositeOperation = 'source-over';
         }
@@ -3753,9 +3816,13 @@ export const Canvas: React.FC<CanvasProps> = ({
           const cached = layerCanvasCacheRef.current.get(layer.id);
           if (!cached || cached.lastWidth !== width || cached.lastHeight !== height) continue;
 
-          offCtx.globalAlpha = layerEffOpacity / 100;
-          offCtx.globalCompositeOperation = getCompositeOp(layer.blendMode);
-          offCtx.drawImage(cached.canvas, 0, 0);
+          if (layer.blendMode === 'subtract' || layer.blendMode === 'divide') {
+            applyCustomBlendOnCanvas(offCtx, cached.canvas, layer.blendMode, layerEffOpacity / 100, 0, 0, width, height, 0, 0, width, height);
+          } else {
+            offCtx.globalAlpha = layerEffOpacity / 100;
+            offCtx.globalCompositeOperation = getCompositeOp(layer.blendMode);
+            offCtx.drawImage(cached.canvas, 0, 0);
+          }
           offCtx.globalAlpha = 1;
           offCtx.globalCompositeOperation = 'source-over';
         }
@@ -3788,8 +3855,9 @@ export const Canvas: React.FC<CanvasProps> = ({
       const parentMap = getLayerParentMap(layers);
 
       // Ultra-fast single-layer GPU alpha update (0.1ms even on 4K—no recomposite or mipmap rebuild!)
+      // Bypass when previewing a live blend mode so multi-layer blend compositing runs accurately.
       const directId = directLayerIdRef.current;
-      if (directId && presentSourceRef.current) {
+      if (directId && presentSourceRef.current && !preview.blendMode) {
         let singleVisibleId: string | null = null;
         let singleEffOpacity = 0;
         let visibleCount = 0;

@@ -729,6 +729,58 @@ export function getEffectiveLayerOpacity(layer: Layer, layers: Layer[], parentMa
   return Math.round(opacityMult * 100);
 }
 
+export function isLayerEffectivelyLocked(
+  layer: Layer,
+  layers: Layer[],
+  parentMap?: Map<string, Layer>
+): boolean {
+  if (layer.locked) return true;
+  const map = parentMap || getLayerParentMap(layers);
+  let current: Layer | undefined = layer;
+  const visited = new Set<string>();
+
+  while (current) {
+    if (visited.has(current.id)) break;
+    visited.add(current.id);
+    const parent =
+      map.get(current.id) ||
+      (current.parentId ? layers.find((l) => l.id === current?.parentId) : undefined);
+    if (parent) {
+      if (parent.locked) return true;
+      current = parent;
+    } else {
+      break;
+    }
+  }
+  return false;
+}
+
+export function isLayerMovementLocked(
+  layer: Layer,
+  layers: Layer[],
+  parentMap?: Map<string, Layer>
+): boolean {
+  if (layer.locked || layer.lockMovement) return true;
+  const map = parentMap || getLayerParentMap(layers);
+  let current: Layer | undefined = layer;
+  const visited = new Set<string>();
+
+  while (current) {
+    if (visited.has(current.id)) break;
+    visited.add(current.id);
+    const parent =
+      map.get(current.id) ||
+      (current.parentId ? layers.find((l) => l.id === current?.parentId) : undefined);
+    if (parent) {
+      if (parent.locked || parent.lockMovement) return true;
+      current = parent;
+    } else {
+      break;
+    }
+  }
+  return false;
+}
+
 let scratchLayerCanvas: HTMLCanvasElement | null = null;
 let scratchLayerCtx: CanvasRenderingContext2D | null = null;
 let scratchLayerImgData: ImageData | null = null;
@@ -739,11 +791,121 @@ let scratchSmallCtx: CanvasRenderingContext2D | null = null;
 let scratchSmallImgData: ImageData | null = null;
 let scratchSmallData32: Uint32Array | null = null;
 
-const getCompositeOp = (blendMode: Layer['blendMode']): GlobalCompositeOperation => {
+let scratchCustomBlendCanvas: HTMLCanvasElement | null = null;
+let scratchCustomBlendCtx: CanvasRenderingContext2D | null = null;
+
+export const getCompositeOp = (blendMode: Layer['blendMode']): GlobalCompositeOperation => {
   if (blendMode === 'normal') return 'source-over';
   if (blendMode === 'addition') return 'lighter';
   if (blendMode === 'subtract' || blendMode === 'divide') return 'source-over';
   return blendMode as GlobalCompositeOperation;
+};
+
+/**
+ * Software per-pixel compositing for Subtract and Divide blend modes (which Canvas 2D
+ * GlobalCompositeOperation does not natively expose), preserving Porter-Duff alpha.
+ */
+export const applyCustomBlendOnCanvas = (
+  dstCtx: CanvasRenderingContext2D,
+  src: CanvasImageSource,
+  mode: 'subtract' | 'divide',
+  alpha: number,
+  sx: number,
+  sy: number,
+  sw: number,
+  sh: number,
+  dx: number,
+  dy: number,
+  dw: number,
+  dh: number
+): void => {
+  const dstW = dstCtx.canvas.width;
+  const dstH = dstCtx.canvas.height;
+  const rx0 = Math.max(0, Math.floor(dx));
+  const ry0 = Math.max(0, Math.floor(dy));
+  const rx1 = Math.min(dstW, Math.ceil(dx + dw));
+  const ry1 = Math.min(dstH, Math.ceil(dy + dh));
+  const rw = rx1 - rx0;
+  const rh = ry1 - ry0;
+  if (rw <= 0 || rh <= 0 || alpha <= 0) return;
+
+  if (!scratchCustomBlendCanvas) {
+    scratchCustomBlendCanvas = document.createElement('canvas');
+    scratchCustomBlendCtx = scratchCustomBlendCanvas.getContext('2d', { willReadFrequently: true });
+  }
+  if (scratchCustomBlendCanvas.width < rw || scratchCustomBlendCanvas.height < rh) {
+    scratchCustomBlendCanvas.width = Math.max(rw, scratchCustomBlendCanvas.width);
+    scratchCustomBlendCanvas.height = Math.max(rh, scratchCustomBlendCanvas.height);
+  }
+  const sCtx = scratchCustomBlendCtx || scratchCustomBlendCanvas.getContext('2d', { willReadFrequently: true });
+  if (!sCtx) return;
+  scratchCustomBlendCtx = sCtx;
+
+  sCtx.clearRect(0, 0, rw, rh);
+  sCtx.imageSmoothingEnabled = dstCtx.imageSmoothingEnabled;
+  sCtx.drawImage(src, sx, sy, sw, sh, dx - rx0, dy - ry0, dw, dh);
+
+  const srcData = sCtx.getImageData(0, 0, rw, rh).data;
+  const dstImg = dstCtx.getImageData(rx0, ry0, rw, rh);
+  const dstData = dstImg.data;
+  const clampedAlpha = Math.max(0, Math.min(1, alpha));
+
+  for (let i = 0; i < dstData.length; i += 4) {
+    const rawSa = srcData[i + 3];
+    if (rawSa === 0) continue;
+
+    const sa = (rawSa / 255) * clampedAlpha;
+    const da = dstData[i + 3] / 255;
+    const sr = srcData[i];
+    const sg = srcData[i + 1];
+    const sb = srcData[i + 2];
+
+    if (da === 0) {
+      dstData[i] = sr;
+      dstData[i + 1] = sg;
+      dstData[i + 2] = sb;
+      dstData[i + 3] = Math.round(sa * 255);
+      continue;
+    }
+
+    const dr = dstData[i];
+    const dg = dstData[i + 1];
+    const db = dstData[i + 2];
+
+    let br: number;
+    let bg: number;
+    let bb: number;
+    if (mode === 'subtract') {
+      br = dr > sr ? dr - sr : 0;
+      bg = dg > sg ? dg - sg : 0;
+      bb = db > sb ? db - sb : 0;
+    } else {
+      br = sr === 0 ? (dr === 0 ? 0 : 255) : Math.min(255, Math.round((dr * 255) / sr));
+      bg = sg === 0 ? (dg === 0 ? 0 : 255) : Math.min(255, Math.round((dg * 255) / sg));
+      bb = sb === 0 ? (db === 0 ? 0 : 255) : Math.min(255, Math.round((db * 255) / sb));
+    }
+
+    const outA = sa + da * (1 - sa);
+    if (outA <= 0) continue;
+
+    const cSrcOnly = sa * (1 - da);
+    const cDstOnly = da * (1 - sa);
+    const cBoth = sa * da;
+
+    dstData[i] = Math.min(255, Math.max(0, Math.round((cSrcOnly * sr + cDstOnly * dr + cBoth * br) / outA)));
+    dstData[i + 1] = Math.min(255, Math.max(0, Math.round((cSrcOnly * sg + cDstOnly * dg + cBoth * bg) / outA)));
+    dstData[i + 2] = Math.min(255, Math.max(0, Math.round((cSrcOnly * sb + cDstOnly * db + cBoth * bb) / outA)));
+    dstData[i + 3] = Math.min(255, Math.max(0, Math.round(outA * 255)));
+  }
+
+  dstCtx.putImageData(dstImg, rx0, ry0);
+
+  if (rw * rh > 1_000_000 && scratchCustomBlendCanvas) {
+    scratchCustomBlendCanvas.width = 0;
+    scratchCustomBlendCanvas.height = 0;
+    scratchCustomBlendCanvas = null;
+    scratchCustomBlendCtx = null;
+  }
 };
 
 export const releaseScratchRenderBuffers = (): void => {
@@ -755,6 +917,140 @@ export const releaseScratchRenderBuffers = (): void => {
   scratchLayerCtx = null;
   scratchLayerImgData = null;
   scratchLayerData32 = null;
+  if (scratchCustomBlendCanvas) {
+    scratchCustomBlendCanvas.width = 0;
+    scratchCustomBlendCanvas.height = 0;
+  }
+  scratchCustomBlendCanvas = null;
+  scratchCustomBlendCtx = null;
+};
+
+export const compositeLayersToPixelGrid = (
+  layersToComposite: Layer[],
+  allLayers: Layer[],
+  frameLayerData: Record<string, PixelGrid>,
+  width: number,
+  height: number,
+  colorMode: ColorMode,
+  palette: string[],
+  respectVisibility: boolean = true
+): PixelGrid => {
+  const totalPixels = width * height;
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx || totalPixels <= 0) return createPixelGrid(Math.max(0, totalPixels));
+
+  const layerCanvas = document.createElement('canvas');
+  layerCanvas.width = width;
+  layerCanvas.height = height;
+  const layerCtx = layerCanvas.getContext('2d');
+  if (!layerCtx) return createPixelGrid(totalPixels);
+
+  const paletteUint32 = getPackedPalette255(palette);
+  const parentMap = getLayerParentMap(allLayers);
+  let layerImgData: ImageData | null = null;
+  let data32: Uint32Array | null = null;
+
+  for (let i = 0; i < layersToComposite.length; i++) {
+    const l = layersToComposite[i];
+    if (l.type === 'group') continue;
+    if (respectVisibility && !isLayerVisible(l, allLayers, parentMap)) continue;
+
+    const rawPx = frameLayerData[l.id];
+    if (!rawPx) continue;
+
+    const effectiveOpacity = respectVisibility
+      ? getEffectiveLayerOpacity(l, allLayers, parentMap)
+      : Math.max(0, Math.min(100, l.opacity ?? 100));
+    if (effectiveOpacity <= 0) continue;
+
+    const pendingBmp = getPendingLayerBitmap(rawPx);
+    let drawSrc: CanvasImageSource = layerCanvas;
+    if (pendingBmp) {
+      drawSrc = pendingBmp.bitmap;
+    } else {
+      const px = resolveHydratedPixelGrid(rawPx);
+      if (!px) continue;
+      const directImg = colorMode === 'rgba' ? createRgbaImageDataView(px, width, height) : null;
+      if (directImg) {
+        layerCtx.putImageData(directImg, 0, 0);
+      } else {
+        if (!layerImgData || !data32) {
+          layerImgData = layerCtx.createImageData(width, height);
+          data32 = new Uint32Array(layerImgData.data.buffer);
+        }
+        const pxLen = Math.min(px.length, totalPixels);
+        data32.fill(0);
+        for (let p = 0; p < pxLen; p++) {
+          const val = px[p];
+          if (val !== 0) {
+            data32[p] = pixelToPackedImageData(val, paletteUint32);
+          }
+        }
+        layerCtx.putImageData(layerImgData, 0, 0);
+      }
+    }
+
+    if (l.blendMode === 'subtract' || l.blendMode === 'divide') {
+      applyCustomBlendOnCanvas(
+        ctx,
+        drawSrc,
+        l.blendMode,
+        effectiveOpacity / 100,
+        0,
+        0,
+        width,
+        height,
+        0,
+        0,
+        width,
+        height
+      );
+    } else {
+      ctx.globalAlpha = effectiveOpacity / 100;
+      ctx.globalCompositeOperation = getCompositeOp(l.blendMode);
+      ctx.drawImage(drawSrc, 0, 0);
+    }
+  }
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'source-over';
+
+  const resultImg = ctx.getImageData(0, 0, width, height);
+  const out = createPixelGrid(totalPixels);
+  let hasContent = false;
+
+  if (colorMode === 'rgba') {
+    const src32 = new Uint32Array(resultImg.data.buffer);
+    out.set(src32);
+    for (let i = 0; i < totalPixels; i++) {
+      if ((out[i] >>> 24) === 0) {
+        out[i] = EMPTY_PIXEL;
+      } else {
+        hasContent = true;
+      }
+    }
+  } else {
+    const data = resultImg.data;
+    for (let i = 0; i < totalPixels; i++) {
+      const a = data[i * 4 + 3];
+      if (a < 128) {
+        out[i] = EMPTY_PIXEL;
+      } else {
+        const idx = findNearestPaletteIndex(data[i * 4], data[i * 4 + 1], data[i * 4 + 2], palette);
+        out[i] = encodeIndexedPixel(idx);
+        hasContent = true;
+      }
+    }
+  }
+
+  setPixelGridHasContent(out, hasContent);
+  layerCanvas.width = 0;
+  layerCanvas.height = 0;
+  canvas.width = 0;
+  canvas.height = 0;
+  return out;
 };
 
 export const renderFrameToCanvas = (
@@ -764,7 +1060,7 @@ export const renderFrameToCanvas = (
     const canvas = document.createElement('canvas');
     canvas.width = state.width;
     canvas.height = state.height;
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
     
     if (!ctx) return canvas;
 
@@ -803,9 +1099,26 @@ export const renderFrameToCanvas = (
 
         const pendingBmp = getPendingLayerBitmap(px);
         if (pendingBmp) {
-            ctx.globalAlpha = effectiveOpacity / 100;
-            ctx.globalCompositeOperation = getCompositeOp(l.blendMode);
-            ctx.drawImage(pendingBmp.bitmap, 0, 0);
+            if (l.blendMode === 'subtract' || l.blendMode === 'divide') {
+                applyCustomBlendOnCanvas(
+                  ctx,
+                  pendingBmp.bitmap,
+                  l.blendMode,
+                  effectiveOpacity / 100,
+                  0,
+                  0,
+                  state.width,
+                  state.height,
+                  0,
+                  0,
+                  state.width,
+                  state.height
+                );
+            } else {
+                ctx.globalAlpha = effectiveOpacity / 100;
+                ctx.globalCompositeOperation = getCompositeOp(l.blendMode);
+                ctx.drawImage(pendingBmp.bitmap, 0, 0);
+            }
             continue;
         }
 
@@ -837,9 +1150,26 @@ export const renderFrameToCanvas = (
             }
             layerCtx.putImageData(layerImgData, 0, 0);
         }
-        ctx.globalAlpha = effectiveOpacity / 100;
-        ctx.globalCompositeOperation = getCompositeOp(l.blendMode);
-        ctx.drawImage(layerCanvas, 0, 0);
+        if (l.blendMode === 'subtract' || l.blendMode === 'divide') {
+            applyCustomBlendOnCanvas(
+              ctx,
+              layerCanvas,
+              l.blendMode,
+              effectiveOpacity / 100,
+              0,
+              0,
+              state.width,
+              state.height,
+              0,
+              0,
+              state.width,
+              state.height
+            );
+        } else {
+            ctx.globalAlpha = effectiveOpacity / 100;
+            ctx.globalCompositeOperation = getCompositeOp(l.blendMode);
+            ctx.drawImage(layerCanvas, 0, 0);
+        }
     }
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = 'source-over';
@@ -926,9 +1256,26 @@ export const renderFrameToDownsampledCanvas = (
 
       const pendingBmp = getPendingLayerBitmap(px);
       if (pendingBmp) {
-        ctx.globalAlpha = effectiveOpacity / 100;
-        ctx.globalCompositeOperation = getCompositeOp(l.blendMode);
-        ctx.drawImage(pendingBmp.bitmap, 0, 0, dstW, dstH);
+        if (l.blendMode === 'subtract' || l.blendMode === 'divide') {
+          applyCustomBlendOnCanvas(
+            ctx,
+            pendingBmp.bitmap,
+            l.blendMode,
+            effectiveOpacity / 100,
+            0,
+            0,
+            pendingBmp.bitmap.width,
+            pendingBmp.bitmap.height,
+            0,
+            0,
+            dstW,
+            dstH
+          );
+        } else {
+          ctx.globalAlpha = effectiveOpacity / 100;
+          ctx.globalCompositeOperation = getCompositeOp(l.blendMode);
+          ctx.drawImage(pendingBmp.bitmap, 0, 0, dstW, dstH);
+        }
         continue;
       }
 
@@ -942,9 +1289,26 @@ export const renderFrameToDownsampledCanvas = (
       }
 
       smallCtx.putImageData(scratchSmallImgData, 0, 0);
-      ctx.globalAlpha = effectiveOpacity / 100;
-      ctx.globalCompositeOperation = getCompositeOp(l.blendMode);
-      ctx.drawImage(scratchSmallCanvas, 0, 0);
+      if (l.blendMode === 'subtract' || l.blendMode === 'divide') {
+        applyCustomBlendOnCanvas(
+          ctx,
+          scratchSmallCanvas,
+          l.blendMode,
+          effectiveOpacity / 100,
+          0,
+          0,
+          dstW,
+          dstH,
+          0,
+          0,
+          dstW,
+          dstH
+        );
+      } else {
+        ctx.globalAlpha = effectiveOpacity / 100;
+        ctx.globalCompositeOperation = getCompositeOp(l.blendMode);
+        ctx.drawImage(scratchSmallCanvas, 0, 0);
+      }
     }
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = 'source-over';

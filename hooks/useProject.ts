@@ -31,6 +31,10 @@ import {
   getLayersContentBounds,
   isDescendant,
   getGroupChildren,
+  getLayerParentMap,
+  isLayerVisible,
+  isLayerEffectivelyLocked,
+  compositeLayersToPixelGrid,
   SelectionMask,
   releaseScratchRenderBuffers,
 } from '../utils';
@@ -764,6 +768,11 @@ export function useProject() {
     };
   }, []);
 
+  // Per-project visibility snapshot for Alt+Click layer soloing/un-soloing
+  const soloSnapshotRef = useRef<
+    Map<string, { targetId: string; prevVisibility: Record<string, boolean> }>
+  >(new Map());
+
   const createProject = (config?: { width: number, height: number, colorMode: ColorMode, title?: string, paletteId?: string }) => {
     const w = config?.width ?? INITIAL_STATE.width;
     const h = config?.height ?? INITIAL_STATE.height;
@@ -1173,12 +1182,16 @@ export function useProject() {
                 if (curFrame && snapFrame) {
                   for (let i = 0; i < curEntry.patch.layers.length; i++) {
                     const lp = curEntry.patch.layers[i];
-                    markPixelGridDelta(snapFrame.layerData[lp.layerId], curFrame.layerData[lp.layerId], {
-                      x: lp.x,
-                      y: lp.y,
-                      w: lp.w,
-                      h: lp.h,
-                    });
+                    const snapGrid = snapFrame.layerData[lp.layerId];
+                    const curGrid = curFrame.layerData[lp.layerId];
+                    if (snapGrid && curGrid) {
+                      markPixelGridDelta(snapGrid, curGrid, {
+                        x: lp.x,
+                        y: lp.y,
+                        w: lp.w,
+                        h: lp.h,
+                      });
+                    }
                   }
                 }
               }
@@ -1822,171 +1835,433 @@ export function useProject() {
   const addGroupLayer = () => {
     const { activeProjectId, state } = latestRef.current;
     if (activeProjectId === 'home') return;
-    const newId = `group-${Date.now()}`;
+    const newId = `group-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const newGroupName = getNextLayerName(state.layers, 'Group');
     const activeL = state.layers.find(l => l.id === state.activeLayerId);
     const parentId = activeL ? (activeL.parentId ?? null) : null;
-    const childLevel = activeL ? (activeL.parentId ? (activeL.childLevel ?? 1) - 1 : 0) : 0;
-    const newLayer: Layer = { 
-      id: newId, 
-      name: newGroupName, 
-      visible: true, 
-      locked: false, 
-      opacity: 100, 
+    const childLevel = activeL ? (activeL.childLevel ?? 0) : 0;
+    const newLayer: Layer = {
+      id: newId,
+      name: newGroupName,
+      visible: true,
+      locked: false,
+      opacity: 100,
       blendMode: 'normal',
       type: 'group',
       childLevel,
       parentId,
-      collapsed: false
+      collapsed: false,
     };
-    const newLayers = [...state.layers]; const idx = state.layers.findIndex(l => l.id === state.activeLayerId);
-    if(idx!==-1) newLayers.splice(idx+1, 0, newLayer); else newLayers.push(newLayer);
+    const newLayers = [...state.layers];
+    const idx = state.layers.findIndex(l => l.id === state.activeLayerId);
+    if (idx !== -1) newLayers.splice(idx + 1, 0, newLayer);
+    else newLayers.push(newLayer);
     updateState(
-        { ...state, layers: newLayers, activeLayerId: newId, selectedLayerIds: [newId] }, 
-        { action: 'Add Group' }
+      { ...state, layers: newLayers, activeLayerId: newId, selectedLayerIds: [newId] },
+      { action: 'Add Group' }
     );
+  };
+
+  const pickAdjacentSurvivingLayerId = (
+    origLayers: Layer[],
+    removedIds: Set<string>,
+    survivingLayers: Layer[]
+  ): string => {
+    if (survivingLayers.length === 0) return '';
+    let topRemovedIdx = -1;
+    for (let i = origLayers.length - 1; i >= 0; i--) {
+      if (removedIds.has(origLayers[i].id)) {
+        topRemovedIdx = i;
+        break;
+      }
+    }
+    if (topRemovedIdx !== -1) {
+      // Prefer the nearest layer directly below (standard Photoshop/Affinity/Aseprite behavior)
+      for (let i = topRemovedIdx - 1; i >= 0; i--) {
+        if (!removedIds.has(origLayers[i].id)) return origLayers[i].id;
+      }
+      // Otherwise nearest layer above
+      for (let i = topRemovedIdx + 1; i < origLayers.length; i++) {
+        if (!removedIds.has(origLayers[i].id)) return origLayers[i].id;
+      }
+    }
+    return survivingLayers[survivingLayers.length - 1].id;
   };
 
   const deleteLayer = (id: string) => {
     const { activeProjectId, state } = latestRef.current;
     if (activeProjectId === 'home') return;
-    if (state.layers.length <= 1) return; 
-    
-    const newLayers = state.layers.filter(l => l.id !== id);
-    const newFrames = state.frames.map(f => {
-        const newLayerData = { ...f.layerData };
-        delete newLayerData[id];
-        return { ...f, layerData: newLayerData };
-    });
-    
-    let newActiveId = state.activeLayerId;
-    if (state.activeLayerId === id) {
-        newActiveId = newLayers[0].id;
+    const target = state.layers.find(l => l.id === id);
+    if (!target) return;
+
+    const descendants = target.type === 'group' ? getGroupChildren(id, state.layers) : [];
+    const removedIds = new Set<string>([id, ...descendants.map(d => d.id)]);
+    const newLayers = state.layers.filter(l => !removedIds.has(l.id));
+    if (newLayers.length === 0) {
+      toast.info('Cannot delete the last remaining layer');
+      return;
     }
 
+    const newFrames = state.frames.map(f => {
+      const newLayerData = { ...f.layerData };
+      removedIds.forEach(rid => delete newLayerData[rid]);
+      return { ...f, layerData: newLayerData };
+    });
+
+    const survivingSelected = state.selectedLayerIds.filter(sid => !removedIds.has(sid));
+    let newActiveId = state.activeLayerId;
+    if (removedIds.has(newActiveId)) {
+      newActiveId =
+        survivingSelected.length > 0
+          ? survivingSelected[survivingSelected.length - 1]
+          : pickAdjacentSurvivingLayerId(state.layers, removedIds, newLayers);
+    }
+    const nextSelected = survivingSelected.length > 0 ? survivingSelected : [newActiveId];
+
     updateState(
-        { ...state, layers: newLayers, frames: newFrames, activeLayerId: newActiveId, selectedLayerIds: state.selectedLayerIds.filter(sid => sid !== id).length ? state.selectedLayerIds.filter(sid => sid !== id) : [newActiveId] },
-        { action: 'Delete Layer' }
+      { ...state, layers: newLayers, frames: newFrames, activeLayerId: newActiveId, selectedLayerIds: nextSelected },
+      { action: target.type === 'group' ? `Delete Group: ${target.name}` : 'Delete Layer' }
     );
   };
 
   const deleteSelectedLayers = () => {
     const { activeProjectId, state } = latestRef.current;
     if (activeProjectId === 'home') return;
-    const selected = state.selectedLayerIds;
-    if (selected.length === 0 || selected.length === state.layers.length) return;
+    const selected = state.selectedLayerIds.length > 0 ? state.selectedLayerIds : [state.activeLayerId];
+    if (selected.length === 0) return;
 
-    const newLayers = state.layers.filter(l => !selected.includes(l.id));
-    const newFrames = state.frames.map(f => {
-        const newLayerData = { ...f.layerData };
-        selected.forEach(id => delete newLayerData[id]);
-        return { ...f, layerData: newLayerData };
+    const removedIds = new Set<string>();
+    selected.forEach(id => {
+      removedIds.add(id);
+      const layer = state.layers.find(l => l.id === id);
+      if (layer?.type === 'group') {
+        getGroupChildren(id, state.layers).forEach(d => removedIds.add(d.id));
+      }
     });
 
-    let newActiveId = state.activeLayerId;
-    if (selected.includes(newActiveId)) {
-        newActiveId = newLayers[0].id;
+    const newLayers = state.layers.filter(l => !removedIds.has(l.id));
+    if (newLayers.length === 0) {
+      toast.info('Cannot delete all layers');
+      return;
     }
 
+    const newFrames = state.frames.map(f => {
+      const newLayerData = { ...f.layerData };
+      removedIds.forEach(rid => delete newLayerData[rid]);
+      return { ...f, layerData: newLayerData };
+    });
+
+    const newActiveId = removedIds.has(state.activeLayerId)
+      ? pickAdjacentSurvivingLayerId(state.layers, removedIds, newLayers)
+      : state.activeLayerId;
+
     updateState(
-        { ...state, layers: newLayers, frames: newFrames, activeLayerId: newActiveId, selectedLayerIds: [newActiveId] },
-        { action: `Delete ${selected.length} Layers` }
+      { ...state, layers: newLayers, frames: newFrames, activeLayerId: newActiveId, selectedLayerIds: [newActiveId] },
+      { action: removedIds.size === 1 ? 'Delete Layer' : `Delete ${removedIds.size} Layers` }
     );
   };
 
-  const duplicateLayer = (id: string) => {
-     const { activeProjectId, state: rawState } = latestRef.current;
-     if (activeProjectId === 'home') return;
-     const state = ensureProjectHydrated(rawState);
-     const layerIndex = state.layers.findIndex(l => l.id === id);
-     if (layerIndex === -1) return;
-     
-     const sourceLayer = state.layers[layerIndex];
-     const newId = `layer-${Date.now()}`;
-     const newLayer: Layer = { ...sourceLayer, id: newId, name: `${sourceLayer.name} (Copy)` };
-     
-     const newLayers = [...state.layers];
-     newLayers.splice(layerIndex + 1, 0, newLayer); // Insert above
-     
-      const newFrames = state.frames.map(f => {
-          const src = f.layerData[id];
-          if (!src) return f;
-          markPixelGridShared(src);
-          return {
-              ...f,
-              layerData: {
-                  ...f.layerData,
-                  [newId]: src,
-              },
-          };
+  const duplicateLayerSubtrees = (
+    state: ProjectState,
+    rootIds: string[]
+  ): {
+    newLayers: Layer[];
+    newFrames: Frame[];
+    newRootIds: string[];
+  } | null => {
+    // Filter out any ID whose ancestor is also in rootIds to avoid double-cloning subtrees
+    const rootSet = new Set(rootIds);
+    const dedupRoots = rootIds.filter(
+      id => !rootIds.some(other => other !== id && isDescendant(id, other, state.layers))
+    );
+    if (dedupRoots.length === 0) return null;
+
+    // Order roots from bottom to top in stack order
+    const orderedRoots = state.layers
+      .filter(l => dedupRoots.includes(l.id))
+      .map(l => l.id);
+    if (orderedRoots.length === 0) return null;
+
+    const newLayers = [...state.layers];
+    const newFrames = state.frames.map(f => ({ ...f, layerData: { ...f.layerData } }));
+    const newRootIds: string[] = [];
+    const now = Date.now();
+    let seq = 0;
+
+    // Process from top to bottom so splice offsets don't shift earlier roots' indices
+    for (let rIdx = orderedRoots.length - 1; rIdx >= 0; rIdx--) {
+      const rootId = orderedRoots[rIdx];
+      const rootLayerIndex = newLayers.findIndex(l => l.id === rootId);
+      if (rootLayerIndex === -1) continue;
+
+      const rootLayer = newLayers[rootLayerIndex];
+      const descendants = rootLayer.type === 'group' ? getGroupChildren(rootId, newLayers) : [];
+      const memberIds = new Set<string>([rootId, ...descendants.map(d => d.id)]);
+      const block = newLayers.filter(l => memberIds.has(l.id));
+
+      const idMap = new Map<string, string>();
+      block.forEach(item => {
+        seq++;
+        const prefix = item.type === 'group' ? 'group' : 'layer';
+        idMap.set(item.id, `${prefix}-${now}-${seq}-${Math.random().toString(36).slice(2, 6)}`);
       });
 
-      updateState(
-          { ...state, layers: newLayers, frames: newFrames, activeLayerId: newId, selectedLayerIds: [newId] },
-          { action: 'Duplicate Layer' }
-      );
-   };
+      const clonedBlock: Layer[] = block.map(item => {
+        const clonedId = idMap.get(item.id)!;
+        const isRoot = item.id === rootId;
+        const mappedParent =
+          item.parentId && idMap.has(item.parentId) ? idMap.get(item.parentId)! : item.parentId ?? null;
+        return {
+          ...item,
+          id: clonedId,
+          name: isRoot ? `${item.name} Copy` : item.name,
+          parentId: mappedParent,
+        };
+      });
+
+      // Insert duplicated block directly above the source root layer
+      newLayers.splice(rootLayerIndex + 1, 0, ...clonedBlock);
+      const newRootId = idMap.get(rootId)!;
+      newRootIds.unshift(newRootId);
+
+      // Copy-on-Write share pixel grids for all cloned non-group layers across frames
+      block.forEach(item => {
+        if (item.type === 'group') return;
+        const clonedId = idMap.get(item.id)!;
+        newFrames.forEach(f => {
+          const src = f.layerData[item.id];
+          if (src) {
+            markPixelGridShared(src);
+            f.layerData[clonedId] = src;
+          }
+        });
+      });
+    }
+
+    if (newRootIds.length === 0 || rootSet.size === 0) return null;
+    return { newLayers, newFrames, newRootIds };
+  };
+
+  const duplicateLayer = (id: string) => {
+    const { activeProjectId, state: rawState } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    const state = ensureProjectHydrated(rawState);
+    const result = duplicateLayerSubtrees(state, [id]);
+    if (!result) return;
+    const topNewId = result.newRootIds[result.newRootIds.length - 1];
+    updateState(
+      {
+        ...state,
+        layers: result.newLayers,
+        frames: result.newFrames,
+        activeLayerId: topNewId,
+        selectedLayerIds: result.newRootIds,
+      },
+      { action: 'Duplicate Layer' }
+    );
+  };
 
   const duplicateSelectedLayers = () => {
     const { activeProjectId, state: rawState } = latestRef.current;
     if (activeProjectId === 'home') return;
     const state = ensureProjectHydrated(rawState);
-    const selected = [...state.selectedLayerIds];
-    if (selected.length === 0) return;
-
-    const newLayers = [...state.layers];
-    const newFrames = state.frames.map(f => ({ ...f, layerData: { ...f.layerData } }));
-    const duplicatedIds: string[] = [];
-
-    // Duplicate each selected layer via Copy-on-Write buffer sharing (0 bytes / 0 ms)
-    selected.forEach((id, i) => {
-        const layerIndex = newLayers.findIndex(l => l.id === id);
-        const sourceLayer = newLayers[layerIndex];
-        const newId = `layer-${Date.now()}-${i}`;
-        const newLayer: Layer = { ...sourceLayer, id: newId, name: `${sourceLayer.name} (Copy)` };
-        newLayers.splice(layerIndex + 1, 0, newLayer);
-        duplicatedIds.push(newId);
-
-        newFrames.forEach(f => {
-            const src = f.layerData[id];
-            if (src) {
-                markPixelGridShared(src);
-                f.layerData[newId] = src;
-            }
-        });
-    });
-
+    const selected = state.selectedLayerIds.length > 0 ? state.selectedLayerIds : [state.activeLayerId];
+    const result = duplicateLayerSubtrees(state, selected);
+    if (!result) return;
+    const topNewId = result.newRootIds[result.newRootIds.length - 1];
     updateState(
-        { ...state, layers: newLayers, frames: newFrames, activeLayerId: duplicatedIds[0], selectedLayerIds: duplicatedIds },
-        { action: `Duplicate ${selected.length} Layers` }
+      {
+        ...state,
+        layers: result.newLayers,
+        frames: result.newFrames,
+        activeLayerId: topNewId,
+        selectedLayerIds: result.newRootIds,
+      },
+      {
+        action:
+          result.newRootIds.length === 1
+            ? 'Duplicate Layer'
+            : `Duplicate ${result.newRootIds.length} Layers`,
+      }
     );
   };
 
+  const describeLayerUpdateAction = (updates: Partial<Layer>, count: number = 1): string => {
+    const suffix = count > 1 ? ` (${count} Layers)` : '';
+    if (updates.name !== undefined) return `Rename Layer${suffix}`;
+    if (updates.opacity !== undefined && Object.keys(updates).length === 1) return `Layer Opacity${suffix}`;
+    if (updates.blendMode !== undefined && Object.keys(updates).length === 1) return `Layer Blend Mode${suffix}`;
+    if (updates.visible !== undefined && Object.keys(updates).length === 1) return `Toggle Visibility${suffix}`;
+    if (updates.locked !== undefined && Object.keys(updates).length === 1) return `Toggle Lock${suffix}`;
+    if (updates.lockAlpha !== undefined && Object.keys(updates).length === 1) return `Toggle Alpha Lock${suffix}`;
+    if (updates.lockMovement !== undefined && Object.keys(updates).length === 1) return `Toggle Movement Lock${suffix}`;
+    if ('colorTag' in updates && Object.keys(updates).length === 1) return `Layer Color Tag${suffix}`;
+    return `Layer Properties${suffix}`;
+  };
+
   const updateLayer = (id: string, updates: Partial<Layer>) => {
-      const { activeProjectId, state } = latestRef.current;
-      if (activeProjectId === 'home') return;
-      const newLayers = state.layers.map(l => l.id === id ? { ...l, ...updates } : l);
-      const action = updates.name ? 'Rename Layer' : 'Layer Properties';
-      updateState(
-          { ...state, layers: newLayers },
-          { action: action }
-      );
+    const { activeProjectId, state } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    const newLayers = state.layers.map(l => (l.id === id ? { ...l, ...updates } : l));
+    const keys = Object.keys(updates);
+    // Collapsing/expanding a group is UI fold state and should not pollute the undo stack
+    if (keys.length === 1 && keys[0] === 'collapsed') {
+      updateState({ ...state, layers: newLayers });
+      return;
+    }
+    if ('visible' in updates) {
+      soloSnapshotRef.current.delete(activeProjectId);
+    }
+    updateState(
+      { ...state, layers: newLayers },
+      { action: describeLayerUpdateAction(updates, 1) }
+    );
+  };
+
+  const updateLayers = (ids: string[], updates: Partial<Layer>, customAction?: string) => {
+    const { activeProjectId, state } = latestRef.current;
+    if (activeProjectId === 'home' || ids.length === 0) return;
+    const idSet = new Set(ids);
+    let anyChanged = false;
+    const newLayers = state.layers.map(l => {
+      if (!idSet.has(l.id)) return l;
+      anyChanged = true;
+      return { ...l, ...updates };
+    });
+    if (!anyChanged) return;
+    if ('visible' in updates) {
+      soloSnapshotRef.current.delete(activeProjectId);
+    }
+    updateState(
+      { ...state, layers: newLayers },
+      { action: customAction || describeLayerUpdateAction(updates, ids.length) }
+    );
+  };
+
+  const toggleAlphaLock = (ids?: string[]) => {
+    const { activeProjectId, state } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    const targetIds = (ids && ids.length > 0 ? ids : state.selectedLayerIds.length > 0 ? state.selectedLayerIds : [state.activeLayerId])
+      .filter(id => {
+        const l = state.layers.find(item => item.id === id);
+        return l && l.type !== 'group';
+      });
+    if (targetIds.length === 0) {
+      toast.info('Select a pixel layer to toggle Alpha Lock');
+      return;
+    }
+    const allLocked = targetIds.every(id => Boolean(state.layers.find(l => l.id === id)?.lockAlpha));
+    const nextVal = !allLocked;
+    updateLayers(
+      targetIds,
+      { lockAlpha: nextVal },
+      nextVal ? 'Lock Transparent Pixels' : 'Unlock Transparent Pixels'
+    );
+  };
+
+  const soloLayer = (id: string) => {
+    const { activeProjectId, state } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    const target = state.layers.find(l => l.id === id);
+    if (!target) return;
+
+    const parentMap = getLayerParentMap(state.layers);
+    const keepVisible = new Set<string>([id]);
+    // Ensure all ancestors are visible so a soloed child inside a group is actually visible
+    let curr: Layer | undefined = target;
+    const visited = new Set<string>();
+    while (curr) {
+      if (visited.has(curr.id)) break;
+      visited.add(curr.id);
+      const parent = parentMap.get(curr.id);
+      if (parent) {
+        keepVisible.add(parent.id);
+        curr = parent;
+      } else {
+        break;
+      }
+    }
+    // If soloing a group, keep its descendants visible too
+    if (target.type === 'group') {
+      getGroupChildren(id, state.layers).forEach(d => keepVisible.add(d.id));
+    }
+
+    const isCurrentlySoloed = state.layers.every(l =>
+      keepVisible.has(l.id) ? l.visible : !l.visible
+    );
+    const saved = soloSnapshotRef.current.get(activeProjectId);
+
+    if (isCurrentlySoloed && saved && saved.targetId === id) {
+      const restoredLayers = state.layers.map(l => ({
+        ...l,
+        visible: saved.prevVisibility[l.id] ?? true,
+      }));
+      soloSnapshotRef.current.delete(activeProjectId);
+      updateState({ ...state, layers: restoredLayers }, { action: 'Restore Layer Visibility' });
+      return;
+    }
+
+    if (isCurrentlySoloed && !saved) {
+      // Already isolated without a saved snapshot: show all layers cleanly
+      const allVisible = state.layers.map(l => ({ ...l, visible: true }));
+      updateState({ ...state, layers: allVisible }, { action: 'Show All Layers' });
+      return;
+    }
+
+    const prevVisibility: Record<string, boolean> = {};
+    state.layers.forEach(l => {
+      prevVisibility[l.id] = l.visible;
+    });
+    soloSnapshotRef.current.set(activeProjectId, { targetId: id, prevVisibility });
+
+    const soloedLayers = state.layers.map(l => ({
+      ...l,
+      visible: keepVisible.has(l.id),
+    }));
+    updateState({ ...state, layers: soloedLayers }, { action: `Solo Layer: ${target.name}` });
+  };
+
+  const showAllLayers = () => {
+    const { activeProjectId, state } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    if (state.layers.every(l => l.visible)) return;
+    soloSnapshotRef.current.delete(activeProjectId);
+    const newLayers = state.layers.map(l => (l.visible ? l : { ...l, visible: true }));
+    updateState({ ...state, layers: newLayers }, { action: 'Show All Layers' });
   };
 
   const groupSelectedLayers = () => {
     const { activeProjectId, state } = latestRef.current;
     if (activeProjectId === 'home') return;
-    const selectedIds = state.selectedLayerIds.length > 0 ? state.selectedLayerIds : [state.activeLayerId];
-    if (selectedIds.length === 0) return;
+    const rawSelected = state.selectedLayerIds.length > 0 ? state.selectedLayerIds : [state.activeLayerId];
+    if (rawSelected.length === 0) return;
 
-    const selectedLayers = state.layers.filter(l => selectedIds.includes(l.id));
-    if (selectedLayers.length === 0) return;
+    // Only keep top-level selected roots (ignore items whose ancestor is also selected)
+    const topRootIds = rawSelected.filter(
+      id => !rawSelected.some(other => other !== id && isDescendant(id, other, state.layers))
+    );
+    const topRootSet = new Set(topRootIds);
+    const topRoots = state.layers.filter(l => topRootSet.has(l.id));
+    if (topRoots.length === 0) return;
 
-    const indices = selectedLayers.map(l => state.layers.findIndex(layer => layer.id === l.id));
+    // Collect all moved items (each root + all its descendants) preserving stack order
+    const movedIdSet = new Set<string>();
+    const rootForDescendant = new Map<string, Layer>();
+    topRoots.forEach(root => {
+      movedIdSet.add(root.id);
+      if (root.type === 'group') {
+        getGroupChildren(root.id, state.layers).forEach(desc => {
+          movedIdSet.add(desc.id);
+          rootForDescendant.set(desc.id, root);
+        });
+      }
+    });
+
+    const indices = topRoots.map(l => state.layers.findIndex(layer => layer.id === l.id));
     const highestIndex = Math.max(...indices);
     const highestLayer = state.layers[highestIndex];
 
-    const groupId = `group-${Date.now()}`;
+    const groupId = `group-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const groupName = getNextLayerName(state.layers, 'Group');
 
     const parentId = highestLayer.parentId ?? null;
@@ -2002,34 +2277,45 @@ export function useProject() {
       blendMode: 'normal',
       collapsed: false,
       parentId,
-      childLevel
+      childLevel,
     };
 
-    const nonSelectedLayers = state.layers.filter(l => !selectedIds.includes(l.id));
-    let insertIndex = 0;
-    const targetAfter = state.layers.slice(highestIndex + 1).find(l => !selectedIds.includes(l.id));
+    const movedLayers = state.layers.filter(l => movedIdSet.has(l.id));
+    const nonMovedLayers = state.layers.filter(l => !movedIdSet.has(l.id));
+
+    let insertIndex = nonMovedLayers.length;
+    const targetAfter = state.layers.slice(highestIndex + 1).find(l => !movedIdSet.has(l.id));
     if (targetAfter) {
-      insertIndex = nonSelectedLayers.findIndex(l => l.id === targetAfter.id);
-    } else {
-      insertIndex = nonSelectedLayers.length;
+      insertIndex = nonMovedLayers.findIndex(l => l.id === targetAfter.id);
     }
 
-    const updatedChildren = selectedLayers.map(l => ({
-      ...l,
-      parentId: groupId,
-      childLevel: childLevel + 1
-    }));
+    const updatedChildren = movedLayers.map(l => {
+      if (topRootSet.has(l.id)) {
+        return {
+          ...l,
+          parentId: groupId,
+          childLevel: childLevel + 1,
+        };
+      }
+      const owningRoot = rootForDescendant.get(l.id);
+      const rootOldLevel = owningRoot ? (owningRoot.childLevel ?? 0) : 0;
+      const delta = childLevel + 1 - rootOldLevel;
+      return {
+        ...l,
+        childLevel: Math.max(1, (l.childLevel ?? 1) + delta),
+      };
+    });
 
     const newLayers = [
-      ...nonSelectedLayers.slice(0, insertIndex),
+      ...nonMovedLayers.slice(0, insertIndex),
       ...updatedChildren,
       groupLayer,
-      ...nonSelectedLayers.slice(insertIndex)
+      ...nonMovedLayers.slice(insertIndex),
     ];
 
     updateState(
       { ...state, layers: newLayers, activeLayerId: groupId, selectedLayerIds: [groupId] },
-      { action: `Grouped ${selectedLayers.length} Layer(s)` }
+      { action: `Group ${topRoots.length} Layer(s)` }
     );
   };
 
@@ -2038,26 +2324,43 @@ export function useProject() {
     if (activeProjectId === 'home') return;
     const selectedIds = state.selectedLayerIds.length > 0 ? state.selectedLayerIds : [state.activeLayerId];
     const groupLayersToUngroup = state.layers.filter(l => l.type === 'group' && selectedIds.includes(l.id));
-
     if (groupLayersToUngroup.length === 0) return;
 
     let newLayers = [...state.layers];
-    const groupIdsToRemove = groupLayersToUngroup.map(g => g.id);
+    const groupIdsToRemove = new Set<string>(groupLayersToUngroup.map(g => g.id));
+    const promotedChildIds: string[] = [];
 
+    // Ungroup each selected group, decrementing childLevel across the ENTIRE subtree
     groupLayersToUngroup.forEach(group => {
+      const descendants = new Set(getGroupChildren(group.id, newLayers).map(d => d.id));
+      // Resolve nearest surviving ancestor parentId (skip any parent that is also being ungrouped)
+      let targetParentId: string | null = group.parentId ?? null;
+      while (targetParentId && groupIdsToRemove.has(targetParentId)) {
+        const p = newLayers.find(l => l.id === targetParentId);
+        targetParentId = p?.parentId ?? null;
+      }
+
       newLayers = newLayers.map(l => {
         if (l.parentId === group.id) {
+          if (!groupIdsToRemove.has(l.id)) promotedChildIds.push(l.id);
           return {
             ...l,
-            parentId: group.parentId ?? null,
-            childLevel: Math.max(0, (l.childLevel ?? 1) - 1)
+            parentId: targetParentId,
+            childLevel: Math.max(0, (l.childLevel ?? 1) - 1),
+          };
+        }
+        if (descendants.has(l.id)) {
+          return {
+            ...l,
+            childLevel: Math.max(0, (l.childLevel ?? 1) - 1),
           };
         }
         return l;
       });
     });
 
-    newLayers = newLayers.filter(l => !groupIdsToRemove.includes(l.id));
+    newLayers = newLayers.filter(l => !groupIdsToRemove.has(l.id));
+    if (newLayers.length === 0) return;
 
     const newFrames = state.frames.map(f => {
       const newLayerData = { ...f.layerData };
@@ -2065,11 +2368,16 @@ export function useProject() {
       return { ...f, layerData: newLayerData };
     });
 
-    const activeLayerId = newLayers.length > 0 ? newLayers[0].id : '';
+    const survivingPromoted = promotedChildIds.filter(id => newLayers.some(l => l.id === id));
+    const nextSelected =
+      survivingPromoted.length > 0
+        ? survivingPromoted
+        : [pickAdjacentSurvivingLayerId(state.layers, groupIdsToRemove, newLayers)];
+    const activeLayerId = nextSelected[nextSelected.length - 1];
 
     updateState(
-      { ...state, layers: newLayers, frames: newFrames, activeLayerId, selectedLayerIds: [activeLayerId] },
-      { action: `Ungrouped ${groupIdsToRemove.length} Group(s)` }
+      { ...state, layers: newLayers, frames: newFrames, activeLayerId, selectedLayerIds: nextSelected },
+      { action: `Ungroup ${groupIdsToRemove.size} Group(s)` }
     );
   };
 
@@ -2079,7 +2387,7 @@ export function useProject() {
     const group = state.layers.find(l => l.id === groupId);
     if (!group) return;
 
-    const newId = `layer-${Date.now()}`;
+    const newId = `layer-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const newLayerName = getNextLayerName(state.layers, 'Layer');
 
     const newLayer: Layer = {
@@ -2090,7 +2398,7 @@ export function useProject() {
       opacity: 100,
       blendMode: 'normal',
       childLevel: (group.childLevel ?? 0) + 1,
-      parentId: group.id
+      parentId: group.id,
     };
 
     const groupIndex = state.layers.findIndex(l => l.id === groupId);
@@ -2100,7 +2408,7 @@ export function useProject() {
 
     updateState(
       { ...state, layers: newLayers, activeLayerId: newId, selectedLayerIds: [newId] },
-      { action: `Added Layer to ${group.name}` }
+      { action: `Add Layer to ${group.name}` }
     );
   };
 
@@ -2110,33 +2418,54 @@ export function useProject() {
     const groupLayers = state.layers.filter(l => l.type === 'group');
     if (groupLayers.length === 0) return;
 
-    const shouldCollapse = forceCollapse !== undefined 
-      ? forceCollapse 
-      : groupLayers.some(g => !g.collapsed);
+    const shouldCollapse =
+      forceCollapse !== undefined ? forceCollapse : groupLayers.some(g => !g.collapsed);
 
-    const newLayers = state.layers.map(l => l.type === 'group' ? { ...l, collapsed: shouldCollapse } : l);
-
-    updateState(
-      { ...state, layers: newLayers },
-      { action: shouldCollapse ? 'Collapsed All Groups' : 'Expanded All Groups' }
+    const newLayers = state.layers.map(l =>
+      l.type === 'group' ? { ...l, collapsed: shouldCollapse } : l
     );
+
+    // Folding groups is UI view state — do not pollute document undo history
+    updateState({ ...state, layers: newLayers });
   };
 
-  const reorderLayers = (dId: string, tId: string, pos: 'before' | 'after' | 'inside' | 'outside' | 'root-bottom') => {
+  const reorderLayers = (
+    draggedInput: string | string[],
+    tId: string,
+    pos: 'before' | 'after' | 'inside' | 'outside' | 'root-bottom'
+  ) => {
     const { activeProjectId, state } = latestRef.current;
     if (activeProjectId === 'home') return;
 
-    const draggedLayer = state.layers.find(l => l.id === dId);
-    if (!draggedLayer) return;
+    const rawDraggedIds = Array.isArray(draggedInput) ? draggedInput : [draggedInput];
+    const draggedRootIds = rawDraggedIds.filter(
+      id =>
+        state.layers.some(l => l.id === id) &&
+        !rawDraggedIds.some(other => other !== id && isDescendant(id, other, state.layers))
+    );
+    if (draggedRootIds.length === 0) return;
 
-    // Collect all descendant layers of dId to move them together as a group
-    const childLayers = getGroupChildren(dId, state.layers);
-    const memberIds = new Set([dId, ...childLayers.map(l => l.id)]);
+    const draggedRootSet = new Set(draggedRootIds);
+    const memberIds = new Set<string>();
+    const rootByDescendant = new Map<string, Layer>();
+
+    draggedRootIds.forEach(rootId => {
+      const rootLayer = state.layers.find(l => l.id === rootId);
+      if (!rootLayer) return;
+      memberIds.add(rootId);
+      if (rootLayer.type === 'group') {
+        getGroupChildren(rootId, state.layers).forEach(desc => {
+          memberIds.add(desc.id);
+          rootByDescendant.set(desc.id, rootLayer);
+        });
+      }
+    });
+
+    if (tId !== 'root-bottom' && memberIds.has(tId)) return;
 
     const movedLayers = state.layers.filter(l => memberIds.has(l.id));
     const remainingLayers = state.layers.filter(l => !memberIds.has(l.id));
 
-    const oldChildLevel = draggedLayer.childLevel ?? 0;
     let newChildLevel = 0;
     let newParentId: string | null = null;
     let insertIndex = 0;
@@ -2144,10 +2473,8 @@ export function useProject() {
     if (tId === 'root-bottom' || pos === 'root-bottom') {
       newParentId = null;
       newChildLevel = 0;
-      insertIndex = 0; // index 0 in array = bottom of UI list (bottommost layer)
+      insertIndex = 0;
     } else {
-      if (dId === tId || isDescendant(tId, dId, state.layers)) return;
-
       const targetLayer = state.layers.find(l => l.id === tId);
       if (!targetLayer) return;
 
@@ -2165,24 +2492,35 @@ export function useProject() {
           insertIndex = targetIndexInRemaining;
         }
       } else if (pos === 'outside') {
-        // Place outside the target layer's parent group
         const parentOfTarget = state.layers.find(l => l.id === targetLayer.parentId);
         newParentId = parentOfTarget ? (parentOfTarget.parentId ?? null) : null;
         newChildLevel = parentOfTarget ? (parentOfTarget.childLevel ?? 0) : 0;
-        insertIndex = targetIndexInRemaining;
+        if (parentOfTarget) {
+          const parentSubtreeIds = new Set([
+            parentOfTarget.id,
+            ...getGroupChildren(parentOfTarget.id, remainingLayers).map(l => l.id),
+          ]);
+          let minParentIdx = targetIndexInRemaining;
+          remainingLayers.forEach((l, idx) => {
+            if (parentSubtreeIds.has(l.id) && idx < minParentIdx) minParentIdx = idx;
+          });
+          insertIndex = minParentIdx;
+        } else {
+          insertIndex = targetIndexInRemaining;
+        }
       } else if (pos === 'before') {
-        // 'before' in UI order = ABOVE targetLayer in UI list = HIGHER array index
         newParentId = targetLayer.parentId ?? null;
         newChildLevel = targetLayer.childLevel ?? 0;
         insertIndex = targetIndexInRemaining + 1;
-      } else { // pos === 'after'
-        // 'after' in UI order = BELOW targetLayer in UI list
+      } else {
         if (targetLayer.type === 'group') {
-          // Place below the group AND all its descendants at the group's parent level
           newParentId = targetLayer.parentId ?? null;
           newChildLevel = targetLayer.childLevel ?? 0;
 
-          const targetDescendantIds = new Set([targetLayer.id, ...getGroupChildren(targetLayer.id, remainingLayers).map(l => l.id)]);
+          const targetDescendantIds = new Set([
+            targetLayer.id,
+            ...getGroupChildren(targetLayer.id, remainingLayers).map(l => l.id),
+          ]);
           let minDescendantIdx = targetIndexInRemaining;
           remainingLayers.forEach((l, idx) => {
             if (targetDescendantIds.has(l.id) && idx < minDescendantIdx) {
@@ -2198,28 +2536,27 @@ export function useProject() {
       }
     }
 
-    const deltaLevel = newChildLevel - oldChildLevel;
-
-    // Update childLevel and parentId for the root dragged layer and its descendants
     const updatedMovedLayers = movedLayers.map(l => {
-      if (l.id === dId) {
+      if (draggedRootSet.has(l.id)) {
         return {
           ...l,
           parentId: newParentId,
-          childLevel: newChildLevel
-        };
-      } else {
-        return {
-          ...l,
-          childLevel: Math.max(0, (l.childLevel ?? 0) + deltaLevel)
+          childLevel: newChildLevel,
         };
       }
+      const owningRoot = rootByDescendant.get(l.id);
+      const oldRootLevel = owningRoot ? (owningRoot.childLevel ?? 0) : 0;
+      const deltaLevel = newChildLevel - oldRootLevel;
+      return {
+        ...l,
+        childLevel: Math.max(0, (l.childLevel ?? 0) + deltaLevel),
+      };
     });
 
     const newLayers = [
       ...remainingLayers.slice(0, insertIndex),
       ...updatedMovedLayers,
-      ...remainingLayers.slice(insertIndex)
+      ...remainingLayers.slice(insertIndex),
     ];
 
     if (pos === 'inside' && tId !== 'root-bottom') {
@@ -2229,10 +2566,510 @@ export function useProject() {
       }
     }
 
+    const label =
+      draggedRootIds.length === 1
+        ? `Reorder ${state.layers.find(l => l.id === draggedRootIds[0])?.name ?? 'Layer'}`
+        : `Reorder ${draggedRootIds.length} Layers`;
+
+    updateState({ ...state, layers: newLayers }, { action: label });
+  };
+
+  const mergeDown = (layerId?: string) => {
+    const { activeProjectId, state: rawState } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    const state = ensureProjectHydrated(rawState);
+    const targetId = layerId ?? state.activeLayerId;
+    const topIdx = state.layers.findIndex(l => l.id === targetId);
+    if (topIdx <= 0) {
+      toast.info('No layer below to merge down into');
+      return;
+    }
+
+    const parentMap = getLayerParentMap(state.layers);
+    const topLayer = state.layers[topIdx];
+    if (topLayer.type === 'group') {
+      toast.info('Use Merge Selected to rasterize a group');
+      return;
+    }
+    if (isLayerEffectivelyLocked(topLayer, state.layers, parentMap)) {
+      toast.info('Unlock the layer before merging down');
+      return;
+    }
+
+    // Find the pixel layer directly below in stack order (within same parent or immediate lower sibling)
+    let belowIdx = topIdx - 1;
+    while (belowIdx >= 0 && state.layers[belowIdx].type === 'group') {
+      belowIdx--;
+    }
+    if (belowIdx < 0) {
+      toast.info('No raster layer below to merge down into');
+      return;
+    }
+    const belowLayer = state.layers[belowIdx];
+    if (isLayerEffectivelyLocked(belowLayer, state.layers, parentMap)) {
+      toast.info(`Target layer "${belowLayer.name}" is locked`);
+      return;
+    }
+
+    const pair = [belowLayer, topLayer];
+    const newFrames = state.frames.map(frame => {
+      const mergedGrid = compositeLayersToPixelGrid(
+        pair,
+        state.layers,
+        frame.layerData,
+        state.width,
+        state.height,
+        state.colorMode,
+        state.palette,
+        false
+      );
+      const nextLayerData = { ...frame.layerData };
+      delete nextLayerData[topLayer.id];
+      nextLayerData[belowLayer.id] = mergedGrid;
+      return { ...frame, layerData: nextLayerData };
+    });
+
+    const newLayers = state.layers
+      .filter(l => l.id !== topLayer.id)
+      .map(l =>
+        l.id === belowLayer.id
+          ? { ...l, opacity: 100, blendMode: 'normal' as const }
+          : l
+      );
+
     updateState(
-      { ...state, layers: newLayers },
-      { action: `Reordered ${draggedLayer.name}` }
+      {
+        ...state,
+        layers: newLayers,
+        frames: newFrames,
+        activeLayerId: belowLayer.id,
+        selectedLayerIds: [belowLayer.id],
+      },
+      { action: `Merge Down: ${topLayer.name}` }
     );
+  };
+
+  const mergeSelectedLayers = () => {
+    const { activeProjectId, state: rawState } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    const state = ensureProjectHydrated(rawState);
+    const selected = state.selectedLayerIds.length > 0 ? state.selectedLayerIds : [state.activeLayerId];
+    const parentMap = getLayerParentMap(state.layers);
+
+    // Expand any selected groups to include all descendants
+    const expandedIds = new Set<string>();
+    selected.forEach(id => {
+      expandedIds.add(id);
+      const layer = state.layers.find(l => l.id === id);
+      if (layer?.type === 'group') {
+        getGroupChildren(id, state.layers).forEach(d => expandedIds.add(d.id));
+      }
+    });
+
+    const layersToMerge = state.layers.filter(l => expandedIds.has(l.id));
+    const pixelLayers = layersToMerge.filter(l => l.type !== 'group');
+    const hasGroup = layersToMerge.some(l => l.type === 'group');
+    if (pixelLayers.length < 2 && !hasGroup) {
+      toast.info('Select 2 or more layers (or a group) to merge');
+      return;
+    }
+    if (layersToMerge.some(l => isLayerEffectivelyLocked(l, state.layers, parentMap))) {
+      toast.info('Unlock all selected layers before merging');
+      return;
+    }
+
+    const topLayer = layersToMerge[layersToMerge.length - 1];
+    const topIdx = state.layers.findIndex(l => l.id === topLayer.id);
+    const newId = `layer-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const mergedLayer: Layer = {
+      id: newId,
+      name: topLayer.name,
+      visible: true,
+      locked: false,
+      opacity: 100,
+      blendMode: 'normal',
+      parentId: topLayer.parentId ?? null,
+      childLevel: topLayer.childLevel ?? 0,
+      colorTag: topLayer.colorTag,
+    };
+
+    const newFrames = state.frames.map(frame => {
+      const mergedGrid = compositeLayersToPixelGrid(
+        pixelLayers,
+        state.layers,
+        frame.layerData,
+        state.width,
+        state.height,
+        state.colorMode,
+        state.palette,
+        false
+      );
+      const nextLayerData = { ...frame.layerData };
+      expandedIds.forEach(id => delete nextLayerData[id]);
+      nextLayerData[newId] = mergedGrid;
+      return { ...frame, layerData: nextLayerData };
+    });
+
+    const remaining = state.layers.filter(l => !expandedIds.has(l.id));
+    const nextAfter = state.layers.slice(topIdx + 1).find(l => !expandedIds.has(l.id));
+    const insertIdx = nextAfter ? remaining.findIndex(l => l.id === nextAfter.id) : remaining.length;
+    const newLayers = [
+      ...remaining.slice(0, insertIdx),
+      mergedLayer,
+      ...remaining.slice(insertIdx),
+    ];
+
+    updateState(
+      {
+        ...state,
+        layers: newLayers,
+        frames: newFrames,
+        activeLayerId: newId,
+        selectedLayerIds: [newId],
+      },
+      { action: `Merge ${layersToMerge.length} Layers` }
+    );
+  };
+
+  const mergeVisibleLayers = () => {
+    const { activeProjectId, state: rawState } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    const state = ensureProjectHydrated(rawState);
+    const parentMap = getLayerParentMap(state.layers);
+
+    const visibleRaster = state.layers.filter(
+      l => l.type !== 'group' && isLayerVisible(l, state.layers, parentMap)
+    );
+    if (visibleRaster.length < 2) {
+      toast.info('At least 2 visible layers are needed to merge visible');
+      return;
+    }
+
+    const removedIds = new Set<string>(visibleRaster.map(l => l.id));
+    // Also remove any groups whose descendants were all removed (now empty visible groups)
+    state.layers.forEach(l => {
+      if (l.type === 'group' && isLayerVisible(l, state.layers, parentMap)) {
+        const descendants = getGroupChildren(l.id, state.layers);
+        if (descendants.every(d => removedIds.has(d.id) || d.type === 'group')) {
+          removedIds.add(l.id);
+        }
+      }
+    });
+
+    const topVisible = visibleRaster[visibleRaster.length - 1];
+    const topIdx = state.layers.findIndex(l => l.id === topVisible.id);
+    const newId = `layer-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const mergedLayer: Layer = {
+      id: newId,
+      name: 'Merged Visible',
+      visible: true,
+      locked: false,
+      opacity: 100,
+      blendMode: 'normal',
+      parentId: null,
+      childLevel: 0,
+    };
+
+    const newFrames = state.frames.map(frame => {
+      const mergedGrid = compositeLayersToPixelGrid(
+        state.layers,
+        state.layers,
+        frame.layerData,
+        state.width,
+        state.height,
+        state.colorMode,
+        state.palette,
+        true
+      );
+      const nextLayerData = { ...frame.layerData };
+      removedIds.forEach(id => delete nextLayerData[id]);
+      nextLayerData[newId] = mergedGrid;
+      return { ...frame, layerData: nextLayerData };
+    });
+
+    const remaining = state.layers.filter(l => !removedIds.has(l.id));
+    const nextAfter = state.layers.slice(topIdx + 1).find(l => !removedIds.has(l.id));
+    const insertIdx = nextAfter ? remaining.findIndex(l => l.id === nextAfter.id) : remaining.length;
+    const newLayers = [
+      ...remaining.slice(0, insertIdx),
+      mergedLayer,
+      ...remaining.slice(insertIdx),
+    ];
+
+    updateState(
+      {
+        ...state,
+        layers: newLayers,
+        frames: newFrames,
+        activeLayerId: newId,
+        selectedLayerIds: [newId],
+      },
+      { action: 'Merge Visible Layers' }
+    );
+  };
+
+  const stampVisibleLayer = () => {
+    const { activeProjectId, state: rawState } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    const state = ensureProjectHydrated(rawState);
+    const parentMap = getLayerParentMap(state.layers);
+    const visibleRaster = state.layers.filter(
+      l => l.type !== 'group' && isLayerVisible(l, state.layers, parentMap)
+    );
+    if (visibleRaster.length === 0) {
+      toast.info('No visible layers to stamp');
+      return;
+    }
+
+    const newId = `layer-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const stampLayer: Layer = {
+      id: newId,
+      name: getNextLayerName(state.layers, 'Stamped'),
+      visible: true,
+      locked: false,
+      opacity: 100,
+      blendMode: 'normal',
+      parentId: null,
+      childLevel: 0,
+    };
+
+    const newFrames = state.frames.map(frame => {
+      const stampedGrid = compositeLayersToPixelGrid(
+        state.layers,
+        state.layers,
+        frame.layerData,
+        state.width,
+        state.height,
+        state.colorMode,
+        state.palette,
+        true
+      );
+      return {
+        ...frame,
+        layerData: {
+          ...frame.layerData,
+          [newId]: stampedGrid,
+        },
+      };
+    });
+
+    updateState(
+      {
+        ...state,
+        layers: [...state.layers, stampLayer],
+        frames: newFrames,
+        activeLayerId: newId,
+        selectedLayerIds: [newId],
+      },
+      { action: 'Stamp Visible to New Layer' }
+    );
+  };
+
+  const flattenImage = () => {
+    const { activeProjectId, state: rawState } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    const state = ensureProjectHydrated(rawState);
+    if (state.layers.length === 1 && state.layers[0].type !== 'group' && state.layers[0].visible && state.layers[0].opacity === 100 && state.layers[0].blendMode === 'normal') {
+      toast.info('Image is already flattened');
+      return;
+    }
+
+    const newId = `layer-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const flatLayer: Layer = {
+      id: newId,
+      name: 'Flattened',
+      visible: true,
+      locked: false,
+      opacity: 100,
+      blendMode: 'normal',
+      parentId: null,
+      childLevel: 0,
+    };
+
+    const newFrames = state.frames.map(frame => {
+      const flatGrid = compositeLayersToPixelGrid(
+        state.layers,
+        state.layers,
+        frame.layerData,
+        state.width,
+        state.height,
+        state.colorMode,
+        state.palette,
+        true
+      );
+      return { ...frame, layerData: { [newId]: flatGrid } };
+    });
+
+    soloSnapshotRef.current.delete(activeProjectId);
+    updateState(
+      {
+        ...state,
+        layers: [flatLayer],
+        frames: newFrames,
+        activeLayerId: newId,
+        selectedLayerIds: [newId],
+      },
+      { action: 'Flatten Image' }
+    );
+  };
+
+  const clearLayer = (layerId?: string) => {
+    const { activeProjectId, state: rawState } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    const state = ensureProjectHydrated(rawState);
+    const parentMap = getLayerParentMap(state.layers);
+    const candidates = layerId
+      ? [layerId]
+      : state.selectedLayerIds.length > 0
+        ? state.selectedLayerIds
+        : [state.activeLayerId];
+    const editableIds = candidates.filter(id => {
+      const l = state.layers.find(item => item.id === id);
+      return l && l.type !== 'group' && !isLayerEffectivelyLocked(l, state.layers, parentMap);
+    });
+    if (editableIds.length === 0) {
+      toast.info('Select an unlocked pixel layer to clear');
+      return;
+    }
+
+    const frame = state.frames[state.activeFrameIndex];
+    if (!frame) return;
+    const totalPixels = state.width * state.height;
+    const patches: PixelLayerPatch[] = [];
+
+    const newFrames = state.frames.map((f, idx) => {
+      if (idx !== state.activeFrameIndex) return f;
+      const nextLayerData = { ...f.layerData };
+      editableIds.forEach(id => {
+        const basePixels = resolveHydratedPixelGrid(f.layerData[id]);
+        if (!basePixels) return;
+        const empty = createPixelGrid(totalPixels);
+        const patch = buildLayerPatch(id, basePixels, empty, state.width, state.height);
+        if (patch) {
+          patches.push(patch);
+          nextLayerData[id] = empty;
+        }
+      });
+      return { ...f, layerData: nextLayerData };
+    });
+
+    if (patches.length === 0) return;
+
+    updateState(
+      { ...state, frames: newFrames },
+      {
+        action: editableIds.length === 1 ? 'Clear Layer' : `Clear ${editableIds.length} Layers`,
+        patch: { frameIndex: state.activeFrameIndex, layers: patches },
+      }
+    );
+  };
+
+  const moveLayerInStack = (direction: 'up' | 'down' | 'top' | 'bottom') => {
+    const { activeProjectId, state } = latestRef.current;
+    if (activeProjectId === 'home' || state.layers.length < 2) return;
+    const selected = state.selectedLayerIds.length > 0 ? state.selectedLayerIds : [state.activeLayerId];
+    const roots = selected.filter(
+      id => !selected.some(other => other !== id && isDescendant(id, other, state.layers))
+    );
+    if (roots.length === 0) return;
+
+    // UI order is reversed (index 0 = top of UI stack)
+    const uiOrder = state.layers.slice().reverse();
+    const memberIds = new Set<string>();
+    roots.forEach(id => {
+      memberIds.add(id);
+      const l = state.layers.find(item => item.id === id);
+      if (l?.type === 'group') {
+        getGroupChildren(id, state.layers).forEach(d => memberIds.add(d.id));
+      }
+    });
+
+    if (direction === 'top') {
+      const topOther = uiOrder.find(l => !memberIds.has(l.id));
+      if (topOther) reorderLayers(roots, topOther.id, 'before');
+      return;
+    }
+    if (direction === 'bottom') {
+      reorderLayers(roots, 'root-bottom', 'root-bottom');
+      return;
+    }
+
+    const rootUiIndices = roots
+      .map(id => uiOrder.findIndex(l => l.id === id))
+      .filter(i => i !== -1);
+    if (rootUiIndices.length === 0) return;
+
+    if (direction === 'up') {
+      const minUiIdx = Math.min(...rootUiIndices);
+      for (let i = minUiIdx - 1; i >= 0; i--) {
+        const candidate = uiOrder[i];
+        if (!memberIds.has(candidate.id)) {
+          reorderLayers(roots, candidate.id, 'before');
+          return;
+        }
+      }
+    } else {
+      // Find lowest member in UI order
+      let maxMemberUiIdx = -1;
+      uiOrder.forEach((l, idx) => {
+        if (memberIds.has(l.id) && idx > maxMemberUiIdx) maxMemberUiIdx = idx;
+      });
+      for (let i = maxMemberUiIdx + 1; i < uiOrder.length; i++) {
+        const candidate = uiOrder[i];
+        if (!memberIds.has(candidate.id)) {
+          reorderLayers(roots, candidate.id, 'after');
+          return;
+        }
+      }
+    }
+  };
+
+  const selectAdjacentLayer = (direction: 'up' | 'down', extend: boolean = false) => {
+    const { activeProjectId, state } = latestRef.current;
+    if (activeProjectId === 'home' || state.layers.length === 0) return;
+
+    const parentMap = getLayerParentMap(state.layers);
+    const isCollapsedHidden = (layer: Layer): boolean => {
+      let curr: Layer | undefined = layer;
+      const visited = new Set<string>();
+      while (curr) {
+        if (visited.has(curr.id)) break;
+        visited.add(curr.id);
+        const p = parentMap.get(curr.id);
+        if (p) {
+          if (p.collapsed) return true;
+          curr = p;
+        } else {
+          break;
+        }
+      }
+      return false;
+    };
+
+    const visibleUiLayers = state.layers
+      .slice()
+      .reverse()
+      .filter(l => !isCollapsedHidden(l));
+    if (visibleUiLayers.length === 0) return;
+
+    const curIdx = visibleUiLayers.findIndex(l => l.id === state.activeLayerId);
+    const delta = direction === 'up' ? -1 : 1;
+    const nextIdx =
+      curIdx === -1
+        ? 0
+        : Math.max(0, Math.min(visibleUiLayers.length - 1, curIdx + delta));
+    const nextId = visibleUiLayers[nextIdx].id;
+    if (nextId === state.activeLayerId && !extend) return;
+
+    const nextSelection = extend
+      ? Array.from(new Set([...state.selectedLayerIds, nextId]))
+      : [nextId];
+
+    updateState({
+      ...state,
+      activeLayerId: nextId,
+      selectedLayerIds: nextSelection,
+    });
   };
 
   const reorderFrames = (from: number, to: number) => {
@@ -2364,13 +3201,17 @@ export function useProject() {
         ? [state.activeLayerId]
         : (state.selectedLayerIds.length > 0 ? state.selectedLayerIds : [state.activeLayerId]);
       const layerMap = new Map(state.layers.map((l) => [l.id, l]));
+      const parentMap = getLayerParentMap(state.layers);
       const editable = candidates.filter((id) => {
         const layer = layerMap.get(id);
-        return layer && layer.type !== 'group' && !layer.locked;
+        return layer && layer.type !== 'group' && !isLayerEffectivelyLocked(layer, state.layers, parentMap);
       });
       if (editable.length === 0) {
-        const hasLocked = candidates.some((id) => layerMap.get(id)?.locked);
-        toast.info(hasLocked ? 'Selected layer is locked' : 'Select an unlocked layer first');
+        const hasLocked = candidates.some((id) => {
+          const l = layerMap.get(id);
+          return l ? isLayerEffectivelyLocked(l, state.layers, parentMap) : false;
+        });
+        toast.info(hasLocked ? 'Selected layer is locked' : 'Select an unlocked pixel layer first');
       }
       return editable;
   };
@@ -3338,6 +4179,18 @@ export function useProject() {
     duplicateLayer,
     duplicateSelectedLayers,
     updateLayer,
+    updateLayers,
+    toggleAlphaLock,
+    soloLayer,
+    showAllLayers,
+    mergeDown,
+    mergeSelectedLayers,
+    mergeVisibleLayers,
+    stampVisibleLayer,
+    flattenImage,
+    clearLayer,
+    moveLayerInStack,
+    selectAdjacentLayer,
     reorderLayers,
     reorderFrames,
     importPalette,
@@ -3414,6 +4267,18 @@ export function useProject() {
     duplicateLayer,
     duplicateSelectedLayers,
     updateLayer,
+    updateLayers,
+    toggleAlphaLock,
+    soloLayer,
+    showAllLayers,
+    mergeDown,
+    mergeSelectedLayers,
+    mergeVisibleLayers,
+    stampVisibleLayer,
+    flattenImage,
+    clearLayer,
+    moveLayerInStack,
+    selectAdjacentLayer,
     reorderLayers,
     reorderFrames,
     importPalette,

@@ -1,4 +1,4 @@
-import { PixelGrid } from '../types';
+import { LayerBlendMode, PixelGrid } from '../types';
 
 export interface DirtyRect {
   minX: number;
@@ -29,7 +29,9 @@ export interface LiveShapePreview {
 
 export interface LiveLayerOpacityPreview {
   layerId: string;
-  opacity: number;
+  layerIds?: string[];
+  opacity?: number;
+  blendMode?: LayerBlendMode;
 }
 
 type LiveStrokeListener = (payload: LiveStrokePayload | null) => void;

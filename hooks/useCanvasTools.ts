@@ -27,7 +27,10 @@ import {
   findNearestPaletteIndex,
   applyScaleSelectionInto,
   scaleSelectionMask,
+  getLayerParentMap,
   isLayerVisible,
+  isLayerEffectivelyLocked,
+  isLayerMovementLocked,
   SelectionMask,
 } from '../utils';
 import {
@@ -122,6 +125,8 @@ export function useCanvasTools(
   } | null>(null);
   const smudgeReservoirRef = useRef<Map<string, PixelValue>>(new Map());
   const lastSmudgePointRef = useRef<Position | null>(null);
+  const strokeBlockedRef = useRef<boolean>(false);
+  const lastBlockToastRef = useRef<{ msg: string; ts: number }>({ msg: '', ts: 0 });
   
   const stateRef = useRef(state);
   const updateStateRef = useRef(updateState);
@@ -160,12 +165,53 @@ export function useCanvasTools(
     return resolveColorToPixel(nextHex, 'rgba', palette);
   };
 
+  const notifyPaintBlocked = (reason: string) => {
+    const now = Date.now();
+    if (lastBlockToastRef.current.msg === reason && now - lastBlockToastRef.current.ts < 1200) {
+      return;
+    }
+    lastBlockToastRef.current = { msg: reason, ts: now };
+    toast.info(reason);
+  };
+
+  const getActiveLayerPaintBlockReason = (curState: ProjectState, activeTool: ToolType): string | null => {
+    const activeLayer = curState.layers.find((l) => l.id === curState.activeLayerId);
+    if (!activeLayer) return 'No active layer selected';
+    if (activeLayer.type === 'group') return 'Cannot paint on a layer group — select a pixel layer';
+    const parentMap = getLayerParentMap(curState.layers);
+    if (isLayerEffectivelyLocked(activeLayer, curState.layers, parentMap)) {
+      return activeLayer.locked ? 'Active layer is locked' : 'Active layer is inside a locked group';
+    }
+    if (!isLayerVisible(activeLayer, curState.layers, parentMap)) {
+      return 'Active layer is hidden';
+    }
+    if (activeTool === 'eraser' && activeLayer.lockAlpha) {
+      return 'Alpha Lock is enabled — cannot erase pixels';
+    }
+    return null;
+  };
+
   const handleDrawStart = useCallback((pos: Position, _modifiers: Modifiers) => {
-    const { id, activeFrameIndex, activeLayerId, frames, width, height, tool, brushSize, brushShape } = stateRef.current;
+    const curState = stateRef.current;
+    const { id, activeFrameIndex, activeLayerId, frames, width, height, tool, brushSize, brushShape } = curState;
     const currentFrame = frames[activeFrameIndex];
     if (!currentFrame) return;
     // Avoid hydrating 33MB CPU buffer on pointerdown for eyedropper (samples 1px directly from GPU bitmap)
     const isPickingTool = tool === 'eyedropper' || (tool === 'pencil' && _modifiers.alt);
+    if (!isPickingTool) {
+      const blockReason = getActiveLayerPaintBlockReason(curState, tool);
+      if (blockReason) {
+        strokeBlockedRef.current = true;
+        strokeStartDataRef.current = null;
+        activeStrokePixelsRef.current = null;
+        strokeMetaRef.current = null;
+        pendingFilledShapeRef.current = null;
+        clearLiveShapePreview();
+        notifyPaintBlocked(blockReason);
+        return;
+      }
+    }
+    strokeBlockedRef.current = false;
     const basePixels = isPickingTool ? null : resolveHydratedPixelGrid(currentFrame.layerData[activeLayerId]);
     strokeStartDataRef.current = basePixels;
     activeStrokePixelsRef.current = null;
@@ -208,7 +254,8 @@ export function useCanvasTools(
   }, []);
 
   const handleDraw = useCallback((x: number, y: number, modifiers: Modifiers) => {
-    const { id, activeFrameIndex, activeLayerId, frames, tool, primaryColor, secondaryColor, width, height, selection, colorMode, palette, inkType, ditheringEnabled, symmetry } = stateRef.current;
+    const curState = stateRef.current;
+    const { id, activeFrameIndex, activeLayerId, frames, tool, primaryColor, secondaryColor, width, height, selection, colorMode, palette, inkType, ditheringEnabled, symmetry } = curState;
     const currentFrame = frames[activeFrameIndex];
     if (!currentFrame) return;
     
@@ -240,8 +287,25 @@ export function useCanvasTools(
         return;
     }
 
+    if (strokeBlockedRef.current) return;
+    const activeLayer = curState.layers.find((l) => l.id === activeLayerId);
+    if (!activeLayer || activeLayer.type === 'group') return;
+    const isAlphaLocked = Boolean(activeLayer.lockAlpha);
+
     if (tool === 'bucket') {
+      const blockReason = getActiveLayerPaintBlockReason(curState, tool);
+      if (blockReason) {
+        notifyPaintBlocked(blockReason);
+        return;
+      }
       const basePixels = resolveHydratedPixelGrid(currentFrame.layerData[activeLayerId]);
+      if (isAlphaLocked) {
+        const clickedVal = basePixels ? basePixels[getIndex(x, y, width)] : EMPTY_PIXEL;
+        if (clickedVal === EMPTY_PIXEL) {
+          notifyPaintBlocked('Alpha Lock is enabled — cannot fill transparent area');
+          return;
+        }
+      }
       const activeColorHex = primaryColor;
       const activeVal = resolvePixelValue(activeColorHex);
       const isContiguous = modifiers.shift ? false : stateRef.current.fillContiguous;
@@ -309,8 +373,9 @@ export function useCanvasTools(
 
         for (let vi = 0; vi < variants.length; vi++) {
           const v = variants[vi];
+          const startVal = workingGrid[getIndex(v.x, v.y, width)];
+          if (isAlphaLocked && startVal === EMPTY_PIXEL) continue;
           if (inkType === 'shading') {
-            const startVal = workingGrid[getIndex(v.x, v.y, width)];
             if (startVal === EMPTY_PIXEL) continue;
             const nextVal = getShadedValue(startVal, !modifiers.ctrl);
             if (nextVal === startVal) continue;
@@ -426,6 +491,9 @@ export function useCanvasTools(
     const isInPlaceStroke = isInPlaceStrokeRef.current;
     const origBackup = origPixelBackupRef.current;
     const setLayerPixel = (idx: number, nextVal: PixelValue) => {
+      if (isAlphaLocked && (layerPixels[idx] === EMPTY_PIXEL || nextVal === EMPTY_PIXEL)) {
+        return;
+      }
       if (isInPlaceStroke && !origBackup.has(idx)) {
         origBackup.set(idx, layerPixels[idx]);
       }
@@ -833,8 +901,11 @@ export function useCanvasTools(
     strokePathRef.current = [];
     originRef.current = null;
 
+    const wasBlocked = strokeBlockedRef.current;
+    strokeBlockedRef.current = false;
     clearLiveStroke();
     clearLiveShapePreview();
+    if (wasBlocked) return;
 
     // Span-based rasterization for Filled Rect / Filled Ellipse (instant even across full 4K canvases)
     if (pendingShape) {
@@ -880,6 +951,9 @@ export function useCanvasTools(
       let dirtyMaxX = -1;
       let dirtyMaxY = -1;
 
+      const targetLayer = curState.layers.find((l) => l.id === targetLayerId);
+      const isAlphaLocked = Boolean(targetLayer?.lockAlpha);
+
       const fillSingleSpan = (sy: number, sx0: number, sx1: number) => {
         if (sy < 0 || sy >= height) return;
         const left = sx0 < 0 ? 0 : sx0;
@@ -892,13 +966,14 @@ export function useCanvasTools(
         if (sy > dirtyMaxY) dirtyMaxY = sy;
 
         const rowOff = sy * width;
-        if (!selection && !useShading) {
+        if (!selection && !useShading && !isAlphaLocked) {
           workingGrid.fill(activeVal, rowOff + left, rowOff + right + 1);
           return;
         }
         for (let cx = left; cx <= right; cx++) {
           const idx = rowOff + cx;
           if (selection && !selection.has(idx)) continue;
+          if (isAlphaLocked && workingGrid[idx] === EMPTY_PIXEL) continue;
           if (useShading) {
             workingGrid[idx] = getShadedValue(workingGrid[idx], moveForward);
           } else {
@@ -1067,13 +1142,27 @@ export function useCanvasTools(
       ? curState.selectedLayerIds
       : [curState.activeLayerId];
     const layerMap = new Map(curState.layers.map((l) => [l.id, l]));
+    const parentMap = getLayerParentMap(curState.layers);
     const editable = candidates.filter((id) => {
       const layer = layerMap.get(id);
-      return layer && layer.type !== 'group' && !layer.locked;
+      return layer && layer.type !== 'group' && !isLayerMovementLocked(layer, curState.layers, parentMap);
     });
     if (editable.length === 0) {
-      const hasLocked = candidates.some((id) => layerMap.get(id)?.locked);
-      toast.info(hasLocked ? 'Selected layer is locked' : 'Select an unlocked layer to transform');
+      const hasFullLock = candidates.some((id) => {
+        const layer = layerMap.get(id);
+        return layer ? isLayerEffectivelyLocked(layer, curState.layers, parentMap) : false;
+      });
+      const hasMoveLock = candidates.some((id) => {
+        const layer = layerMap.get(id);
+        return layer ? isLayerMovementLocked(layer, curState.layers, parentMap) : false;
+      });
+      toast.info(
+        hasFullLock
+          ? 'Selected layer is locked'
+          : hasMoveLock
+            ? 'Selected layer movement is locked'
+            : 'Select an unlocked pixel layer to transform'
+      );
     }
     return editable;
   }, []);

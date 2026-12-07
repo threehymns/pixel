@@ -38,11 +38,22 @@ export interface PixelGridDelta {
 const gridDeltaMap = new WeakMap<PixelGrid, PixelGridDelta>();
 
 export const markPixelGridDelta = (
-  next: PixelGrid,
+  next: PixelGrid | null | undefined,
   from: PixelGrid | null | undefined,
   rect: PixelDirtyRect | null | undefined
 ): void => {
-  if (!from || !rect || next === from || rect.w <= 0 || rect.h <= 0) return;
+  if (
+    !next ||
+    typeof next !== 'object' ||
+    !from ||
+    typeof from !== 'object' ||
+    !rect ||
+    next === from ||
+    rect.w <= 0 ||
+    rect.h <= 0
+  ) {
+    return;
+  }
   gridDeltaMap.set(next, {
     from,
     rect: { x: rect.x, y: rect.y, w: rect.w, h: rect.h },
@@ -53,7 +64,9 @@ export const getPixelGridDelta = (
   next: PixelGrid | null | undefined,
   prev: PixelGrid | null | undefined
 ): PixelDirtyRect | null => {
-  if (!next || !prev || next === prev) return null;
+  if (!next || typeof next !== 'object' || !prev || typeof prev !== 'object' || next === prev) {
+    return null;
+  }
   const direct = gridDeltaMap.get(next);
   if (!direct) return null;
   if (direct.from === prev) return direct.rect;
@@ -72,7 +85,7 @@ export const getPixelGridDelta = (
 export const getPixelGridDeltaEntry = (
   grid: PixelGrid | null | undefined
 ): PixelGridDelta | null => {
-  if (!grid) return null;
+  if (!grid || typeof grid !== 'object') return null;
   return gridDeltaMap.get(grid) ?? null;
 };
 
