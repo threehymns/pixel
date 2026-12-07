@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect, useLayoutEffect } from 'react';
-import { Layer, LayerBlendMode, Frame, PixelGrid } from '../types';
+import { Layer, LayerBlendMode, Frame, PixelGrid, SelectionMode } from '../types';
 import {
+  BoxSelect,
   Eye,
   EyeOff,
   Lock,
@@ -23,6 +24,7 @@ import {
   Tag,
   Layers,
 } from './Icons';
+import { resolveSelectionBooleanMode } from '../utils/transform';
 import { isFileDragEvent, extractDroppedFiles } from '../utils/fileDrop';
 import {
   getPackedPalette255,
@@ -341,6 +343,7 @@ interface LayersPanelProps {
   onCloseLayerProperties?: () => void;
   onPreviewLayer?: (id: string, updates: Partial<Layer>) => void;
   onRevertLayerPreview?: (id: string, snapshot: Partial<Layer>) => void;
+  onSelectLayerPixels?: (layerId: string, mode?: SelectionMode) => void;
   density?: 'compact' | 'touch';
   className?: string;
   onDropImageFiles?: (files: File[]) => void;
@@ -384,6 +387,7 @@ interface LayerRowProps {
   onGroupSelectedLayers?: () => void;
   onUngroupSelectedLayers?: () => void;
   onOpenLayerProperties?: (layer: Layer) => void;
+  onSelectLayerPixels?: (layerId: string, mode?: SelectionMode) => void;
   onDuplicateLayer: (id: string) => void;
   onDeleteLayer: (id: string) => void;
   isTouch: boolean;
@@ -421,6 +425,7 @@ const LayerRow: React.FC<LayerRowProps> = ({
   onGroupSelectedLayers,
   onUngroupSelectedLayers,
   onOpenLayerProperties,
+  onSelectLayerPixels,
   onDuplicateLayer,
   onDeleteLayer,
   isTouch,
@@ -551,12 +556,24 @@ const LayerRow: React.FC<LayerRowProps> = ({
                 collapsed={!!layer.collapsed}
               />
             ) : (
-              <LayerThumbnail
-                pixels={pixels}
-                palette={palette}
-                width={width}
-                height={height}
-              />
+              <div
+                title="Ctrl/Cmd+Click to select layer pixels (+Shift Add, +Alt Subtract)"
+                onClick={(e) => {
+                  if ((e.ctrlKey || e.metaKey) && onSelectLayerPixels) {
+                    e.stopPropagation();
+                    const mode = resolveSelectionBooleanMode('replace', e.shiftKey, e.altKey);
+                    onSelectLayerPixels(layer.id, mode);
+                  }
+                }}
+                className="shrink-0"
+              >
+                <LayerThumbnail
+                  pixels={pixels}
+                  palette={palette}
+                  width={width}
+                  height={height}
+                />
+              </div>
             )}
 
             <div className="flex min-w-0 flex-1 items-center gap-1.5">
@@ -680,6 +697,11 @@ const LayerRow: React.FC<LayerRowProps> = ({
 
         <ContextMenuSeparator />
 
+        {!isGroup && onSelectLayerPixels && (
+          <ContextMenuItem onSelect={() => onSelectLayerPixels(layer.id, 'replace')}>
+            <BoxSelect size={12} className="text-primary" /> Select Layer Pixels
+          </ContextMenuItem>
+        )}
         {onOpenLayerProperties && (
           <ContextMenuItem onSelect={() => onOpenLayerProperties(layer)}>
             <Settings size={12} className="text-muted-foreground" /> Layer Properties...
@@ -724,6 +746,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
   onCloseLayerProperties,
   onPreviewLayer,
   onRevertLayerPreview,
+  onSelectLayerPixels,
   density = 'compact',
   className,
   onDropImageFiles,
@@ -1373,6 +1396,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
                       onGroupSelectedLayers={onGroupSelectedLayers}
                       onUngroupSelectedLayers={onUngroupSelectedLayers}
                       onOpenLayerProperties={onOpenLayerProperties}
+                      onSelectLayerPixels={onSelectLayerPixels}
                       onDuplicateLayer={onDuplicateLayer}
                       onDeleteLayer={onDeleteLayer}
                       isTouch={isTouch}

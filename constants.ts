@@ -74,6 +74,8 @@ export const INITIAL_STATE: ProjectState = {
   brushSize: 1,
   brushShape: 'circle',
   fillContiguous: true,
+  wandTolerance: 0,
+  wandSampleAllLayers: false,
   pixelPerfect: false,
   ditheringEnabled: false,
   rotationAlgorithm: 'nearest',

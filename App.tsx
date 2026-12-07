@@ -656,6 +656,7 @@ export default function App() {
       downloadImage,
       downloadSpriteSheet,
       downloadGif,
+      rotate90: canvasTools.handleRotate90,
     },
     fileSystemActions: fileSystem,
     uiActions: {

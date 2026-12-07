@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Allotment } from 'allotment';
-import { ProjectState, SelectionMask, ToolType } from '../types';
+import { ProjectState, SelectionMode, ToolType } from '../types';
+import { SelectionMask } from '../utils';
 import { MAX_BRUSH_SIZE, SELECTION_TOOLS } from '../constants';
 import { DragZonePosition } from '../hooks/useLayout';
 import { ProjectStateUpdater } from '../hooks/useProject';
@@ -75,6 +76,7 @@ import {
   Redo,
   Replace,
   RotateCcw,
+  RotateCw,
   Scissors,
   Square,
   Undo,
@@ -163,7 +165,7 @@ interface DesktopLayoutProps {
   dragStartPos?: any;
   setMousePos: (pos: any) => void;
   setDragStartPos: (pos: any) => void;
-  onScalePixels: (selection: SelectionMask, srcBox: any, destBox: any) => void;
+  onScalePixels: (selection: SelectionMask | null, srcBox: any, destBox: any) => void;
   selectionSize: any;
   layoutActions: any;
   slots: any;
@@ -689,6 +691,9 @@ interface ToolOptionsBarProps {
   smudgeMode?: 'blend' | 'push';
   smudgeStrength?: number;
   fillContiguous: boolean;
+  selectionMode: SelectionMode;
+  wandTolerance: number;
+  wandSampleAllLayers: boolean;
   rotationAlgorithm: 'nearest' | 'rotsprite';
   showGrid: boolean;
   onionSkin: boolean;
@@ -697,6 +702,12 @@ interface ToolOptionsBarProps {
   canRedo: boolean;
   onUndo: () => void;
   onRedo: () => void;
+  onFlipPixels?: (axis: 'h' | 'v') => void;
+  onRotate90?: (direction: 'cw' | 'ccw') => void;
+  onExpandSelection?: () => void;
+  onContractSelection?: () => void;
+  onInvertSelection?: () => void;
+  onDeselect?: () => void;
   updateState: (s: ProjectStateUpdater, config?: any) => void;
   togglePaneVisibility: (paneId: string) => void;
   hasSelection?: boolean;
@@ -716,6 +727,9 @@ const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
   smudgeMode,
   smudgeStrength,
   fillContiguous,
+  selectionMode,
+  wandTolerance,
+  wandSampleAllLayers,
   rotationAlgorithm,
   showGrid,
   onionSkin,
@@ -724,6 +738,12 @@ const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
   canRedo,
   onUndo,
   onRedo,
+  onFlipPixels,
+  onRotate90,
+  onExpandSelection,
+  onContractSelection,
+  onInvertSelection,
+  onDeselect,
   updateState,
   togglePaneVisibility,
   hasSelection = false,
@@ -1210,12 +1230,44 @@ const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
           </>
         )}
 
+        {SELECTION_TOOLS.includes(tool) && (
+          <>
+            <div className="h-4 w-px bg-border" />
+            <div className="flex shrink-0 items-center gap-1.5">
+              <span className="text-[11px] font-medium text-muted-foreground">Mode</span>
+              <SegmentedControl
+                value={selectionMode}
+                onValueChange={(val) => {
+                  if (val === 'replace' || val === 'add' || val === 'subtract' || val === 'intersect') {
+                    updateState((prev) => ({ ...prev, selectionMode: val }));
+                  }
+                }}
+                className="w-auto shrink-0"
+              >
+                <SegmentedControlIndicator />
+                <SegmentedControlItem value="replace" className="px-2 py-0.5 text-[11px]">
+                  New
+                </SegmentedControlItem>
+                <SegmentedControlItem value="add" className="px-2 py-0.5 text-[11px]">
+                  Add
+                </SegmentedControlItem>
+                <SegmentedControlItem value="subtract" className="px-2 py-0.5 text-[11px]">
+                  Sub
+                </SegmentedControlItem>
+                <SegmentedControlItem value="intersect" className="px-2 py-0.5 text-[11px]">
+                  Int
+                </SegmentedControlItem>
+              </SegmentedControl>
+            </div>
+          </>
+        )}
+
         {(tool === 'bucket' || tool === 'magic-wand') && (
           <>
             <div className="h-4 w-px bg-border" />
             <label
               htmlFor="contiguous"
-              className="flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+              className="flex shrink-0 cursor-pointer items-center gap-1.5 text-[11px] whitespace-nowrap text-muted-foreground hover:text-foreground"
             >
               <CustomCheckbox
                 id="contiguous"
@@ -1229,10 +1281,42 @@ const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
           </>
         )}
 
+        {tool === 'magic-wand' && (
+          <>
+            <div className="flex shrink-0 items-center gap-2">
+              <span className="text-[11px] font-medium text-muted-foreground">Tolerance</span>
+              <CustomSlider
+                min={0}
+                max={255}
+                value={wandTolerance}
+                onValueChange={(val) => updateState((prev) => ({ ...prev, wandTolerance: val }))}
+                aria-label="Magic wand color tolerance"
+                className="w-20"
+              />
+              <span className="w-7 text-right font-mono text-[11px] text-foreground tabular-nums">
+                {wandTolerance}
+              </span>
+            </div>
+            <label
+              htmlFor="wandSampleAll"
+              className="flex shrink-0 cursor-pointer items-center gap-1.5 text-[11px] whitespace-nowrap text-muted-foreground hover:text-foreground"
+            >
+              <CustomCheckbox
+                id="wandSampleAll"
+                checked={wandSampleAllLayers}
+                onCheckedChange={(checked) =>
+                  updateState((prev) => ({ ...prev, wandSampleAllLayers: !!checked }))
+                }
+              />
+              <span>All Layers</span>
+            </label>
+          </>
+        )}
+
         {tool === 'move' && (
           <>
             <div className="h-4 w-px bg-border" />
-            <div className="flex items-center gap-2">
+            <div className="flex shrink-0 items-center gap-2">
               <span className="text-[11px] font-medium text-muted-foreground">Rotation</span>
               <SegmentedControl
                 value={rotationAlgorithm}
@@ -1252,31 +1336,150 @@ const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
                 </SegmentedControlItem>
               </SegmentedControl>
             </div>
+            <div className="h-4 w-px bg-border" />
+            <div className="flex shrink-0 items-center gap-0.5 rounded-md border border-border bg-card p-0.5">
+              {onFlipPixels && (
+                <>
+                  <ToolButton
+                    active={false}
+                    onClick={() => onFlipPixels('h')}
+                    icon={<FlipHorizontal size={14} />}
+                    label="Flip Horizontal"
+                    shortcut="Shift+H"
+                    tooltipSide="bottom"
+                  />
+                  <ToolButton
+                    active={false}
+                    onClick={() => onFlipPixels('v')}
+                    icon={<FlipVertical size={14} />}
+                    label="Flip Vertical"
+                    shortcut="Shift+V"
+                    tooltipSide="bottom"
+                  />
+                </>
+              )}
+              {onRotate90 && (
+                <>
+                  <ToolButton
+                    active={false}
+                    onClick={() => onRotate90('ccw')}
+                    icon={<RotateCcw size={14} />}
+                    label="Rotate 90° CCW"
+                    tooltipSide="bottom"
+                  />
+                  <ToolButton
+                    active={false}
+                    onClick={() => onRotate90('cw')}
+                    icon={<RotateCw size={14} />}
+                    label="Rotate 90° CW"
+                    tooltipSide="bottom"
+                  />
+                </>
+              )}
+            </div>
           </>
         )}
 
         {hasSelection && (
           <>
             <div className="h-4 w-px bg-border" />
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <Button
-                    variant="outline"
-                    size="xs"
-                    onClick={() => updateState((prev) => ({ ...prev, tool: 'crop' }))}
-                    className="shrink-0 whitespace-nowrap"
-                  />
-                }
-              >
-                <Crop size={12} />
-                <span>Crop</span>
-              </TooltipTrigger>
-              <TooltipContent side="bottom">
-                <span>Crop to Selection</span>
-                <TooltipShortcut>C</TooltipShortcut>
-              </TooltipContent>
-            </Tooltip>
+            <div className="flex shrink-0 items-center gap-1">
+              {onInvertSelection && (
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        onClick={onInvertSelection}
+                        className="shrink-0 whitespace-nowrap"
+                      />
+                    }
+                  >
+                    <span>Invert</span>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">
+                    <span>Invert Selection</span>
+                    <TooltipShortcut>Ctrl+Shift+I</TooltipShortcut>
+                  </TooltipContent>
+                </Tooltip>
+              )}
+              {onExpandSelection && (
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        onClick={onExpandSelection}
+                        className="shrink-0 whitespace-nowrap"
+                      />
+                    }
+                  >
+                    <Plus size={11} />
+                    <span>1px</span>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">Expand Selection (+1px)</TooltipContent>
+                </Tooltip>
+              )}
+              {onContractSelection && (
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        onClick={onContractSelection}
+                        className="shrink-0 whitespace-nowrap"
+                      />
+                    }
+                  >
+                    <Minus size={11} />
+                    <span>1px</span>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">Contract Selection (-1px)</TooltipContent>
+                </Tooltip>
+              )}
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      onClick={() => updateState((prev) => ({ ...prev, tool: 'crop' }))}
+                      className="shrink-0 whitespace-nowrap"
+                    />
+                  }
+                >
+                  <Crop size={12} />
+                  <span>Crop</span>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">
+                  <span>Crop to Selection</span>
+                  <TooltipShortcut>C</TooltipShortcut>
+                </TooltipContent>
+              </Tooltip>
+              {onDeselect && (
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        onClick={onDeselect}
+                        className="shrink-0 whitespace-nowrap text-muted-foreground hover:text-foreground"
+                      />
+                    }
+                  >
+                    <X size={12} />
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">
+                    <span>Deselect</span>
+                    <TooltipShortcut>Ctrl+D</TooltipShortcut>
+                  </TooltipContent>
+                </Tooltip>
+              )}
+            </div>
           </>
         )}
           </>
@@ -2125,6 +2328,7 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
       onDeleteSelectedLayers={projectActions.deleteSelectedLayers}
       onReorderLayers={projectActions.reorderLayers}
       onOpenLayerProperties={projectActions.openLayerPropertiesDialog}
+      onSelectLayerPixels={projectActions.selectLayerPixels}
       layerPropertiesState={layerPropertiesState}
       onCloseLayerProperties={onCloseLayerProperties}
       onDropImageFiles={onAddImageLayers}
@@ -2332,6 +2536,7 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
       activeFrameIndex={state.activeFrameIndex}
       layers={state.layers}
       activeLayerId={state.activeLayerId}
+      selectedLayerIds={state.selectedLayerIds}
       palette={state.palette}
       colorMode={state.colorMode}
       width={state.width}
@@ -2348,6 +2553,8 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
       selection={state.selection}
       selectionMode={state.selectionMode}
       fillContiguous={state.fillContiguous}
+      wandTolerance={state.wandTolerance ?? 0}
+      wandSampleAllLayers={state.wandSampleAllLayers ?? false}
       rotationAlgorithm={state.rotationAlgorithm}
       referenceImage={state.referenceImage}
       onDrawStart={handleCanvasDrawStart}
@@ -2389,6 +2596,9 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
         smudgeMode={state.smudgeMode}
         smudgeStrength={state.smudgeStrength}
         fillContiguous={state.fillContiguous}
+        selectionMode={state.selectionMode}
+        wandTolerance={state.wandTolerance ?? 0}
+        wandSampleAllLayers={state.wandSampleAllLayers ?? false}
         rotationAlgorithm={state.rotationAlgorithm}
         showGrid={state.showGrid}
         onionSkin={state.onionSkin}
@@ -2397,6 +2607,24 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
         canRedo={canRedo}
         onUndo={projectActions.undo}
         onRedo={projectActions.redo}
+        onFlipPixels={projectActions.flipPixels}
+        onRotate90={canvasTools.handleRotate90}
+        onExpandSelection={() => projectActions.expandSelection?.(1)}
+        onContractSelection={() => projectActions.contractSelection?.(1)}
+        onInvertSelection={() => {
+          updateState(
+            (prev) => {
+              const nextSel = prev.selection
+                ? prev.selection.invert()
+                : SelectionMask.full(prev.width, prev.height);
+              return { ...prev, selection: nextSel.size > 0 ? nextSel : null };
+            },
+            { action: 'Invert Selection' }
+          );
+        }}
+        onDeselect={() =>
+          updateState((prev) => ({ ...prev, selection: null }), { action: 'Deselect' })
+        }
         updateState={updateState}
         togglePaneVisibility={layoutActions.togglePaneVisibility}
         hasSelection={Boolean(state.selection && state.selection.size > 0)}

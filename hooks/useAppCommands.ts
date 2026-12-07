@@ -37,6 +37,13 @@ interface UseAppCommandsProps {
         openTagPropertiesDialog?: (tag?: FrameTag) => void;
         openLayerPropertiesDialog?: (layer?: Layer) => void;
         flipPixels: (axis: 'h' | 'v') => void;
+        rotate90?: (direction: 'cw' | 'ccw') => void;
+        copySelection?: () => void;
+        cutSelection?: () => void;
+        pasteSelection?: () => void;
+        expandSelection?: (radius?: number) => void;
+        contractSelection?: (radius?: number) => void;
+        selectLayerPixels?: (layerId?: string, mode?: 'replace' | 'add' | 'subtract' | 'intersect') => void;
         clearSelection: () => void;
         cropCanvas: () => void;
         trimTransparentPixels?: () => void;
@@ -69,6 +76,8 @@ export function useAppCommands({
 }: UseAppCommandsProps) {
     const lastRectTool = useRef<ToolType>('rect');
     const lastEllipseTool = useRef<ToolType>('ellipse');
+    const lastMarqueeTool = useRef<ToolType>('rect-select');
+    const lastLassoTool = useRef<ToolType>('lasso-select');
 
     const latestRef = useRef({
         state,
@@ -172,6 +181,18 @@ export function useAppCommands({
             id: 'edit.redo', label: 'Redo', category: 'Edit', hotkey: 'Ctrl+Y', keys: ['Control+y', 'Meta+y', 'Control+Shift+z', 'Meta+Shift+z'],
             perform: () => latestRef.current.projectActions.redo(), disabled: !canRedo
         },
+        {
+            id: 'edit.cut', label: 'Cut', category: 'Edit', hotkey: 'Ctrl+X', keys: ['Control+x', 'Meta+x'],
+            perform: () => latestRef.current.projectActions.cutSelection?.()
+        },
+        {
+            id: 'edit.copy', label: 'Copy', category: 'Edit', hotkey: 'Ctrl+C', keys: ['Control+c', 'Meta+c'],
+            perform: () => latestRef.current.projectActions.copySelection?.()
+        },
+        {
+            id: 'edit.paste', label: 'Paste', category: 'Edit', hotkey: 'Ctrl+V', keys: ['Control+v', 'Meta+v'],
+            perform: () => latestRef.current.projectActions.pasteSelection?.()
+        },
         { 
             id: 'edit.flipH', label: 'Flip Horizontal', category: 'Edit', hotkey: 'Shift+H', keys: ['Shift+h'],
             perform: () => latestRef.current.projectActions.flipPixels('h')
@@ -179,6 +200,14 @@ export function useAppCommands({
         { 
             id: 'edit.flipV', label: 'Flip Vertical', category: 'Edit', hotkey: 'Shift+V', keys: ['Shift+v'],
             perform: () => latestRef.current.projectActions.flipPixels('v')
+        },
+        {
+            id: 'edit.rotate90cw', label: 'Rotate 90° CW', category: 'Edit',
+            perform: () => latestRef.current.projectActions.rotate90?.('cw')
+        },
+        {
+            id: 'edit.rotate90ccw', label: 'Rotate 90° CCW', category: 'Edit',
+            perform: () => latestRef.current.projectActions.rotate90?.('ccw')
         },
         { 
             id: 'edit.clearEdit', label: 'Clear Selection', category: 'Edit', hotkey: 'Del', keys: ['Backspace', 'Delete'],
@@ -206,7 +235,7 @@ export function useAppCommands({
             perform: () => latestRef.current.updateState({ ...latestRef.current.state, selection: null }, { action: 'Deselect' }) 
         },
         { 
-            id: 'select.invert', label: 'Invert Selection', category: 'Select', hotkey: 'Ctrl+Shift+I', keys: ['Control+I', 'Meta+I'],
+            id: 'select.invert', label: 'Invert Selection', category: 'Select', hotkey: 'Ctrl+Shift+I', keys: ['Control+Shift+i', 'Meta+Shift+i'],
             perform: () => {
                 const s = latestRef.current.state;
                 const nextSel = s.selection
@@ -214,6 +243,20 @@ export function useAppCommands({
                   : SelectionMask.full(s.width, s.height);
                 latestRef.current.updateState({ ...s, selection: nextSel.size > 0 ? nextSel : null }, { action: 'Invert Selection' });
             }
+        },
+        {
+            id: 'select.layerPixels', label: 'Select Layer Pixels', category: 'Select',
+            perform: () => latestRef.current.projectActions.selectLayerPixels?.()
+        },
+        {
+            id: 'select.expand', label: 'Expand Selection (+1px)', category: 'Select',
+            perform: () => latestRef.current.projectActions.expandSelection?.(1),
+            disabled: !hasSelection
+        },
+        {
+            id: 'select.contract', label: 'Contract Selection (-1px)', category: 'Select',
+            perform: () => latestRef.current.projectActions.contractSelection?.(1),
+            disabled: !hasSelection
         },
         {
             id: 'select.stroke', label: 'Stroke Selection', category: 'Select',
@@ -410,16 +453,50 @@ export function useAppCommands({
           perform: () => latestRef.current.updateState({ ...latestRef.current.state, tool: 'crop' })
         },
         { 
-          id: 'tool.select.rect', label: 'Rectangle Select', category: 'Select', hotkey: 'M', keys: ['m'],
-          perform: () => latestRef.current.updateState({ ...latestRef.current.state, tool: 'rect-select' })
+          id: 'tool.select.rect', label: 'Marquee Select (Rect / Ellipse)', category: 'Select', hotkey: 'M', keys: ['m', 'Shift+m'],
+          perform: () => {
+            const s = latestRef.current.state;
+            if (s.tool === 'rect-select') {
+              lastMarqueeTool.current = 'ellipse-select';
+              latestRef.current.updateState({ ...s, tool: 'ellipse-select' });
+            } else if (s.tool === 'ellipse-select') {
+              lastMarqueeTool.current = 'rect-select';
+              latestRef.current.updateState({ ...s, tool: 'rect-select' });
+            } else {
+              latestRef.current.updateState({ ...s, tool: lastMarqueeTool.current });
+            }
+          }
         },
         { 
-          id: 'tool.select.lasso', label: 'Lasso Select', category: 'Select', hotkey: 'Q', keys: ['q'],
-          perform: () => latestRef.current.updateState({ ...latestRef.current.state, tool: 'lasso-select' })
+          id: 'tool.select.lasso', label: 'Lasso Select (Free / Poly)', category: 'Select', hotkey: 'Q', keys: ['q', 'Shift+q'],
+          perform: () => {
+            const s = latestRef.current.state;
+            if (s.tool === 'lasso-select') {
+              lastLassoTool.current = 'poly-lasso-select';
+              latestRef.current.updateState({ ...s, tool: 'poly-lasso-select' });
+            } else if (s.tool === 'poly-lasso-select') {
+              lastLassoTool.current = 'lasso-select';
+              latestRef.current.updateState({ ...s, tool: 'lasso-select' });
+            } else {
+              latestRef.current.updateState({ ...s, tool: lastLassoTool.current });
+            }
+          }
         },
         { 
           id: 'tool.select.wand', label: 'Magic Wand', category: 'Select', hotkey: 'W', keys: ['w'],
           perform: () => latestRef.current.updateState({ ...latestRef.current.state, tool: 'magic-wand' })
+        },
+        {
+          id: 'tool.swapColors', label: 'Swap Primary & Secondary Colors', category: 'Tools', hotkey: 'X', keys: ['x'],
+          perform: () => {
+            const s = latestRef.current.state;
+            latestRef.current.updateState({
+              ...s,
+              primaryColor: s.secondaryColor,
+              secondaryColor: s.primaryColor,
+              ...(s.inkType === 'shading' ? { shades: [...s.shades].reverse() } : {}),
+            });
+          }
         },
         {
           id: 'tool.brushSize.increase', label: 'Increase Brush Size', category: 'Tools', hotkey: ']', keys: [']'],

@@ -118,17 +118,60 @@ export const StatusBar: React.FC<StatusBarProps> = ({
 
         <div className="flex min-w-0 items-center gap-2.5 truncate">
           {isSelection ? (
-            <>
-              <span className="shrink-0">
-                <kbd className="font-mono text-foreground">Shift</kbd> Add
-              </span>
-              <span className="shrink-0">
-                <kbd className="font-mono text-foreground">Alt+Shift</kbd> Subtract
-              </span>
-              <span className="shrink-0">
-                <kbd className="font-mono text-foreground">Ctrl+Shift</kbd> Intersect
-              </span>
-            </>
+            tool === 'poly-lasso-select' ? (
+              <>
+                <span className="shrink-0">
+                  <kbd className="font-mono text-foreground">Click</kbd> Vertex
+                </span>
+                <span className="shrink-0">
+                  <kbd className="font-mono text-foreground">Shift</kbd> 45° Snap
+                </span>
+                <span className="shrink-0">
+                  <kbd className="font-mono text-foreground">Bksp</kbd> Undo pt
+                </span>
+                <span className="shrink-0">
+                  <kbd className="font-mono text-foreground">Enter</kbd> Close
+                </span>
+                <span className="shrink-0">
+                  <kbd className="font-mono text-foreground">Esc</kbd> Cancel
+                </span>
+              </>
+            ) : tool === 'magic-wand' ? (
+              <>
+                <span className="shrink-0">
+                  <kbd className="font-mono text-foreground">Shift</kbd> Add
+                </span>
+                <span className="shrink-0">
+                  <kbd className="font-mono text-foreground">Alt</kbd> Subtract
+                </span>
+                <span className="shrink-0">
+                  <kbd className="font-mono text-foreground">Shift+Alt</kbd> Intersect
+                </span>
+                <span className="shrink-0">
+                  <kbd className="font-mono text-foreground">Arrows</kbd> Nudge mask
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="shrink-0">
+                  <kbd className="font-mono text-foreground">Shift</kbd> Add / 1:1
+                </span>
+                <span className="shrink-0">
+                  <kbd className="font-mono text-foreground">Alt</kbd> Sub / Center
+                </span>
+                <span className="shrink-0">
+                  <kbd className="font-mono text-foreground">Shift+Alt</kbd> Intersect
+                </span>
+                {(tool === 'rect-select' || tool === 'ellipse-select') && (
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Space</kbd> Reposition
+                  </span>
+                )}
+                <span className="shrink-0">
+                  <kbd className="font-mono text-foreground">Esc</kbd> Cancel
+                </span>
+              </>
+            )
           ) : (
             <>
               {['pencil', 'line', 'rect', 'filled-rect', 'ellipse', 'filled-ellipse', 'bucket'].includes(tool) &&
@@ -209,10 +252,19 @@ export const StatusBar: React.FC<StatusBarProps> = ({
               {tool === 'move' && (
                 <>
                   <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Drag</kbd> Move / Handles
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Alt</kbd> Duplicate / Center
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Shift</kbd> Constrain / 15°
+                  </span>
+                  <span className="shrink-0">
                     <kbd className="font-mono text-foreground">Arrows</kbd> Nudge
                   </span>
                   <span className="shrink-0">
-                    <kbd className="font-mono text-foreground">Alt</kbd> Duplicate
+                    <kbd className="font-mono text-foreground">Esc</kbd> Cancel
                   </span>
                 </>
               )}

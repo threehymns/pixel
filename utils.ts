@@ -37,6 +37,7 @@ import { parseAsepriteAsync, decodeImageFileAsync } from './utils/asepriteWorker
 import {
   createPendingBitmapGrid,
   getPendingLayerBitmap,
+  resolveHydratedPixelGrid,
 } from './utils/layerBitmapCache';
 import { SelectionMask, SelectionBounds } from './utils/selectionMask';
 
@@ -1105,7 +1106,9 @@ export const getWandSelection = (
   startY: number,
   width: number,
   height: number,
-  contiguous: boolean
+  contiguous: boolean,
+  tolerance: number = 0,
+  palette?: string[]
 ): SelectionMask => {
   if (startX < 0 || startX >= width || startY < 0 || startY >= height) {
     return SelectionMask.empty(width, height);
@@ -1118,6 +1121,46 @@ export const getWandSelection = (
   const selection = SelectionMask.empty(width, height);
   const startIndex = startY * width + startX;
   const targetValue = pixels[startIndex];
+  const tol = Math.max(0, Math.min(255, Math.round(tolerance)));
+
+  // Fast exact-match predicate when tolerance === 0; color-distance predicate when tolerance > 0
+  let matchesPixel: (val: PixelValue) => boolean;
+  if (tol === 0) {
+    matchesPixel = (val: PixelValue) => val === targetValue;
+  } else {
+    const palettePacked = palette ? getPackedPalette255(palette) : null;
+    const decodeRgba = (val: PixelValue): number => {
+      if (val === EMPTY_PIXEL) return 0;
+      if ((val >>> 24) !== 0) return val;
+      if (palettePacked) {
+        const idx = val - 1;
+        return idx >= 0 && idx < palettePacked.length ? palettePacked[idx] : 0;
+      }
+      return val;
+    };
+    const targetPacked = decodeRgba(targetValue);
+    const tR = targetPacked & 0xff;
+    const tG = (targetPacked >>> 8) & 0xff;
+    const tB = (targetPacked >>> 16) & 0xff;
+    const tA = (targetPacked >>> 24) & 0xff;
+
+    matchesPixel = (val: PixelValue) => {
+      if (val === targetValue) return true;
+      const p = decodeRgba(val);
+      const a = (p >>> 24) & 0xff;
+      if (tA === 0 && a === 0) return true;
+      if (Math.abs(a - tA) > tol) return false;
+      if (tA === 0 || a === 0) return Math.abs(a - tA) <= tol;
+      const r = p & 0xff;
+      const g = (p >>> 8) & 0xff;
+      const b = (p >>> 16) & 0xff;
+      return (
+        Math.abs(r - tR) <= tol &&
+        Math.abs(g - tG) <= tol &&
+        Math.abs(b - tB) <= tol
+      );
+    };
+  }
 
   if (contiguous) {
     // Scanline magic wand writing directly into the 1-bit SelectionMask (zero 33MB queue / 8MB visited buffers)
@@ -1129,15 +1172,15 @@ export const getWandSelection = (
       const y = stackY.pop()!;
       const rowOff = y * width;
 
-      if (pixels[rowOff + x] !== targetValue || selection.has(rowOff + x)) continue;
+      if (!matchesPixel(pixels[rowOff + x]) || selection.has(rowOff + x)) continue;
 
       let lx = x;
-      while (lx > 0 && pixels[rowOff + lx - 1] === targetValue && !selection.has(rowOff + lx - 1)) {
+      while (lx > 0 && matchesPixel(pixels[rowOff + lx - 1]) && !selection.has(rowOff + lx - 1)) {
         lx--;
       }
 
       let rx = x;
-      while (rx + 1 < width && pixels[rowOff + rx + 1] === targetValue && !selection.has(rowOff + rx + 1)) {
+      while (rx + 1 < width && matchesPixel(pixels[rowOff + rx + 1]) && !selection.has(rowOff + rx + 1)) {
         rx++;
       }
 
@@ -1149,7 +1192,7 @@ export const getWandSelection = (
         let inSpan = false;
         for (let sx = lx; sx <= rx; sx++) {
           const idx = aboveOff + sx;
-          const match = pixels[idx] === targetValue && !selection.has(idx);
+          const match = matchesPixel(pixels[idx]) && !selection.has(idx);
           if (match) {
             if (!inSpan) {
               stackX.push(sx);
@@ -1168,7 +1211,7 @@ export const getWandSelection = (
         let inSpan = false;
         for (let sx = lx; sx <= rx; sx++) {
           const idx = belowOff + sx;
-          const match = pixels[idx] === targetValue && !selection.has(idx);
+          const match = matchesPixel(pixels[idx]) && !selection.has(idx);
           if (match) {
             if (!inSpan) {
               stackX.push(sx);
@@ -1186,7 +1229,7 @@ export const getWandSelection = (
       const rowOff = y * width;
       let runStart = -1;
       for (let x = 0; x < width; x++) {
-        if (pixels[rowOff + x] === targetValue) {
+        if (matchesPixel(pixels[rowOff + x])) {
           if (runStart === -1) runStart = x;
         } else if (runStart !== -1) {
           selection.addHorizontalSpan(y, runStart, x - 1);
@@ -1200,6 +1243,90 @@ export const getWandSelection = (
   }
 
   return selection;
+};
+
+/**
+ * Builds a flat packed-RGBA Uint32Array of the visible composited frame for
+ * "Sample All Layers" Magic Wand selections.
+ */
+export const getCompositePixelsForWand = (
+  state: Pick<ProjectState, 'width' | 'height' | 'frames' | 'palette' | 'layers'> & { colorMode?: ColorMode },
+  frameIndex: number
+): PixelGrid => {
+  const canvas = renderFrameToCanvas(state, frameIndex);
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const total = state.width * state.height;
+  if (!ctx) return createPixelGrid(total);
+  const imgData = ctx.getImageData(0, 0, state.width, state.height);
+  const out = imageDataToPixelGridZeroCopy(imgData, state.width, state.height);
+  canvas.width = 0;
+  canvas.height = 0;
+  return out;
+};
+
+/**
+ * Returns a SelectionMask containing all non-transparent pixels in a single layer buffer.
+ */
+export const getLayerNonTransparentSelection = (
+  pixels: PixelGrid | undefined,
+  width: number,
+  height: number
+): SelectionMask => {
+  const mask = SelectionMask.empty(width, height);
+  if (!pixels) return mask;
+  const hydrated = resolveHydratedPixelGrid(pixels) ?? pixels;
+  for (let y = 0; y < height; y++) {
+    const rowOff = y * width;
+    let runStart = -1;
+    for (let x = 0; x < width; x++) {
+      if (hydrated[rowOff + x] !== EMPTY_PIXEL) {
+        if (runStart === -1) runStart = x;
+      } else if (runStart !== -1) {
+        mask.addHorizontalSpan(y, runStart, x - 1);
+        runStart = -1;
+      }
+    }
+    if (runStart !== -1) {
+      mask.addHorizontalSpan(y, runStart, width - 1);
+    }
+  }
+  return mask;
+};
+
+/**
+ * Computes the tight bounding box of all non-transparent pixels across the given layer IDs.
+ * Used when the Move/Transform tool is active with no explicit selection.
+ */
+export const getLayersContentBounds = (
+  layerData: Record<string, PixelGrid>,
+  layerIds: string[],
+  width: number,
+  height: number
+): { x: number; y: number; w: number; h: number } | null => {
+  let minX = width;
+  let minY = height;
+  let maxX = -1;
+  let maxY = -1;
+
+  for (let i = 0; i < layerIds.length; i++) {
+    const raw = layerData[layerIds[i]];
+    if (!raw) continue;
+    const pixels = resolveHydratedPixelGrid(raw) ?? raw;
+    for (let y = 0; y < height; y++) {
+      const rowOff = y * width;
+      for (let x = 0; x < width; x++) {
+        if (pixels[rowOff + x] !== EMPTY_PIXEL) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+  }
+
+  if (maxX < minX || maxY < minY) return null;
+  return { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 };
 };
 
 // Color parsers (rgbToHex, findNearestPaletteIndex) are re-exported from ./utils/pixelBuffer.
@@ -1861,7 +1988,7 @@ export const applyScaleSelectionInto = (
     selection: SelectionMask,
     targetPixels: PixelGrid,
     srcBox: { x: number, y: number, w: number, h: number },
-    destBox: { x: number, y: number, w: number, h: number },
+    destBox: { x: number, y: number, w: number, h: number; flipX?: boolean; flipY?: boolean },
     width: number,
     height: number,
     srcRect: { x: number; y: number; w: number; h: number; data: Uint32Array } | null,
@@ -1871,11 +1998,14 @@ export const applyScaleSelectionInto = (
 
     const invDestW = srcBox.w / destBox.w;
     const invDestH = srcBox.h / destBox.h;
+    const flipX = Boolean(destBox.flipX);
+    const flipY = Boolean(destBox.flipY);
 
     for (let dy = 0; dy < destBox.h; dy++) {
         const targetY = Math.floor(destBox.y + dy);
         if (targetY < 0 || targetY >= height) continue;
-        const sy = Math.floor(srcBox.y + dy * invDestH);
+        const sampleY = flipY ? destBox.h - 1 - dy : dy;
+        const sy = Math.min(srcBox.y + srcBox.h - 1, Math.floor(srcBox.y + sampleY * invDestH));
         if (sy < srcBox.y || sy >= srcBox.y + srcBox.h) continue;
         const dstRow = targetY * width;
         const srcRow = sy * width;
@@ -1883,7 +2013,8 @@ export const applyScaleSelectionInto = (
         for (let dx = 0; dx < destBox.w; dx++) {
             const targetX = Math.floor(destBox.x + dx);
             if (targetX < 0 || targetX >= width) continue;
-            const sx = Math.floor(srcBox.x + dx * invDestW);
+            const sampleX = flipX ? destBox.w - 1 - dx : dx;
+            const sx = Math.min(srcBox.x + srcBox.w - 1, Math.floor(srcBox.x + sampleX * invDestW));
 
             if (sx >= srcBox.x && sx < srcBox.x + srcBox.w) {
                 const srcIdx = srcRow + sx;
@@ -1907,7 +2038,7 @@ export const scaleSelectionPixels = (
     selection: SelectionMask,
     layerPixels: PixelGrid,
     srcBox: { x: number, y: number, w: number, h: number },
-    destBox: { x: number, y: number, w: number, h: number },
+    destBox: { x: number, y: number, w: number, h: number; flipX?: boolean; flipY?: boolean },
     width: number,
     height: number
 ): PixelGrid => {
@@ -1917,12 +2048,12 @@ export const scaleSelectionPixels = (
 };
 
 /**
- * Updates selection mask to new bounding box.
+ * Updates selection mask to new bounding box (preserving flips for non-rect masks).
  */
 export const scaleSelectionMask = (
     selection: SelectionMask,
     srcBox: { x: number, y: number, w: number, h: number },
-    destBox: { x: number, y: number, w: number, h: number },
+    destBox: { x: number, y: number, w: number, h: number; flipX?: boolean; flipY?: boolean },
     width: number,
     height: number
 ): SelectionMask => {
@@ -1941,11 +2072,14 @@ export const scaleSelectionMask = (
     const newSelection = SelectionMask.empty(width, height);
     const invDestW = srcBox.w / destBox.w;
     const invDestH = srcBox.h / destBox.h;
+    const flipX = Boolean(destBox.flipX);
+    const flipY = Boolean(destBox.flipY);
 
     for (let dy = 0; dy < destBox.h; dy++) {
         const targetY = Math.floor(destBox.y + dy);
         if (targetY < 0 || targetY >= height) continue;
-        const sy = Math.floor(srcBox.y + dy * invDestH);
+        const sampleY = flipY ? destBox.h - 1 - dy : dy;
+        const sy = Math.min(srcBox.y + srcBox.h - 1, Math.floor(srcBox.y + sampleY * invDestH));
         const srcRow = sy * width;
 
         let runStart = -1;
@@ -1953,7 +2087,8 @@ export const scaleSelectionMask = (
         for (let dx = 0; dx < destBox.w; dx++) {
             const targetX = Math.floor(destBox.x + dx);
             if (targetX < 0 || targetX >= width) continue;
-            const sx = Math.floor(srcBox.x + dx * invDestW);
+            const sampleX = flipX ? destBox.w - 1 - dx : dx;
+            const sx = Math.min(srcBox.x + srcBox.w - 1, Math.floor(srcBox.x + sampleX * invDestW));
 
             if (selection.has(srcRow + sx)) {
                 if (runStart === -1) {

@@ -78,6 +78,7 @@ import {
   Redo,
   Replace,
   RotateCcw,
+  RotateCw,
   Scissors,
   Settings,
   Sliders,
@@ -119,7 +120,7 @@ interface MobileLayoutProps {
   selectionSize: { w: number; h: number } | null;
   setMousePos: (pos: Position | null) => void;
   setDragStartPos: (pos: Position | null) => void;
-  onScalePixels: (selection: SelectionMask, srcBox: any, destBox: any) => void;
+  onScalePixels: (selection: SelectionMask | null, srcBox: any, destBox: any) => void;
   activeTagPopover?: any;
   onCloseTagPopover?: () => void;
   layerPropertiesState?: { isOpen: boolean; layer: any };
@@ -538,6 +539,7 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
           activeFrameIndex={state.activeFrameIndex}
           layers={state.layers}
           activeLayerId={state.activeLayerId}
+          selectedLayerIds={state.selectedLayerIds}
           palette={state.palette}
           colorMode={state.colorMode}
           width={state.width}
@@ -554,6 +556,8 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
           selection={state.selection}
           selectionMode={state.selectionMode}
           fillContiguous={state.fillContiguous}
+          wandTolerance={state.wandTolerance ?? 0}
+          wandSampleAllLayers={state.wandSampleAllLayers ?? false}
           rotationAlgorithm={state.rotationAlgorithm}
           referenceImage={state.referenceImage}
           onDrawStart={handleCanvasDrawStart}
@@ -848,48 +852,123 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
                 )}
 
                 {(isFillTool || isMagicWand) && (
-                  <div className="space-y-2">
-                    <span className="text-[11px] font-medium text-muted-foreground">
-                      Fill Scope
-                    </span>
-                    <SegmentedControl
-                      value={state.fillContiguous ? 'contiguous' : 'global'}
-                      onValueChange={(val) =>
-                        updateState((prev) => ({ ...prev, fillContiguous: val === 'contiguous' }))
-                      }
-                    >
-                      <SegmentedControlIndicator />
-                      <SegmentedControlItem value="contiguous" className="h-11">
-                        Contiguous
-                      </SegmentedControlItem>
-                      <SegmentedControlItem value="global" className="h-11">
-                        Global
-                      </SegmentedControlItem>
-                    </SegmentedControl>
+                  <div className="space-y-3">
+                    <div className="space-y-2">
+                      <span className="text-[11px] font-medium text-muted-foreground">
+                        {isMagicWand ? 'Wand Scope' : 'Fill Scope'}
+                      </span>
+                      <SegmentedControl
+                        value={state.fillContiguous ? 'contiguous' : 'global'}
+                        onValueChange={(val) =>
+                          updateState((prev) => ({ ...prev, fillContiguous: val === 'contiguous' }))
+                        }
+                      >
+                        <SegmentedControlIndicator />
+                        <SegmentedControlItem value="contiguous" className="h-11">
+                          Contiguous
+                        </SegmentedControlItem>
+                        <SegmentedControlItem value="global" className="h-11">
+                          Global
+                        </SegmentedControlItem>
+                      </SegmentedControl>
+                    </div>
+
+                    {isMagicWand && (
+                      <>
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[11px] font-medium text-muted-foreground">
+                              Tolerance
+                            </span>
+                            <span className="font-mono text-xs text-foreground tabular-nums">
+                              {state.wandTolerance ?? 0}
+                            </span>
+                          </div>
+                          <CustomSlider
+                            min={0}
+                            max={255}
+                            value={state.wandTolerance ?? 0}
+                            onValueChange={(val) =>
+                              updateState((prev) => ({ ...prev, wandTolerance: val }))
+                            }
+                            aria-label="Magic wand color tolerance"
+                            className="w-full"
+                          />
+                        </div>
+                        <div className="flex items-center justify-between rounded-md border border-border bg-background px-2.5 py-2">
+                          <span className="text-xs font-medium text-foreground">
+                            Sample All Layers
+                          </span>
+                          <Switch
+                            checked={state.wandSampleAllLayers ?? false}
+                            onCheckedChange={(checked) =>
+                              updateState((prev) => ({ ...prev, wandSampleAllLayers: checked }))
+                            }
+                            aria-label="Sample all visible layers"
+                          />
+                        </div>
+                      </>
+                    )}
                   </div>
                 )}
 
                 {isMoveTool && (
-                  <div className="space-y-2">
-                    <span className="text-[11px] font-medium text-muted-foreground">
-                      Rotation Algorithm
-                    </span>
-                    <SegmentedControl
-                      value={state.rotationAlgorithm}
-                      onValueChange={(val) => {
-                        if (val === 'nearest' || val === 'rotsprite') {
-                          updateState((prev) => ({ ...prev, rotationAlgorithm: val }));
-                        }
-                      }}
-                    >
-                      <SegmentedControlIndicator />
-                      <SegmentedControlItem value="nearest" className="h-11">
-                        Nearest
-                      </SegmentedControlItem>
-                      <SegmentedControlItem value="rotsprite" className="h-11">
-                        RotSprite
-                      </SegmentedControlItem>
-                    </SegmentedControl>
+                  <div className="space-y-3">
+                    <div className="space-y-2">
+                      <span className="text-[11px] font-medium text-muted-foreground">
+                        Rotation Algorithm
+                      </span>
+                      <SegmentedControl
+                        value={state.rotationAlgorithm}
+                        onValueChange={(val) => {
+                          if (val === 'nearest' || val === 'rotsprite') {
+                            updateState((prev) => ({ ...prev, rotationAlgorithm: val }));
+                          }
+                        }}
+                      >
+                        <SegmentedControlIndicator />
+                        <SegmentedControlItem value="nearest" className="h-11">
+                          Nearest
+                        </SegmentedControlItem>
+                        <SegmentedControlItem value="rotsprite" className="h-11">
+                          RotSprite
+                        </SegmentedControlItem>
+                      </SegmentedControl>
+                    </div>
+                    <div className="grid grid-cols-4 gap-1.5">
+                      <Button
+                        variant="outline"
+                        size="touch"
+                        onClick={() => projectActions.flipPixels('h')}
+                        aria-label="Flip Horizontal"
+                      >
+                        <FlipHorizontal size={15} />
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="touch"
+                        onClick={() => projectActions.flipPixels('v')}
+                        aria-label="Flip Vertical"
+                      >
+                        <FlipVertical size={15} />
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="touch"
+                        onClick={() => canvasTools.handleRotate90('ccw')}
+                        aria-label="Rotate 90 degrees counter-clockwise"
+                      >
+                        <RotateCcw size={15} />
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="touch"
+                        onClick={() => canvasTools.handleRotate90('cw')}
+                        aria-label="Rotate 90 degrees clockwise"
+                      >
+                        <RotateCw size={15} />
+                      </Button>
+                    </div>
                   </div>
                 )}
 
@@ -1284,6 +1363,7 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
                 onDeleteSelectedLayers={projectActions.deleteSelectedLayers}
                 onReorderLayers={projectActions.reorderLayers}
                 onOpenLayerProperties={projectActions.openLayerPropertiesDialog}
+                onSelectLayerPixels={projectActions.selectLayerPixels}
                 layerPropertiesState={layerPropertiesState}
                 onCloseLayerProperties={onCloseLayerProperties}
                 onDropImageFiles={onAddImageLayers}

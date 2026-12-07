@@ -1,6 +1,6 @@
 
 import { useRef, useLayoutEffect, useCallback } from 'react';
-import { ProjectState, PixelGrid, Position, ToolType, Modifiers, PixelValue, PixelHistoryPatch, PixelLayerPatch, SelectionMask } from '../types';
+import { ProjectState, PixelGrid, Position, ToolType, Modifiers, PixelValue, PixelHistoryPatch, PixelLayerPatch } from '../types';
 import {
   EMPTY_PIXEL,
   createPixelGrid,
@@ -12,6 +12,7 @@ import {
   resolveColorToPixel,
   buildLayerPatch,
   getSelectionBoundingBox,
+  getLayersContentBounds,
   bresenhamLine,
   pixelPerfectFilter,
   getIndex,
@@ -27,6 +28,7 @@ import {
   applyScaleSelectionInto,
   scaleSelectionMask,
   isLayerVisible,
+  SelectionMask,
 } from '../utils';
 import {
   buildLayerPatchFromRect,
@@ -47,6 +49,7 @@ import {
   publishLiveShapePreview,
   clearLiveShapePreview,
 } from './useLiveStrokeStore';
+import { toast } from '../components/ui/toast';
 
 const BLUR_KERNEL = [
   [1/9, 1/9, 1/9],
@@ -1059,10 +1062,52 @@ export function useCanvasTools(
     }
   }, []);
 
-  const handleMovePixels = useCallback((selection: SelectionMask, offset: Position) => {
-    const { activeFrameIndex, selectedLayerIds, frames, width, height } = stateRef.current;
-    const oldBox = selection.size > 0 ? getSelectionBoundingBox(selection, width) : null;
+  const resolveEditableLayerIds = useCallback((curState: ProjectState): string[] => {
+    const candidates = curState.selectedLayerIds.length > 0
+      ? curState.selectedLayerIds
+      : [curState.activeLayerId];
+    const layerMap = new Map(curState.layers.map((l) => [l.id, l]));
+    const editable = candidates.filter((id) => {
+      const layer = layerMap.get(id);
+      return layer && layer.type !== 'group' && !layer.locked;
+    });
+    if (editable.length === 0) {
+      const hasLocked = candidates.some((id) => layerMap.get(id)?.locked);
+      toast.info(hasLocked ? 'Selected layer is locked' : 'Select an unlocked layer to transform');
+    }
+    return editable;
+  }, []);
+
+  const handleMovePixels = useCallback((
+    selection: SelectionMask | null,
+    offset: Position,
+    options?: { duplicate?: boolean }
+  ) => {
+    if (offset.x === 0 && offset.y === 0) return;
+    const curState = stateRef.current;
+    const { activeFrameIndex, frames, width, height } = curState;
+    const editableLayerIds = resolveEditableLayerIds(curState);
+    if (editableLayerIds.length === 0) return;
+
+    const currentFrame = frames[activeFrameIndex];
+    if (!currentFrame) return;
+
+    const hasExplicitSelection = Boolean(selection && selection.size > 0);
+    let effectiveSelection: SelectionMask;
+    let oldBox: { x: number; y: number; w: number; h: number } | null;
+
+    if (hasExplicitSelection && selection) {
+      effectiveSelection = selection;
+      oldBox = getSelectionBoundingBox(selection, width);
+    } else {
+      oldBox = getLayersContentBounds(currentFrame.layerData, editableLayerIds, width, height);
+      if (!oldBox || oldBox.w <= 0 || oldBox.h <= 0) return;
+      effectiveSelection = SelectionMask.fromRect(oldBox.x, oldBox.y, oldBox.w, oldBox.h, width, height);
+    }
+
     if (!oldBox || oldBox.w <= 0 || oldBox.h <= 0) return;
+    const duplicate = Boolean(options?.duplicate);
+
     const bounds = {
       minX: Math.max(0, Math.min(oldBox.x, oldBox.x + offset.x)),
       minY: Math.max(0, Math.min(oldBox.y, oldBox.y + offset.y)),
@@ -1072,11 +1117,11 @@ export function useCanvasTools(
     const bw = bounds.maxX - bounds.minX + 1;
     const bh = bounds.maxY - bounds.minY + 1;
     const layerPatches: PixelLayerPatch[] = [];
-    
+
     const newFrames = frames.map((f, i) => {
       if (i !== activeFrameIndex) return f;
       const newLayerData = { ...f.layerData };
-      selectedLayerIds.forEach(layerId => {
+      editableLayerIds.forEach((layerId) => {
         const basePixels = resolveHydratedPixelGrid(f.layerData[layerId]);
         if (!basePixels) return;
         const { grid: updatedPixels, isInPlace } = prepareCoWGrid(basePixels, width * height);
@@ -1084,15 +1129,19 @@ export function useCanvasTools(
           ? extractRectPatch(basePixels, width, bounds.minX, bounds.minY, bw, bh)
           : null;
 
-        selection.forEach(idx => { updatedPixels[idx] = EMPTY_PIXEL; });
-        selection.forEachCoord((x, y, idx) => {
+        if (!duplicate) {
+          effectiveSelection.forEach((idx) => { updatedPixels[idx] = EMPTY_PIXEL; });
+        }
+        effectiveSelection.forEachCoord((x, y, idx) => {
           const nx = x + offset.x;
           const ny = y + offset.y;
           if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
             const val = beforeRect
               ? beforeRect[(y - bounds.minY) * bw + (x - bounds.minX)]
               : basePixels[idx];
-            updatedPixels[ny * width + nx] = val;
+            if (val !== EMPTY_PIXEL) {
+              updatedPixels[ny * width + nx] = val;
+            }
           }
         });
         newLayerData[layerId] = updatedPixels;
@@ -1121,127 +1170,79 @@ export function useCanvasTools(
       return { ...f, layerData: newLayerData };
     });
 
-    const translated = selection.translate(offset.x, offset.y);
-    const finalSelection = translated.size > 0 ? translated : null;
+    const finalSelection = hasExplicitSelection && selection
+      ? (() => {
+          const translated = selection.translate(offset.x, offset.y);
+          return translated.size > 0 ? translated : null;
+        })()
+      : null;
+
+    const actionVerb = duplicate ? 'Duplicate & Move' : 'Move Pixels';
+    const layerSuffix = editableLayerIds.length > 1 ? ` (${editableLayerIds.length} Layers)` : '';
 
     updateStateRef.current(
-      { ...stateRef.current, frames: newFrames, selection: finalSelection }, 
+      { ...curState, frames: newFrames, selection: finalSelection },
       {
-        action: `Move Pixels on ${selectedLayerIds.length} Layers`,
+        action: `${actionVerb}${layerSuffix}`,
         tool: 'move',
         patch: layerPatches.length > 0 ? {
           frameIndex: activeFrameIndex,
           layers: layerPatches,
-          selectionBefore: selection,
+          selectionBefore: curState.selection,
           selectionAfter: finalSelection,
         } : undefined,
       }
     );
-  }, []);
+  }, [resolveEditableLayerIds]);
 
-  const handleRotatePixels = useCallback((selection: SelectionMask, angle: number, pivot: Position) => {
-      const { activeFrameIndex, selectedLayerIds, frames, width, height, rotationAlgorithm } = stateRef.current;
-      const rotBounds = getRotatedSelectionBounds(selection, angle, pivot, width, height);
-      if (!rotBounds) return;
-      const { box: srcBox } = rotBounds;
-      const bounds = {
-        minX: Math.max(0, Math.min(srcBox.x, rotBounds.minX)),
-        minY: Math.max(0, Math.min(srcBox.y, rotBounds.minY)),
-        maxX: Math.min(width - 1, Math.max(srcBox.x + srcBox.w - 1, rotBounds.maxX)),
-        maxY: Math.min(height - 1, Math.max(srcBox.y + srcBox.h - 1, rotBounds.maxY)),
-      };
-      const bw = bounds.maxX - bounds.minX + 1;
-      const bh = bounds.maxY - bounds.minY + 1;
+  const handleRotatePixels = useCallback((
+    selection: SelectionMask | null,
+    angle: number,
+    pivot: Position
+  ) => {
+    if (Math.abs(angle) < 1e-6) return;
+    const curState = stateRef.current;
+    const { activeFrameIndex, frames, width, height, rotationAlgorithm } = curState;
+    const editableLayerIds = resolveEditableLayerIds(curState);
+    if (editableLayerIds.length === 0) return;
 
-      const newSelection = rotateSelectionMask(selection, angle, pivot, width, height);
-      const finalSelection = newSelection.size > 0 ? newSelection : null;
-      const layerPatches: PixelLayerPatch[] = [];
+    const currentFrame = frames[activeFrameIndex];
+    if (!currentFrame) return;
 
-      const newFrames = frames.map((f, i) => {
-          if (i !== activeFrameIndex) return f;
-          const newLayerData = { ...f.layerData };
-          selectedLayerIds.forEach(layerId => {
-              const basePixels = resolveHydratedPixelGrid(f.layerData[layerId]);
-              if (!basePixels) return;
-              const { grid: updatedPixels, isInPlace } = prepareCoWGrid(basePixels, width * height);
-              const beforeRect = isInPlace && bw > 0 && bh > 0
-                ? extractRectPatch(basePixels, width, bounds.minX, bounds.minY, bw, bh)
-                : null;
-              const srcSnapshot = beforeRect
-                ? { x: bounds.minX, y: bounds.minY, w: bw, h: bh, data: beforeRect }
-                : null;
+    const hasExplicitSelection = Boolean(selection && selection.size > 0);
+    let effectiveSelection: SelectionMask;
+    if (hasExplicitSelection && selection) {
+      effectiveSelection = selection;
+    } else {
+      const contentBox = getLayersContentBounds(currentFrame.layerData, editableLayerIds, width, height);
+      if (!contentBox) return;
+      effectiveSelection = SelectionMask.fromRect(contentBox.x, contentBox.y, contentBox.w, contentBox.h, width, height);
+    }
 
-              selection.forEach(idx => { updatedPixels[idx] = EMPTY_PIXEL; });
-              applyRotateSelectionInto(
-                selection,
-                updatedPixels,
-                angle,
-                pivot,
-                width,
-                height,
-                rotationAlgorithm,
-                srcSnapshot,
-                beforeRect ? null : basePixels
-              );
-
-              newLayerData[layerId] = updatedPixels;
-              let patch: PixelLayerPatch | null;
-              if (beforeRect) {
-                const afterRect = extractRectPatch(updatedPixels, width, bounds.minX, bounds.minY, bw, bh);
-                patch = buildLayerPatchFromRect(
-                  layerId,
-                  bounds.minX,
-                  bounds.minY,
-                  bw,
-                  bh,
-                  beforeRect,
-                  afterRect,
-                  updatedPixels,
-                  basePixels
-                );
-              } else {
-                patch = buildLayerPatch(layerId, basePixels, updatedPixels, width, height, bounds);
-              }
-              if (patch) {
-                markPixelGridDelta(updatedPixels, basePixels, { x: patch.x, y: patch.y, w: patch.w, h: patch.h });
-                layerPatches.push(patch);
-              }
-          });
-          return { ...f, layerData: newLayerData };
-      });
-      updateStateRef.current(
-          { ...stateRef.current, frames: newFrames, selection: finalSelection },
-          {
-            action: `Rotate Selection on ${selectedLayerIds.length} Layers`,
-            tool: 'move',
-            patch: layerPatches.length > 0 ? {
-              frameIndex: activeFrameIndex,
-              layers: layerPatches,
-              selectionBefore: selection,
-              selectionAfter: finalSelection,
-            } : undefined,
-          }
-      );
-  }, []);
-
-  const handleScalePixels = useCallback((selection: SelectionMask, srcBox: any, destBox: any) => {
-    const { activeFrameIndex, selectedLayerIds, frames, width, height } = stateRef.current;
-    const newSelection = scaleSelectionMask(selection, srcBox, destBox, width, height);
-    const finalSelection = newSelection.size > 0 ? newSelection : null;
+    const rotBounds = getRotatedSelectionBounds(effectiveSelection, angle, pivot, width, height);
+    if (!rotBounds) return;
+    const { box: srcBox } = rotBounds;
     const bounds = {
-      minX: Math.max(0, Math.floor(Math.min(srcBox.x, destBox.x))),
-      minY: Math.max(0, Math.floor(Math.min(srcBox.y, destBox.y))),
-      maxX: Math.min(width - 1, Math.ceil(Math.max(srcBox.x + srcBox.w, destBox.x + destBox.w))),
-      maxY: Math.min(height - 1, Math.ceil(Math.max(srcBox.y + srcBox.h, destBox.y + destBox.h))),
+      minX: Math.max(0, Math.min(srcBox.x, rotBounds.minX)),
+      minY: Math.max(0, Math.min(srcBox.y, rotBounds.minY)),
+      maxX: Math.min(width - 1, Math.max(srcBox.x + srcBox.w - 1, rotBounds.maxX)),
+      maxY: Math.min(height - 1, Math.max(srcBox.y + srcBox.h - 1, rotBounds.maxY)),
     };
     const bw = bounds.maxX - bounds.minX + 1;
     const bh = bounds.maxY - bounds.minY + 1;
+
+    const finalSelection = hasExplicitSelection && selection
+      ? (() => {
+          const rotated = rotateSelectionMask(selection, angle, pivot, width, height);
+          return rotated.size > 0 ? rotated : null;
+        })()
+      : null;
     const layerPatches: PixelLayerPatch[] = [];
 
     const newFrames = frames.map((f, i) => {
       if (i !== activeFrameIndex) return f;
       const newLayerData = { ...f.layerData };
-      selectedLayerIds.forEach(layerId => {
+      editableLayerIds.forEach((layerId) => {
         const basePixels = resolveHydratedPixelGrid(f.layerData[layerId]);
         if (!basePixels) return;
         const { grid: updatedPixels, isInPlace } = prepareCoWGrid(basePixels, width * height);
@@ -1252,9 +1253,121 @@ export function useCanvasTools(
           ? { x: bounds.minX, y: bounds.minY, w: bw, h: bh, data: beforeRect }
           : null;
 
-        selection.forEach(idx => { updatedPixels[idx] = EMPTY_PIXEL; });
+        effectiveSelection.forEach((idx) => { updatedPixels[idx] = EMPTY_PIXEL; });
+        applyRotateSelectionInto(
+          effectiveSelection,
+          updatedPixels,
+          angle,
+          pivot,
+          width,
+          height,
+          rotationAlgorithm,
+          srcSnapshot,
+          beforeRect ? null : basePixels
+        );
+
+        newLayerData[layerId] = updatedPixels;
+        let patch: PixelLayerPatch | null;
+        if (beforeRect) {
+          const afterRect = extractRectPatch(updatedPixels, width, bounds.minX, bounds.minY, bw, bh);
+          patch = buildLayerPatchFromRect(
+            layerId,
+            bounds.minX,
+            bounds.minY,
+            bw,
+            bh,
+            beforeRect,
+            afterRect,
+            updatedPixels,
+            basePixels
+          );
+        } else {
+          patch = buildLayerPatch(layerId, basePixels, updatedPixels, width, height, bounds);
+        }
+        if (patch) {
+          markPixelGridDelta(updatedPixels, basePixels, { x: patch.x, y: patch.y, w: patch.w, h: patch.h });
+          layerPatches.push(patch);
+        }
+      });
+      return { ...f, layerData: newLayerData };
+    });
+
+    const deg = Math.round((angle * 180) / Math.PI);
+    const layerSuffix = editableLayerIds.length > 1 ? ` (${editableLayerIds.length} Layers)` : '';
+    updateStateRef.current(
+      { ...curState, frames: newFrames, selection: finalSelection },
+      {
+        action: `Rotate ${deg}°${layerSuffix}`,
+        tool: 'move',
+        patch: layerPatches.length > 0 ? {
+          frameIndex: activeFrameIndex,
+          layers: layerPatches,
+          selectionBefore: curState.selection,
+          selectionAfter: finalSelection,
+        } : undefined,
+      }
+    );
+  }, [resolveEditableLayerIds]);
+
+  const handleScalePixels = useCallback((
+    selection: SelectionMask | null,
+    srcBox: { x: number; y: number; w: number; h: number },
+    destBox: { x: number; y: number; w: number; h: number; flipX?: boolean; flipY?: boolean }
+  ) => {
+    if (
+      srcBox.x === destBox.x &&
+      srcBox.y === destBox.y &&
+      srcBox.w === destBox.w &&
+      srcBox.h === destBox.h &&
+      !destBox.flipX &&
+      !destBox.flipY
+    ) {
+      return;
+    }
+    const curState = stateRef.current;
+    const { activeFrameIndex, frames, width, height } = curState;
+    const editableLayerIds = resolveEditableLayerIds(curState);
+    if (editableLayerIds.length === 0) return;
+
+    const hasExplicitSelection = Boolean(selection && selection.size > 0);
+    const effectiveSelection = hasExplicitSelection && selection
+      ? selection
+      : SelectionMask.fromRect(srcBox.x, srcBox.y, srcBox.w, srcBox.h, width, height);
+
+    const finalSelection = hasExplicitSelection && selection
+      ? (() => {
+          const scaled = scaleSelectionMask(selection, srcBox, destBox, width, height);
+          return scaled.size > 0 ? scaled : null;
+        })()
+      : null;
+
+    const bounds = {
+      minX: Math.max(0, Math.floor(Math.min(srcBox.x, destBox.x))),
+      minY: Math.max(0, Math.floor(Math.min(srcBox.y, destBox.y))),
+      maxX: Math.min(width - 1, Math.ceil(Math.max(srcBox.x + srcBox.w, destBox.x + destBox.w)) - 1),
+      maxY: Math.min(height - 1, Math.ceil(Math.max(srcBox.y + srcBox.h, destBox.y + destBox.h)) - 1),
+    };
+    const bw = Math.max(0, bounds.maxX - bounds.minX + 1);
+    const bh = Math.max(0, bounds.maxY - bounds.minY + 1);
+    const layerPatches: PixelLayerPatch[] = [];
+
+    const newFrames = frames.map((f, i) => {
+      if (i !== activeFrameIndex) return f;
+      const newLayerData = { ...f.layerData };
+      editableLayerIds.forEach((layerId) => {
+        const basePixels = resolveHydratedPixelGrid(f.layerData[layerId]);
+        if (!basePixels) return;
+        const { grid: updatedPixels, isInPlace } = prepareCoWGrid(basePixels, width * height);
+        const beforeRect = isInPlace && bw > 0 && bh > 0
+          ? extractRectPatch(basePixels, width, bounds.minX, bounds.minY, bw, bh)
+          : null;
+        const srcSnapshot = beforeRect
+          ? { x: bounds.minX, y: bounds.minY, w: bw, h: bh, data: beforeRect }
+          : null;
+
+        effectiveSelection.forEach((idx) => { updatedPixels[idx] = EMPTY_PIXEL; });
         applyScaleSelectionInto(
-          selection,
+          effectiveSelection,
           updatedPixels,
           srcBox,
           destBox,
@@ -1289,20 +1402,156 @@ export function useCanvasTools(
       });
       return { ...f, layerData: newLayerData };
     });
+
+    const layerSuffix = editableLayerIds.length > 1 ? ` (${editableLayerIds.length} Layers)` : '';
     updateStateRef.current(
-      { ...stateRef.current, frames: newFrames, selection: finalSelection },
+      { ...curState, frames: newFrames, selection: finalSelection },
       {
-        action: `Scale Selection on ${selectedLayerIds.length} Layers`,
+        action: `Scale ${destBox.w}×${destBox.h}${layerSuffix}`,
         tool: 'move',
         patch: layerPatches.length > 0 ? {
           frameIndex: activeFrameIndex,
           layers: layerPatches,
-          selectionBefore: selection,
+          selectionBefore: curState.selection,
           selectionAfter: finalSelection,
         } : undefined,
       }
     );
-  }, []);
+  }, [resolveEditableLayerIds]);
 
-  return { handleDrawStart, handleDraw, handleDrawEnd, handleMovePixels, handleRotatePixels, handleScalePixels };
+  const handleRotate90 = useCallback((direction: 'cw' | 'ccw') => {
+    const curState = stateRef.current;
+    const { activeFrameIndex, frames, width, height, selection } = curState;
+    const editableLayerIds = resolveEditableLayerIds(curState);
+    if (editableLayerIds.length === 0) return;
+
+    const currentFrame = frames[activeFrameIndex];
+    if (!currentFrame) return;
+
+    const hasExplicitSelection = Boolean(selection && selection.size > 0);
+    const srcBox = hasExplicitSelection && selection
+      ? getSelectionBoundingBox(selection, width)
+      : getLayersContentBounds(currentFrame.layerData, editableLayerIds, width, height);
+    if (!srcBox || srcBox.w <= 0 || srcBox.h <= 0) return;
+
+    const effectiveSelection = hasExplicitSelection && selection
+      ? selection
+      : SelectionMask.fromRect(srcBox.x, srcBox.y, srcBox.w, srcBox.h, width, height);
+
+    const newW = srcBox.h;
+    const newH = srcBox.w;
+    const destX0 = Math.round(srcBox.x + (srcBox.w - newW) / 2);
+    const destY0 = Math.round(srcBox.y + (srcBox.h - newH) / 2);
+
+    const bounds = {
+      minX: Math.max(0, Math.min(srcBox.x, destX0)),
+      minY: Math.max(0, Math.min(srcBox.y, destY0)),
+      maxX: Math.min(width - 1, Math.max(srcBox.x + srcBox.w - 1, destX0 + newW - 1)),
+      maxY: Math.min(height - 1, Math.max(srcBox.y + srcBox.h - 1, destY0 + newH - 1)),
+    };
+    const bw = Math.max(0, bounds.maxX - bounds.minX + 1);
+    const bh = Math.max(0, bounds.maxY - bounds.minY + 1);
+    const layerPatches: PixelLayerPatch[] = [];
+
+    const newFrames = frames.map((f, i) => {
+      if (i !== activeFrameIndex) return f;
+      const newLayerData = { ...f.layerData };
+      editableLayerIds.forEach((layerId) => {
+        const basePixels = resolveHydratedPixelGrid(f.layerData[layerId]);
+        if (!basePixels) return;
+        const { grid: updatedPixels, isInPlace } = prepareCoWGrid(basePixels, width * height);
+        const beforeRect = isInPlace && bw > 0 && bh > 0
+          ? extractRectPatch(basePixels, width, bounds.minX, bounds.minY, bw, bh)
+          : null;
+
+        effectiveSelection.forEach((idx) => { updatedPixels[idx] = EMPTY_PIXEL; });
+        effectiveSelection.forEachCoord((x, y, idx) => {
+          const lx = x - srcBox.x;
+          const ly = y - srcBox.y;
+          const dx = direction === 'cw' ? (srcBox.h - 1 - ly) : ly;
+          const dy = direction === 'cw' ? lx : (srcBox.w - 1 - lx);
+          const nx = destX0 + dx;
+          const ny = destY0 + dy;
+          if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
+            const val = beforeRect
+              ? beforeRect[(y - bounds.minY) * bw + (x - bounds.minX)]
+              : basePixels[idx];
+            if (val !== EMPTY_PIXEL) {
+              updatedPixels[ny * width + nx] = val;
+            }
+          }
+        });
+
+        newLayerData[layerId] = updatedPixels;
+        let patch: PixelLayerPatch | null;
+        if (beforeRect) {
+          const afterRect = extractRectPatch(updatedPixels, width, bounds.minX, bounds.minY, bw, bh);
+          patch = buildLayerPatchFromRect(
+            layerId,
+            bounds.minX,
+            bounds.minY,
+            bw,
+            bh,
+            beforeRect,
+            afterRect,
+            updatedPixels,
+            basePixels
+          );
+        } else {
+          patch = buildLayerPatch(layerId, basePixels, updatedPixels, width, height, bounds);
+        }
+        if (patch) {
+          markPixelGridDelta(updatedPixels, basePixels, { x: patch.x, y: patch.y, w: patch.w, h: patch.h });
+          layerPatches.push(patch);
+        }
+      });
+      return { ...f, layerData: newLayerData };
+    });
+
+    let finalSelection: SelectionMask | null = null;
+    if (hasExplicitSelection && selection) {
+      if (selection.isRect) {
+        const nextRect = SelectionMask.fromRect(destX0, destY0, newW, newH, width, height);
+        finalSelection = nextRect.size > 0 ? nextRect : null;
+      } else {
+        const rotatedMask = SelectionMask.empty(width, height);
+        selection.forEachCoord((x, y) => {
+          const lx = x - srcBox.x;
+          const ly = y - srcBox.y;
+          const dx = direction === 'cw' ? (srcBox.h - 1 - ly) : ly;
+          const dy = direction === 'cw' ? lx : (srcBox.w - 1 - lx);
+          const nx = destX0 + dx;
+          const ny = destY0 + dy;
+          if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
+            rotatedMask.addCoord(nx, ny);
+          }
+        });
+        finalSelection = rotatedMask.size > 0 ? rotatedMask : null;
+      }
+    }
+
+    updateStateRef.current(
+      { ...curState, frames: newFrames, selection: finalSelection },
+      {
+        action: `Rotate 90° ${direction === 'cw' ? 'CW' : 'CCW'}`,
+        tool: 'move',
+        patch: layerPatches.length > 0 ? {
+          frameIndex: activeFrameIndex,
+          layers: layerPatches,
+          selectionBefore: curState.selection,
+          selectionAfter: finalSelection,
+        } : undefined,
+      }
+    );
+  }, [resolveEditableLayerIds]);
+
+  return {
+    handleDrawStart,
+    handleDraw,
+    handleDrawEnd,
+    handleMovePixels,
+    handleRotatePixels,
+    handleScalePixels,
+    handleRotate90,
+  };
 }

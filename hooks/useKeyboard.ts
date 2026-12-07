@@ -1,6 +1,7 @@
 
 import { useEffect, useLayoutEffect, useRef } from 'react';
-import { Command, ProjectState, Position, SelectionMode, SelectionMask } from '../types';
+import { Command, ProjectState, Position, SelectionMask } from '../types';
+import { SELECTION_TOOLS } from '../constants';
 
 export function useKeyboard(
   commands: Command[], 
@@ -9,7 +10,7 @@ export function useKeyboard(
   projectActions: {
       deleteSelectedLayers: () => void;
       deleteSelectedFrames: () => void;
-      handleMovePixels: (sel: SelectionMask, offset: Position) => void;
+      handleMovePixels: (sel: SelectionMask | null, offset: Position, options?: { duplicate?: boolean }) => void;
       applyCrop?: () => void;
       cancelCrop?: () => void;
       nudgeCrop?: (dx: number, dy: number, resize?: boolean) => void;
@@ -29,6 +30,7 @@ export function useKeyboard(
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       const curState = stateRef.current;
       const curActions = projectActionsRef.current;
       const isInput = e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement;
@@ -63,31 +65,46 @@ export function useKeyboard(
       // Batch Delete Support
       if (key === 'delete' || key === 'backspace') {
           if (isInput) return;
-          if (curState.selectedLayerIds.length > 1) {
+          if (curState.selectedLayerIds.length > 1 && (!curState.selection || curState.selection.size === 0)) {
               e.preventDefault();
               curActions.deleteSelectedLayers();
               return;
           }
-          if (curState.selectedFrameIndices.length > 1) {
+          if (curState.selectedFrameIndices.length > 1 && (!curState.selection || curState.selection.size === 0)) {
               e.preventDefault();
               curActions.deleteSelectedFrames();
               return;
           }
       }
 
-      // Nudge Support for Move Tool
-      if (curState.tool === 'move' && curState.selection && !isInput) {
-          if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(key)) {
+      // Nudge Support: Move tool nudges selection or full unlocked layer(s) (Alt duplicates),
+      // while Selection tools nudge the selection outline mask without moving pixels.
+      if (!isInput && !e.ctrlKey && !e.metaKey && ['arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(key)) {
+          const amount = e.shiftKey ? 10 : 1;
+          const dx = key === 'arrowleft' ? -amount : key === 'arrowright' ? amount : 0;
+          const dy = key === 'arrowup' ? -amount : key === 'arrowdown' ? amount : 0;
+
+          if (curState.tool === 'move') {
               e.preventDefault();
-              const offset = { x: 0, y: 0 };
-              const amount = e.shiftKey ? 10 : 1;
-              if (key === 'arrowup') offset.y = -amount;
-              if (key === 'arrowdown') offset.y = amount;
-              if (key === 'arrowleft') offset.x = -amount;
-              if (key === 'arrowright') offset.x = amount;
-              curActions.handleMovePixels(curState.selection, offset);
+              curActions.handleMovePixels(curState.selection, { x: dx, y: dy }, { duplicate: e.altKey });
               return;
           }
+          if (SELECTION_TOOLS.includes(curState.tool) && curState.selection && curState.selection.size > 0) {
+              e.preventDefault();
+              const translated = curState.selection.translate(dx, dy);
+              updateStateRef.current({
+                ...curState,
+                selection: translated.size > 0 ? translated : null,
+              });
+              return;
+          }
+      }
+
+      // Escape when idle clears active selection (active drags/poly-lasso call preventDefault first)
+      if (key === 'escape' && !isInput && curState.selection && curState.selection.size > 0) {
+          e.preventDefault();
+          updateStateRef.current({ ...curState, selection: null });
+          return;
       }
       
       for (const cmd of commandsRef.current) {
@@ -122,32 +139,11 @@ export function useKeyboard(
               return;
           }
       }
-
-      // Selection Modes (Handled by handleKeyUp too) - only update on actual transition
-      let nextSelectionMode: SelectionMode | null = null;
-      if (e.shiftKey && e.ctrlKey) nextSelectionMode = 'intersect';
-      else if (e.shiftKey && e.altKey) nextSelectionMode = 'subtract';
-      else if (e.shiftKey) nextSelectionMode = 'add';
-
-      if (nextSelectionMode && curState.selectionMode !== nextSelectionMode) {
-        updateStateRef.current({ ...curState, selectionMode: nextSelectionMode });
-      }
-    };
-    
-    const handleKeyUp = (e: KeyboardEvent) => {
-      if (e.key === 'Shift' || e.key === 'Control' || e.key === 'Alt') {
-        const curState = stateRef.current;
-        if (curState.selectionMode !== 'replace') {
-          updateStateRef.current({ ...curState, selectionMode: 'replace' });
-        }
-      }
     };
 
     window.addEventListener('keydown', handleKeyDown);
-    window.addEventListener('keyup', handleKeyUp);
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
-      window.removeEventListener('keyup', handleKeyUp);
     };
   }, []);
 }

@@ -17,6 +17,7 @@ import {
 import { 
   getIndex,
   getRectSelection, getEllipseSelection, getPolygonSelection, getWandSelection,
+  getCompositePixelsForWand, getLayersContentBounds,
   getPackedPalette255, pixelToPackedImageData, createRgbaImageDataView,
   getMergedSelectionSegments, Segment, getSelectionBoundingBox,
   getLayerParentMap, isLayerVisible, getEffectiveLayerOpacity, SelectionMask,
@@ -49,6 +50,22 @@ import {
   isSameCropRect,
 } from '../utils/crop';
 import {
+  TransformHandle,
+  TransformScaleHandle,
+  ScaleTransformResult,
+  ROTATE_STEM_SCREEN_PX,
+  applyScaleDrag,
+  computeMarqueeRect,
+  computeRotationAngle,
+  constrainMoveDelta,
+  getTransformHandleCursor,
+  hitTestTransformHandle,
+  isRotateHandle,
+  isScaleHandle,
+  resolveSelectionBooleanMode,
+  snapPolyPoint45,
+} from '../utils/transform';
+import {
   subscribeLiveStroke,
   getLiveStroke,
   LiveStrokePayload,
@@ -73,24 +90,66 @@ interface CachedLayerCanvas {
   lastHeight: number;
 }
 
-interface TransformPreviewCache {
+interface TransformLayerPreview {
   layerId: string;
-  box: { x: number; y: number; w: number; h: number };
   floatCanvas: HTMLCanvasElement;
   bgCanvas: HTMLCanvasElement;
+}
+
+interface TransformPreviewCache {
+  layers: Map<string, TransformLayerPreview>;
+  singleLayerId: string | null;
+  box: { x: number; y: number; w: number; h: number };
   overlayOnPresentSource: boolean;
   effOpacity: number;
 }
 
 interface TransformDragState {
-  mode: 'move' | 'rotate' | 'scale';
+  mode: 'move' | 'rotate' | 'scale' | 'pivot';
+  hasExplicitSelection: boolean;
+  targetSelection: SelectionMask;
+  startFloatX: number;
+  startFloatY: number;
   moveStart: Position;
   moveOffset: Position;
+  constrainAxis: 'h' | 'v' | 'diag-pos' | 'diag-neg' | null;
+  duplicate: boolean;
   rotationPivot: Position;
+  startPointerAngle: number;
   rotationAngle: number;
-  scaleHandle: number;
+  rotationDeg: number;
+  rotationSnapped: boolean;
+  scaleHandle: TransformScaleHandle | null;
   initialBox: { x: number; y: number; w: number; h: number };
-  currentBox: { x: number; y: number; w: number; h: number };
+  currentBox: ScaleTransformResult;
+  scaleAspectLocked: boolean;
+  scaleSymmetric: boolean;
+  lastClientX: number;
+  lastClientY: number;
+}
+
+interface SelectionDragState {
+  kind: 'rect' | 'ellipse' | 'lasso' | 'move-outline';
+  effectiveMode: SelectionMode;
+  startPixel: Position;
+  currentPixel: Position;
+  startScreenX: number;
+  startScreenY: number;
+  movedBeyondClick: boolean;
+  shiftHeldAtDown: boolean;
+  altHeldAtDown: boolean;
+  shiftReleasedSinceDown: boolean;
+  altReleasedSinceDown: boolean;
+  square: boolean;
+  fromCenter: boolean;
+  spaceDragging: boolean;
+  spaceOffsetX: number;
+  spaceOffsetY: number;
+  spaceAnchorPixel: Position | null;
+  outlineOffset: Position;
+  outlineAxis: 'h' | 'v' | 'diag-pos' | 'diag-neg' | null;
+  lastClientX: number;
+  lastClientY: number;
 }
 
 interface CropDragState {
@@ -318,6 +377,7 @@ interface CanvasProps {
   activeFrameIndex: number;
   layers: Layer[];
   activeLayerId: string;
+  selectedLayerIds?: string[];
   palette: string[];
   colorMode?: ColorMode;
   width: number;
@@ -334,15 +394,21 @@ interface CanvasProps {
   selection: SelectionMask | null;
   selectionMode: SelectionMode;
   fillContiguous: boolean;
+  wandTolerance?: number;
+  wandSampleAllLayers?: boolean;
   rotationAlgorithm: 'nearest' | 'rotsprite';
   referenceImage: ProjectState['referenceImage'];
   onDrawStart: (pos: Position, modifiers: Modifiers) => void;
   onDraw: (x: number, y: number, modifiers: Modifiers) => void;
   onDrawEnd: () => void;
   onSelectionUpdate: (sel: SelectionMask | null) => void;
-  onMovePixels: (newSelection: SelectionMask, offset: Position) => void;
-  onRotatePixels: (newSelection: SelectionMask, angle: number, pivot: Position) => void;
-  onScalePixels: (newSelection: SelectionMask, srcBox: any, destBox: any) => void;
+  onMovePixels: (newSelection: SelectionMask | null, offset: Position, options?: { duplicate?: boolean }) => void;
+  onRotatePixels: (newSelection: SelectionMask | null, angle: number, pivot: Position) => void;
+  onScalePixels: (
+    newSelection: SelectionMask | null,
+    srcBox: { x: number; y: number; w: number; h: number },
+    destBox: { x: number; y: number; w: number; h: number; flipX?: boolean; flipY?: boolean }
+  ) => void;
   onZoom: (zoom: number) => void;
   onMousePosUpdate?: (pos: Position | null) => void;
   fitTrigger?: number;
@@ -376,6 +442,7 @@ export const Canvas: React.FC<CanvasProps> = ({
   activeFrameIndex,
   layers,
   activeLayerId,
+  selectedLayerIds,
   palette,
   colorMode = 'rgba',
   width,
@@ -392,6 +459,8 @@ export const Canvas: React.FC<CanvasProps> = ({
   selection,
   selectionMode,
   fillContiguous,
+  wandTolerance = 0,
+  wandSampleAllLayers = false,
   rotationAlgorithm,
   referenceImage,
   onDrawStart, 
@@ -422,6 +491,17 @@ export const Canvas: React.FC<CanvasProps> = ({
   const cropDragRef = useRef<CropDragState | null>(null);
   const cropHoverHandleRef = useRef<CropHandle | null>(null);
   const lastCropCommitRef = useRef<{ projectId: string; rect: CropRect; oldW: number; oldH: number } | null>(null);
+  const [transformHoverHandle, setTransformHoverHandle] = useState<TransformHandle>(null);
+  const transformHoverHandleRef = useRef<TransformHandle>(null);
+  const [altHoveringMove, setAltHoveringMove] = useState(false);
+  const [selectionHoverMoveOutline, setSelectionHoverMoveOutline] = useState(false);
+  const [customPivot, setCustomPivot] = useState<Position | null>(null);
+  const customPivotRef = useRef<Position | null>(null);
+  const selectionDragRef = useRef<SelectionDragState | null>(null);
+  const [isSelectionDragging, setIsSelectionDragging] = useState(false);
+  const polyEffectiveModeRef = useRef<SelectionMode>('replace');
+  const polyShiftRef = useRef<boolean>(false);
+  const polyHoverCloseRef = useRef<boolean>(false);
 
   useEffect(() => {
     if (!isFileDragOver) return;
@@ -578,6 +658,31 @@ export const Canvas: React.FC<CanvasProps> = ({
     if (!selectionMask || selectionMask.size === 0) return null;
     return getSelectionBoundingBox(selectionMask, width);
   }, [selectionMask, width]);
+
+  const editableTransformLayerIds = useMemo(() => {
+    const candidates = selectedLayerIds && selectedLayerIds.length > 0 ? selectedLayerIds : [activeLayerId];
+    const layerMap = new Map<string, Layer>(layers.map((l) => [l.id, l]));
+    return candidates.filter((id) => {
+      const layer = layerMap.get(id);
+      return layer && layer.type !== 'group' && !layer.locked;
+    });
+  }, [layers, selectedLayerIds, activeLayerId]);
+
+  const transformTargetBox = useMemo(() => {
+    if (selectionMask && selectionMask.size > 0 && selectionBoundingBox) {
+      return selectionBoundingBox;
+    }
+    if (tool !== 'move') return null;
+    const frame = frames[activeFrameIndex];
+    if (!frame || editableTransformLayerIds.length === 0) return null;
+    return getLayersContentBounds(frame.layerData, editableTransformLayerIds, width, height);
+  }, [selectionMask, selectionBoundingBox, tool, frames, activeFrameIndex, editableTransformLayerIds, width, height]);
+
+  // Reset custom rotation pivot when selection, active layer, frame, or project changes
+  useEffect(() => {
+    customPivotRef.current = null;
+    setCustomPivot(null);
+  }, [selection, activeLayerId, activeFrameIndex, projectId]);
   
   const callbacks = useRef({ onDrawStart, onDraw, onDrawEnd });
   useEffect(() => {
@@ -805,8 +910,10 @@ export const Canvas: React.FC<CanvasProps> = ({
       sharedUploadImageDataRef.current = null;
       dirtyUploadImageDataRef.current = null;
       if (transformPreviewRef.current) {
-        releaseCanvas(transformPreviewRef.current.floatCanvas);
-        releaseCanvas(transformPreviewRef.current.bgCanvas);
+        transformPreviewRef.current.layers.forEach((entry) => {
+          releaseCanvas(entry.floatCanvas);
+          releaseCanvas(entry.bgCanvas);
+        });
         transformPreviewRef.current = null;
       }
       layerCanvasCacheRef.current.forEach((entry) => releaseCanvas(entry.canvas));
@@ -862,35 +969,45 @@ export const Canvas: React.FC<CanvasProps> = ({
   const [startPos, setStartPos] = useState<Position | null>(null);
   const [polyPoints, setPolyPoints] = useState<Position[]>([]);
 
-  const [activeTransformMode, setActiveTransformMode] = useState<'move' | 'rotate' | 'scale' | null>(null);
+  const [activeTransformMode, setActiveTransformMode] = useState<'move' | 'rotate' | 'scale' | 'pivot' | null>(null);
+
+  // Clear stale polygonal lasso points when switching tools or projects
+  useEffect(() => {
+    if (tool !== 'poly-lasso-select') {
+      setPolyPoints([]);
+      polyHoverCloseRef.current = false;
+    }
+  }, [tool, projectId]);
 
   const releaseTransformPreview = useCallback(() => {
     const tp = transformPreviewRef.current;
     if (tp) {
-      if (presentSourceRef.current === tp.bgCanvas) {
-        presentSourceRef.current = null;
-      }
-      if (mipmapsRef.current.source === tp.bgCanvas) {
-        for (let i = 0; i < mipmapsRef.current.levels.length; i++) {
-          releaseCanvas(mipmapsRef.current.levels[i].canvas);
+      tp.layers.forEach((entry) => {
+        if (presentSourceRef.current === entry.bgCanvas) {
+          presentSourceRef.current = null;
         }
-        mipmapsRef.current.levels = [];
-        mipmapsRef.current.source = null;
-        mipmapsRef.current.dirty = true;
-      }
-      releaseCanvas(tp.floatCanvas);
-      releaseCanvas(tp.bgCanvas);
+        if (mipmapsRef.current.source === entry.bgCanvas) {
+          for (let i = 0; i < mipmapsRef.current.levels.length; i++) {
+            releaseCanvas(mipmapsRef.current.levels[i].canvas);
+          }
+          mipmapsRef.current.levels = [];
+          mipmapsRef.current.source = null;
+          mipmapsRef.current.dirty = true;
+        }
+        releaseCanvas(entry.floatCanvas);
+        releaseCanvas(entry.bgCanvas);
+      });
       transformPreviewRef.current = null;
     }
   }, []);
 
   const buildTransformPreview = useCallback(
-    (sel: SelectionMask, box: { x: number; y: number; w: number; h: number }) => {
+    (sel: SelectionMask, box: { x: number; y: number; w: number; h: number }): boolean => {
       releaseTransformPreview();
       const frame = frames[activeFrameIndex];
-      const rawLayerData = frame?.layerData?.[activeLayerId];
-      const layerData = resolveHydratedPixelGrid(rawLayerData);
-      if (!layerData || box.w <= 0 || box.h <= 0) return;
+      if (!frame || box.w <= 0 || box.h <= 0 || editableTransformLayerIds.length === 0) {
+        return false;
+      }
 
       const paletteUint32 = getPackedPalette255(palette);
       const bx = box.x;
@@ -898,89 +1015,105 @@ export const Canvas: React.FC<CanvasProps> = ({
       const bw = box.w;
       const bh = box.h;
 
-      // Check for an already-uploaded GPU source (layer cache or still-open hydrated ImageBitmap)
-      const cached = layerCanvasCacheRef.current.get(activeLayerId);
-      const cacheHit =
-        cached &&
-        cached.lastWidth === width &&
-        cached.lastHeight === height &&
-        (cached.lastPixels === layerData || isHydratedReplacementFor(layerData, cached.lastPixels)) &&
-        cached.lastColorMode === colorMode &&
-        (colorMode !== 'indexed' || cached.lastPalette === palette);
-
-      const seedBmp =
-        !cacheHit && colorMode === 'rgba' ? getHydratedSeedBitmap(layerData) : null;
-      const validSeedBmp =
-        seedBmp && seedBmp.width === width && seedBmp.height === height ? seedBmp : null;
-      const gpuSource: CanvasImageSource | null = cacheHit
-        ? cached.canvas
-        : validSeedBmp;
-
-      // 1. Build tightly cropped floating selection canvas (box.w x box.h)
-      const floatCanvas = document.createElement('canvas');
-      floatCanvas.width = bw;
-      floatCanvas.height = bh;
-      const floatCtx = floatCanvas.getContext('2d');
-      if (!floatCtx) return;
-
-      // 2. Build background canvas (active layer with selected region punched out once)
-      const bgCanvas = document.createElement('canvas');
-      bgCanvas.width = width;
-      bgCanvas.height = height;
-      const bgCtx = bgCanvas.getContext('2d');
-      if (!bgCtx) {
-        releaseCanvas(floatCanvas);
-        return;
-      }
-
-      if (gpuSource) {
-        bgCtx.drawImage(gpuSource, 0, 0);
-      } else {
-        uploadPixelsToCanvas(bgCtx, layerData, width, height, colorMode, paletteUint32, () =>
-          bgCtx.createImageData(width, height)
-        );
-      }
-
-      if (sel.isRect) {
-        // Fast GPU-to-GPU blit for rectangular selections (1ms even for 4K Select All!)
-        floatCtx.drawImage(gpuSource || bgCanvas, bx, by, bw, bh, 0, 0, bw, bh);
-        bgCtx.clearRect(bx, by, bw, bh);
-      } else {
-        // Build selection mask canvas once and apply both destination-in (float) & destination-out (bg)
-        const maskCanvas = document.createElement('canvas');
-        maskCanvas.width = bw;
-        maskCanvas.height = bh;
-        const maskCtx = maskCanvas.getContext('2d');
+      // Build non-rectangular mask canvas once and share across all transformed layers
+      let sharedMaskCanvas: HTMLCanvasElement | null = null;
+      if (!sel.isRect) {
+        sharedMaskCanvas = document.createElement('canvas');
+        sharedMaskCanvas.width = bw;
+        sharedMaskCanvas.height = bh;
+        const maskCtx = sharedMaskCanvas.getContext('2d');
         if (maskCtx) {
           const maskImg = maskCtx.createImageData(bw, bh);
           const mask32 = new Uint32Array(maskImg.data.buffer);
           sel.forEachCoord((px, py) => {
-            mask32[(py - by) * bw + (px - bx)] = 0xffffffff;
+            const lx = px - bx;
+            const ly = py - by;
+            if (lx >= 0 && lx < bw && ly >= 0 && ly < bh) {
+              mask32[ly * bw + lx] = 0xffffffff;
+            }
           });
           maskCtx.putImageData(maskImg, 0, 0);
+        }
+      }
 
+      const previewLayers = new Map<string, TransformLayerPreview>();
+
+      for (let i = 0; i < editableTransformLayerIds.length; i++) {
+        const layerId = editableTransformLayerIds[i];
+        const rawLayerData = frame.layerData[layerId];
+        const layerData = resolveHydratedPixelGrid(rawLayerData);
+        if (!layerData) continue;
+
+        const cached = layerCanvasCacheRef.current.get(layerId);
+        const cacheHit =
+          cached &&
+          cached.lastWidth === width &&
+          cached.lastHeight === height &&
+          (cached.lastPixels === layerData || isHydratedReplacementFor(layerData, cached.lastPixels)) &&
+          cached.lastColorMode === colorMode &&
+          (colorMode !== 'indexed' || cached.lastPalette === palette);
+
+        const seedBmp =
+          !cacheHit && colorMode === 'rgba' ? getHydratedSeedBitmap(layerData) : null;
+        const validSeedBmp =
+          seedBmp && seedBmp.width === width && seedBmp.height === height ? seedBmp : null;
+        const gpuSource: CanvasImageSource | null = cacheHit ? cached.canvas : validSeedBmp;
+
+        const floatCanvas = document.createElement('canvas');
+        floatCanvas.width = bw;
+        floatCanvas.height = bh;
+        const floatCtx = floatCanvas.getContext('2d');
+        if (!floatCtx) continue;
+
+        const bgCanvas = document.createElement('canvas');
+        bgCanvas.width = width;
+        bgCanvas.height = height;
+        const bgCtx = bgCanvas.getContext('2d');
+        if (!bgCtx) {
+          releaseCanvas(floatCanvas);
+          continue;
+        }
+
+        if (gpuSource) {
+          bgCtx.drawImage(gpuSource, 0, 0);
+        } else {
+          uploadPixelsToCanvas(bgCtx, layerData, width, height, colorMode, paletteUint32, () =>
+            bgCtx.createImageData(width, height)
+          );
+        }
+
+        if (sel.isRect) {
+          floatCtx.drawImage(gpuSource || bgCanvas, bx, by, bw, bh, 0, 0, bw, bh);
+          bgCtx.clearRect(bx, by, bw, bh);
+        } else if (sharedMaskCanvas) {
           floatCtx.drawImage(gpuSource || bgCanvas, bx, by, bw, bh, 0, 0, bw, bh);
           floatCtx.globalCompositeOperation = 'destination-in';
-          floatCtx.drawImage(maskCanvas, 0, 0);
+          floatCtx.drawImage(sharedMaskCanvas, 0, 0);
           floatCtx.globalCompositeOperation = 'source-over';
 
           bgCtx.globalCompositeOperation = 'destination-out';
-          bgCtx.drawImage(maskCanvas, bx, by);
+          bgCtx.drawImage(sharedMaskCanvas, bx, by);
           bgCtx.globalCompositeOperation = 'source-over';
         }
-        releaseCanvas(maskCanvas);
+
+        previewLayers.set(layerId, { layerId, floatCanvas, bgCanvas });
       }
 
+      releaseCanvas(sharedMaskCanvas);
+
+      if (previewLayers.size === 0) return false;
+      const singleLayerId = previewLayers.size === 1 ? previewLayers.keys().next().value ?? null : null;
+
       transformPreviewRef.current = {
-        layerId: activeLayerId,
+        layers: previewLayers,
+        singleLayerId,
         box,
-        floatCanvas,
-        bgCanvas,
         overlayOnPresentSource: false,
         effOpacity: 100,
       };
+      return true;
     },
-    [frames, activeFrameIndex, activeLayerId, palette, colorMode, width, height, releaseTransformPreview]
+    [frames, activeFrameIndex, editableTransformLayerIds, palette, colorMode, width, height, releaseTransformPreview]
   );
 
   const gestureState = useRef({
@@ -1130,87 +1263,262 @@ export const Canvas: React.FC<CanvasProps> = ({
       return;
     }
 
-    if (tool === 'move' && selectionMask && selectionBoundingBox) {
-        const box = selectionBoundingBox;
-        
-        // Rotation Handle Check
-        const rotHandleX = box.x + box.w / 2;
-        const rotHandleY = box.y - 2;
-        if (Math.hypot(x - rotHandleX, y - rotHandleY) < 1.8) {
-            buildTransformPreview(selectionMask, box);
-            transformDragRef.current = {
-              mode: 'rotate',
-              moveStart: { x, y },
-              moveOffset: { x: 0, y: 0 },
-              rotationPivot: { x: box.x + box.w / 2, y: box.y + box.h / 2 },
-              rotationAngle: 0,
-              scaleHandle: -1,
-              initialBox: { ...box },
-              currentBox: { ...box },
-            };
-            setActiveTransformMode('rotate');
-            return;
-        }
+    // Interactive Move / Transform Tool (works with explicit selection OR active/selected layer content!)
+    if (tool === 'move') {
+      const box = transformTargetBox;
+      if (!box || box.w <= 0 || box.h <= 0) return;
 
-        // Scale Handle Check
-        const handles = [
-            {x: box.x, y: box.y}, // 0: TL
-            {x: box.x + box.w/2, y: box.y}, // 1: TC
-            {x: box.x + box.w, y: box.y}, // 2: TR
-            {x: box.x + box.w, y: box.y + box.h/2}, // 3: RC
-            {x: box.x + box.w, y: box.y + box.h}, // 4: BR
-            {x: box.x + box.w/2, y: box.y + box.h}, // 5: BC
-            {x: box.x, y: box.y + box.h}, // 6: BL
-            {x: box.x, y: box.y + box.h/2} // 7: LC
-        ];
+      const screen = getScreenCoords(clientX, clientY);
+      if (!screen) return;
+      const curPan = panRef.current;
+      const curZoom = zoomRef.current;
+      const isTouch = button === -1;
+      const floatX = (screen.sx - curPan.x) / curZoom;
+      const floatY = (screen.sy - curPan.y) / curZoom;
+      const activePivot = customPivotRef.current ?? { x: box.x + box.w / 2, y: box.y + box.h / 2 };
 
-        for (let i = 0; i < handles.length; i++) {
-            if (Math.hypot(x - handles[i].x, y - handles[i].y) < 1.5) {
-                buildTransformPreview(selectionMask, box);
-                transformDragRef.current = {
-                  mode: 'scale',
-                  moveStart: { x, y },
-                  moveOffset: { x: 0, y: 0 },
-                  rotationPivot: { x: box.x + box.w / 2, y: box.y + box.h / 2 },
-                  rotationAngle: 0,
-                  scaleHandle: i,
-                  initialBox: { ...box },
-                  currentBox: { ...box },
-                };
-                setActiveTransformMode('scale');
-                return;
-            }
-        }
-    }
+      const hit = hitTestTransformHandle(
+        screen.sx,
+        screen.sy,
+        box,
+        activePivot,
+        curPan.x,
+        curPan.y,
+        curZoom,
+        isTouch
+      );
 
-    if (tool === 'move' && selectionMask && selectionBoundingBox && x >= 0 && x < width && y >= 0 && y < height && selectionMask.has(getIndex(x, y, width))) {
-      const box = selectionBoundingBox;
-      buildTransformPreview(selectionMask, box);
+      const hasExplicitSelection = Boolean(selectionMask && selectionMask.size > 0);
+      const targetSelection =
+        hasExplicitSelection && selectionMask
+          ? selectionMask
+          : SelectionMask.fromRect(box.x, box.y, box.w, box.h, width, height);
+
+      if (hit === 'pivot') {
+        transformDragRef.current = {
+          mode: 'pivot',
+          hasExplicitSelection,
+          targetSelection,
+          startFloatX: floatX,
+          startFloatY: floatY,
+          moveStart: { x, y },
+          moveOffset: { x: 0, y: 0 },
+          constrainAxis: null,
+          duplicate: false,
+          rotationPivot: { ...activePivot },
+          startPointerAngle: 0,
+          rotationAngle: 0,
+          rotationDeg: 0,
+          rotationSnapped: false,
+          scaleHandle: null,
+          initialBox: { ...box },
+          currentBox: { ...box, flipX: false, flipY: false },
+          scaleAspectLocked: false,
+          scaleSymmetric: false,
+          lastClientX: clientX,
+          lastClientY: clientY,
+        };
+        transformHoverHandleRef.current = 'pivot';
+        setTransformHoverHandle('pivot');
+        setActiveTransformMode('pivot');
+        scheduleRenderUI();
+        return;
+      }
+
+      if (editableTransformLayerIds.length === 0) {
+        // Trigger locked-layer notification cleanly through handler
+        onMovePixels(hasExplicitSelection ? selectionMask : null, { x: 1, y: 0 });
+        return;
+      }
+
+      if (isRotateHandle(hit)) {
+        if (!buildTransformPreview(targetSelection, box)) return;
+        const startPointerAngle = Math.atan2(floatY - activePivot.y, floatX - activePivot.x);
+        transformDragRef.current = {
+          mode: 'rotate',
+          hasExplicitSelection,
+          targetSelection,
+          startFloatX: floatX,
+          startFloatY: floatY,
+          moveStart: { x, y },
+          moveOffset: { x: 0, y: 0 },
+          constrainAxis: null,
+          duplicate: false,
+          rotationPivot: { ...activePivot },
+          startPointerAngle,
+          rotationAngle: 0,
+          rotationDeg: 0,
+          rotationSnapped: modifiers.shift,
+          scaleHandle: null,
+          initialBox: { ...box },
+          currentBox: { ...box, flipX: false, flipY: false },
+          scaleAspectLocked: false,
+          scaleSymmetric: false,
+          lastClientX: clientX,
+          lastClientY: clientY,
+        };
+        transformHoverHandleRef.current = hit;
+        setTransformHoverHandle(hit);
+        setActiveTransformMode('rotate');
+        return;
+      }
+
+      if (isScaleHandle(hit)) {
+        if (!buildTransformPreview(targetSelection, box)) return;
+        transformDragRef.current = {
+          mode: 'scale',
+          hasExplicitSelection,
+          targetSelection,
+          startFloatX: floatX,
+          startFloatY: floatY,
+          moveStart: { x, y },
+          moveOffset: { x: 0, y: 0 },
+          constrainAxis: null,
+          duplicate: false,
+          rotationPivot: { ...activePivot },
+          startPointerAngle: 0,
+          rotationAngle: 0,
+          rotationDeg: 0,
+          rotationSnapped: false,
+          scaleHandle: hit,
+          initialBox: { ...box },
+          currentBox: { ...box, flipX: false, flipY: false },
+          scaleAspectLocked: modifiers.shift,
+          scaleSymmetric: modifiers.alt,
+          lastClientX: clientX,
+          lastClientY: clientY,
+        };
+        transformHoverHandleRef.current = hit;
+        setTransformHoverHandle(hit);
+        setActiveTransformMode('scale');
+        return;
+      }
+
+      // Move inside or anywhere on canvas (Photoshop/Aseprite Move tool behavior)
+      if (!buildTransformPreview(targetSelection, box)) return;
       transformDragRef.current = {
         mode: 'move',
+        hasExplicitSelection,
+        targetSelection,
+        startFloatX: floatX,
+        startFloatY: floatY,
         moveStart: { x, y },
         moveOffset: { x: 0, y: 0 },
-        rotationPivot: { x: box.x + box.w / 2, y: box.y + box.h / 2 },
+        constrainAxis: null,
+        duplicate: modifiers.alt,
+        rotationPivot: { ...activePivot },
+        startPointerAngle: 0,
         rotationAngle: 0,
-        scaleHandle: -1,
+        rotationDeg: 0,
+        rotationSnapped: false,
+        scaleHandle: null,
         initialBox: { ...box },
-        currentBox: { ...box },
+        currentBox: { ...box, flipX: false, flipY: false },
+        scaleAspectLocked: false,
+        scaleSymmetric: false,
+        lastClientX: clientX,
+        lastClientY: clientY,
       };
+      transformHoverHandleRef.current = 'move';
+      setTransformHoverHandle('move');
       setActiveTransformMode('move');
       return;
     }
 
     if (tool === 'poly-lasso-select') {
-      setPolyPoints(prev => [...prev, { x, y }]);
+      const screen = getScreenCoords(clientX, clientY);
+      if (polyPoints.length === 0) {
+        polyEffectiveModeRef.current = resolveSelectionBooleanMode(
+          selectionMode,
+          modifiers.shift,
+          modifiers.alt
+        );
+      } else if (polyPoints.length >= 3 && screen) {
+        const curPan = panRef.current;
+        const curZoom = zoomRef.current;
+        const firstScreenX = curPan.x + (polyPoints[0].x + 0.5) * curZoom;
+        const firstScreenY = curPan.y + (polyPoints[0].y + 0.5) * curZoom;
+        if (Math.hypot(screen.sx - firstScreenX, screen.sy - firstScreenY) <= 10) {
+          combineSelection(
+            getPolygonSelection(polyPoints, width, height),
+            polyEffectiveModeRef.current
+          );
+          setPolyPoints([]);
+          polyHoverCloseRef.current = false;
+          scheduleRenderUI();
+          return;
+        }
+      }
+      const nextPt =
+        modifiers.shift && polyPoints.length > 0
+          ? snapPolyPoint45(polyPoints[polyPoints.length - 1], { x, y })
+          : { x, y };
+      setPolyPoints((prev) => {
+        const last = prev[prev.length - 1];
+        if (last && last.x === nextPt.x && last.y === nextPt.y) return prev;
+        return [...prev, nextPt];
+      });
       return;
     }
 
     if (['rect-select', 'ellipse-select', 'lasso-select'].includes(tool)) {
-      setIsDrawing(true);
+      const screen = getScreenCoords(clientX, clientY);
+      const effectiveMode = resolveSelectionBooleanMode(
+        selectionMode,
+        modifiers.shift,
+        modifiers.alt
+      );
+      const clickedInsideSelection =
+        effectiveMode === 'replace' &&
+        selectionMask !== null &&
+        selectionMask.size > 0 &&
+        x >= 0 &&
+        x < width &&
+        y >= 0 &&
+        y < height &&
+        selectionMask.has(getIndex(x, y, width));
+
+      const kind: SelectionDragState['kind'] = clickedInsideSelection
+        ? 'move-outline'
+        : tool === 'rect-select'
+          ? 'rect'
+          : tool === 'ellipse-select'
+            ? 'ellipse'
+            : 'lasso';
+
       const pos = { x, y };
+      selectionDragRef.current = {
+        kind,
+        effectiveMode,
+        startPixel: pos,
+        currentPixel: pos,
+        startScreenX: screen?.sx ?? clientX,
+        startScreenY: screen?.sy ?? clientY,
+        movedBeyondClick: false,
+        shiftHeldAtDown: modifiers.shift,
+        altHeldAtDown: modifiers.alt,
+        shiftReleasedSinceDown: !modifiers.shift,
+        altReleasedSinceDown: !modifiers.alt,
+        square: false,
+        fromCenter: false,
+        spaceDragging: false,
+        spaceOffsetX: 0,
+        spaceOffsetY: 0,
+        spaceAnchorPixel: null,
+        outlineOffset: { x: 0, y: 0 },
+        outlineAxis: null,
+        lastClientX: clientX,
+        lastClientY: clientY,
+      };
+      setIsSelectionDragging(true);
+      setIsDrawing(true);
       setStartPos(pos);
-      callbacks.current.onDrawStart(pos, modifiers);
-      if (tool === 'lasso-select') setPolyPoints([pos]);
+      if (kind === 'lasso') {
+        setPolyPoints([pos]);
+      } else {
+        setPolyPoints([]);
+      }
+      scheduleRenderUI();
       return;
     }
 
@@ -1218,9 +1526,28 @@ export const Canvas: React.FC<CanvasProps> = ({
       if (x < 0 || x >= width || y < 0 || y >= height) return;
       const frame = frames[activeFrameIndex];
       if (frame) {
-        const layerData = resolveHydratedPixelGrid(frame.layerData[activeLayerId]) ?? undefined;
-        const newSel = getWandSelection(layerData, x, y, width, height, fillContiguous);
-        combineSelection(newSel);
+        const effectiveMode = resolveSelectionBooleanMode(
+          selectionMode,
+          modifiers.shift,
+          modifiers.alt
+        );
+        const sourcePixels = wandSampleAllLayers
+          ? getCompositePixelsForWand(
+              { width, height, frames, palette, layers, colorMode: colorMode as ColorMode },
+              activeFrameIndex
+            )
+          : (resolveHydratedPixelGrid(frame.layerData[activeLayerId]) ?? undefined);
+        const newSel = getWandSelection(
+          sourcePixels,
+          x,
+          y,
+          width,
+          height,
+          fillContiguous,
+          wandTolerance,
+          wandSampleAllLayers ? undefined : palette
+        );
+        combineSelection(newSel, effectiveMode);
       }
       return;
     }
@@ -1262,17 +1589,51 @@ export const Canvas: React.FC<CanvasProps> = ({
     };
   }, []);
 
+  const cancelActiveDrag = useCallback(() => {
+    if (transformDragRef.current) {
+      if (transformRafIdRef.current !== null) {
+        cancelAnimationFrame(transformRafIdRef.current);
+        transformRafIdRef.current = null;
+      }
+      transformDragRef.current = null;
+      releaseTransformPreview();
+      setActiveTransformMode(null);
+      presentArtViewportRef.current();
+      renderUIRef.current();
+      return true;
+    }
+    if (selectionDragRef.current) {
+      selectionDragRef.current = null;
+      setIsSelectionDragging(false);
+      setIsDrawing(false);
+      setStartPos(null);
+      setPolyPoints([]);
+      renderUIRef.current();
+      return true;
+    }
+    if (cropDragRef.current) {
+      const initial = cropDragRef.current.initialRect;
+      cropDragRef.current = null;
+      setIsCropDragging(false);
+      onCropRectChange?.(initial);
+      renderUIRef.current();
+      return true;
+    }
+    return false;
+  }, [releaseTransformPreview, onCropRectChange]);
+
   const handlePointerMove = (clientX: number, clientY: number, modifiers: Modifiers) => {
     updateCustomCursor(clientX, clientY);
     const coords = getPixelCoords(clientX, clientY);
     const activeDrag = transformDragRef.current;
-    
+    const activeSelDrag = selectionDragRef.current;
+
     // Update cursor ref and schedule UI overlay repaint without triggering a React re-render
     const lastReported = lastReportedCoordsRef.current;
     if (!lastReported || !coords || lastReported.x !== coords.x || lastReported.y !== coords.y) {
       lastReportedCoordsRef.current = coords;
       cursorPosRef.current = coords;
-      if (!activeDrag) {
+      if (!activeDrag && !activeSelDrag) {
         scheduleRenderUI();
       }
       if (onMousePosUpdate) onMousePosUpdate(coords);
@@ -1401,71 +1762,225 @@ export const Canvas: React.FC<CanvasProps> = ({
       return;
     }
 
-    // Zero-React-render transform drag (Move / Rotate / Scale) via ref + RAF viewport blit
+    // Zero-React-render transform drag (Move / Rotate / Scale / Pivot) via ref + RAF viewport blit
     if (activeDrag) {
-      if (activeDrag.mode === 'scale') {
-        const initBox = activeDrag.initialBox;
-        const newBox = { ...initBox };
-        const dx = x - activeDrag.moveStart.x;
-        const dy = y - activeDrag.moveStart.y;
-        const handle = activeDrag.scaleHandle;
+      const screen = getScreenCoords(clientX, clientY);
+      const curPan = panRef.current;
+      const curZoom = zoomRef.current;
+      const floatX = screen ? (screen.sx - curPan.x) / curZoom : x;
+      const floatY = screen ? (screen.sy - curPan.y) / curZoom : y;
+      activeDrag.lastClientX = clientX;
+      activeDrag.lastClientY = clientY;
 
-        switch (handle) {
-            case 0: // TL
-                newBox.x += dx; newBox.y += dy; newBox.w -= dx; newBox.h -= dy; break;
-            case 1: // TC
-                newBox.y += dy; newBox.h -= dy; break;
-            case 2: // TR
-                newBox.y += dy; newBox.w += dx; newBox.h -= dy; break;
-            case 3: // RC
-                newBox.w += dx; break;
-            case 4: // BR
-                newBox.w += dx; newBox.h += dy; break;
-            case 5: // BC
-                newBox.h += dy; break;
-            case 6: // BL
-                newBox.x += dx; newBox.w -= dx; newBox.h += dy; break;
-            case 7: // LC
-                newBox.x += dx; newBox.w -= dx; break;
-        }
-
+      if (activeDrag.mode === 'pivot') {
+        let nextPx = Math.round(floatX * 2) / 2;
+        let nextPy = Math.round(floatY * 2) / 2;
         if (modifiers.shift) {
-            const ratio = initBox.w / initBox.h;
-            if (handle === 3 || handle === 7) newBox.h = newBox.w / ratio;
-            else if (handle === 1 || handle === 5) newBox.w = newBox.h * ratio;
-            else {
-                const currentRatio = newBox.w / newBox.h;
-                if (currentRatio > ratio) newBox.w = newBox.h * ratio;
-                else newBox.h = newBox.w / ratio;
+          const b = activeDrag.initialBox;
+          const xs = [b.x, b.x + b.w / 2, b.x + b.w];
+          const ys = [b.y, b.y + b.h / 2, b.y + b.h];
+          let bestDist = Infinity;
+          for (const ax of xs) {
+            for (const ay of ys) {
+              const d = Math.hypot(floatX - ax, floatY - ay);
+              if (d < bestDist) {
+                bestDist = d;
+                nextPx = ax;
+                nextPy = ay;
+              }
             }
+          }
         }
-        
-        if (newBox.w < 1) newBox.w = 1;
-        if (newBox.h < 1) newBox.h = 1;
-        activeDrag.currentBox = newBox;
+        activeDrag.rotationPivot = { x: nextPx, y: nextPy };
+        customPivotRef.current = { x: nextPx, y: nextPy };
+        scheduleRenderUI();
+        return;
+      }
+
+      if (activeDrag.mode === 'scale' && activeDrag.scaleHandle) {
+        const dx = floatX - activeDrag.startFloatX;
+        const dy = floatY - activeDrag.startFloatY;
+        activeDrag.scaleAspectLocked = modifiers.shift;
+        activeDrag.scaleSymmetric = modifiers.alt;
+        activeDrag.currentBox = applyScaleDrag(
+          activeDrag.initialBox,
+          activeDrag.scaleHandle,
+          dx,
+          dy,
+          { lockAspect: modifiers.shift, symmetric: modifiers.alt }
+        );
         scheduleTransformRepaint();
         return;
       }
 
       if (activeDrag.mode === 'rotate') {
-        activeDrag.rotationAngle =
-          Math.atan2(y - activeDrag.rotationPivot.y, x - activeDrag.rotationPivot.x) + Math.PI / 2;
+        const { angleRad, angleDeg } = computeRotationAngle(
+          floatX,
+          floatY,
+          activeDrag.rotationPivot,
+          activeDrag.startPointerAngle,
+          modifiers.shift
+        );
+        activeDrag.rotationAngle = angleRad;
+        activeDrag.rotationDeg = angleDeg;
+        activeDrag.rotationSnapped = modifiers.shift;
         scheduleTransformRepaint();
         return;
       }
 
       if (activeDrag.mode === 'move') {
-        activeDrag.moveOffset = { x: x - activeDrag.moveStart.x, y: y - activeDrag.moveStart.y };
+        const constrained = constrainMoveDelta(
+          floatX - activeDrag.startFloatX,
+          floatY - activeDrag.startFloatY,
+          modifiers.shift
+        );
+        activeDrag.moveOffset = { x: constrained.dx, y: constrained.dy };
+        activeDrag.constrainAxis = constrained.axis;
+        activeDrag.duplicate = modifiers.alt;
+        if (altHoveringMove !== modifiers.alt) {
+          setAltHoveringMove(modifiers.alt);
+        }
         scheduleTransformRepaint();
         return;
       }
     }
 
+    // Active Selection Drag (Marquee / Lasso / Move Selection Outline)
+    if (activeSelDrag) {
+      const screen = getScreenCoords(clientX, clientY);
+      activeSelDrag.lastClientX = clientX;
+      activeSelDrag.lastClientY = clientY;
+      if (screen && !activeSelDrag.movedBeyondClick) {
+        if (Math.hypot(screen.sx - activeSelDrag.startScreenX, screen.sy - activeSelDrag.startScreenY) >= 3) {
+          activeSelDrag.movedBeyondClick = true;
+        }
+      }
+
+      if (activeSelDrag.kind === 'move-outline') {
+        const rawDx = x - activeSelDrag.startPixel.x;
+        const rawDy = y - activeSelDrag.startPixel.y;
+        const constrained = constrainMoveDelta(rawDx, rawDy, modifiers.shift);
+        activeSelDrag.outlineOffset = { x: constrained.dx, y: constrained.dy };
+        activeSelDrag.outlineAxis = constrained.axis;
+        activeSelDrag.currentPixel = { x, y };
+        scheduleRenderUI();
+        return;
+      }
+
+      if (activeSelDrag.kind === 'lasso') {
+        activeSelDrag.currentPixel = { x, y };
+        setPolyPoints((prev) => {
+          const last = prev[prev.length - 1];
+          if (last && last.x === x && last.y === y) return prev;
+          return [...prev, { x, y }];
+        });
+        scheduleRenderUI();
+        return;
+      }
+
+      // Rect / Ellipse Marquee with Photoshop-grade Shift/Alt/Space handling
+      if (!modifiers.shift) activeSelDrag.shiftReleasedSinceDown = true;
+      if (!modifiers.alt) activeSelDrag.altReleasedSinceDown = true;
+      activeSelDrag.square = modifiers.shift && activeSelDrag.shiftReleasedSinceDown;
+      activeSelDrag.fromCenter = modifiers.alt && activeSelDrag.altReleasedSinceDown;
+
+      if (activeSelDrag.spaceDragging) {
+        if (activeSelDrag.spaceAnchorPixel) {
+          activeSelDrag.spaceOffsetX += x - activeSelDrag.spaceAnchorPixel.x;
+          activeSelDrag.spaceOffsetY += y - activeSelDrag.spaceAnchorPixel.y;
+        }
+        activeSelDrag.spaceAnchorPixel = { x, y };
+      } else {
+        activeSelDrag.currentPixel = {
+          x: x - activeSelDrag.spaceOffsetX,
+          y: y - activeSelDrag.spaceOffsetY,
+        };
+      }
+      scheduleRenderUI();
+      return;
+    }
+
+    // Hover feedback for Move tool handles & Alt-duplicate cursor
+    if (tool === 'move') {
+      const screen = getScreenCoords(clientX, clientY);
+      const box = transformTargetBox;
+      if (screen && box) {
+        const activePivot = customPivotRef.current ?? { x: box.x + box.w / 2, y: box.y + box.h / 2 };
+        const nextHover = hitTestTransformHandle(
+          screen.sx,
+          screen.sy,
+          box,
+          activePivot,
+          panRef.current.x,
+          panRef.current.y,
+          zoomRef.current,
+          false
+        );
+        if (transformHoverHandleRef.current !== nextHover) {
+          transformHoverHandleRef.current = nextHover;
+          setTransformHoverHandle(nextHover);
+          scheduleRenderUI();
+        }
+      } else if (transformHoverHandleRef.current !== null) {
+        transformHoverHandleRef.current = null;
+        setTransformHoverHandle(null);
+      }
+      if (altHoveringMove !== modifiers.alt) {
+        setAltHoveringMove(modifiers.alt);
+      }
+      return;
+    } else if (transformHoverHandleRef.current !== null) {
+      transformHoverHandleRef.current = null;
+      setTransformHoverHandle(null);
+    }
+
+    // Hover feedback for Polygonal Lasso (45° Shift preview + snap-to-close ring)
+    if (tool === 'poly-lasso-select') {
+      polyShiftRef.current = modifiers.shift;
+      if (polyPoints.length >= 3) {
+        const screen = getScreenCoords(clientX, clientY);
+        const curPan = panRef.current;
+        const curZoom = zoomRef.current;
+        const firstScreenX = curPan.x + (polyPoints[0].x + 0.5) * curZoom;
+        const firstScreenY = curPan.y + (polyPoints[0].y + 0.5) * curZoom;
+        const nearFirst = screen
+          ? Math.hypot(screen.sx - firstScreenX, screen.sy - firstScreenY) <= 10
+          : false;
+        if (polyHoverCloseRef.current !== nearFirst) {
+          polyHoverCloseRef.current = nearFirst;
+          scheduleRenderUI();
+        }
+      } else if (polyHoverCloseRef.current) {
+        polyHoverCloseRef.current = false;
+      }
+      return;
+    }
+
+    // Hover feedback for dragging inside an existing selection outline in Replace mode
+    if (['rect-select', 'ellipse-select', 'lasso-select'].includes(tool)) {
+      const effectiveHoverMode = resolveSelectionBooleanMode(
+        selectionMode,
+        modifiers.shift,
+        modifiers.alt
+      );
+      const inside =
+        effectiveHoverMode === 'replace' &&
+        selectionMask !== null &&
+        selectionMask.size > 0 &&
+        x >= 0 &&
+        x < width &&
+        y >= 0 &&
+        y < height &&
+        selectionMask.has(getIndex(x, y, width));
+      if (selectionHoverMoveOutline !== inside) {
+        setSelectionHoverMoveOutline(inside);
+      }
+    } else if (selectionHoverMoveOutline) {
+      setSelectionHoverMoveOutline(false);
+    }
+
     if (isDrawing) {
-      if (tool === 'lasso-select') {
-        setPolyPoints(prev => [...prev, { x, y }]);
-      } else if (['rect-select', 'ellipse-select'].includes(tool)) {
-      } else if (['line', 'rect', 'filled-rect', 'ellipse', 'filled-ellipse'].includes(tool)) {
+      if (['line', 'rect', 'filled-rect', 'ellipse', 'filled-ellipse'].includes(tool)) {
         const cx = Math.max(0, Math.min(width - 1, x));
         const cy = Math.max(0, Math.min(height - 1, y));
         callbacks.current.onDraw(cx, cy, modifiers);
@@ -1497,20 +2012,30 @@ export const Canvas: React.FC<CanvasProps> = ({
     }
 
     const activeDrag = transformDragRef.current;
-    if (activeDrag && selectionMask) {
+    if (activeDrag) {
       if (transformRafIdRef.current !== null) {
         cancelAnimationFrame(transformRafIdRef.current);
         transformRafIdRef.current = null;
       }
       transformDragRef.current = null;
 
+      if (activeDrag.mode === 'pivot') {
+        setCustomPivot({ ...activeDrag.rotationPivot });
+        setActiveTransformMode(null);
+        scheduleRenderUI();
+        return;
+      }
+
+      const selArg = activeDrag.hasExplicitSelection ? activeDrag.targetSelection : null;
       if (activeDrag.mode === 'scale') {
-        onScalePixels(selectionMask, activeDrag.initialBox, activeDrag.currentBox);
+        onScalePixels(selArg, activeDrag.initialBox, activeDrag.currentBox);
       } else if (activeDrag.mode === 'rotate') {
-        onRotatePixels(selectionMask, activeDrag.rotationAngle, activeDrag.rotationPivot);
+        if (Math.abs(activeDrag.rotationAngle) >= 1e-4) {
+          onRotatePixels(selArg, activeDrag.rotationAngle, activeDrag.rotationPivot);
+        }
       } else if (activeDrag.mode === 'move') {
         if (activeDrag.moveOffset.x !== 0 || activeDrag.moveOffset.y !== 0) {
-          onMovePixels(selectionMask, activeDrag.moveOffset);
+          onMovePixels(selArg, activeDrag.moveOffset, { duplicate: activeDrag.duplicate });
         }
       }
       releaseTransformPreview();
@@ -1520,21 +2045,72 @@ export const Canvas: React.FC<CanvasProps> = ({
 
     if (tool === 'poly-lasso-select') return;
 
-    if (isDrawing) {
-      if (['rect-select', 'ellipse-select', 'lasso-select'].includes(tool) && startPos) {
-         const cp = cursorPosRef.current || startPos;
-         let newSel = SelectionMask.empty(width, height);
-         const clamp = (val: number, max: number) => Math.max(0, Math.min(max - 1, val));
-         const sx = clamp(startPos.x, width);
-         const sy = clamp(startPos.y, height);
-         const cx = clamp(cp.x, width);
-         const cy = clamp(cp.y, height);
+    const selDrag = selectionDragRef.current;
+    if (selDrag) {
+      selectionDragRef.current = null;
+      setIsSelectionDragging(false);
+      setIsDrawing(false);
+      setStartPos(null);
 
-         if (tool === 'rect-select') newSel = getRectSelection(sx, sy, cx, cy, width, height);
-         else if (tool === 'ellipse-select') newSel = getEllipseSelection(sx, sy, cx, cy, width, height);
-         else if (tool === 'lasso-select') newSel = getPolygonSelection(polyPoints.length > 0 ? polyPoints : [startPos], width, height);
-         combineSelection(newSel);
+      if (selDrag.kind === 'move-outline') {
+        if (!selDrag.movedBeyondClick) {
+          // Single-click inside selection in replace mode -> deselect cleanly
+          onSelectionUpdate(null);
+        } else if (
+          selectionMask &&
+          (selDrag.outlineOffset.x !== 0 || selDrag.outlineOffset.y !== 0)
+        ) {
+          const moved = selectionMask.translate(selDrag.outlineOffset.x, selDrag.outlineOffset.y);
+          onSelectionUpdate(moved.size > 0 ? moved : null);
+        }
+        setPolyPoints([]);
+        scheduleRenderUI();
+        return;
       }
+
+      if (selDrag.kind === 'rect' || selDrag.kind === 'ellipse') {
+        // Single click without drag in replace mode -> deselect cleanly instead of selecting 1x1 speck
+        if (!selDrag.movedBeyondClick && selDrag.effectiveMode === 'replace') {
+          onSelectionUpdate(null);
+          setPolyPoints([]);
+          scheduleRenderUI();
+          return;
+        }
+        const rect = computeMarqueeRect(selDrag.startPixel, selDrag.currentPixel, {
+          square: selDrag.square,
+          fromCenter: selDrag.fromCenter,
+          width,
+          height,
+          offsetX: selDrag.spaceOffsetX,
+          offsetY: selDrag.spaceOffsetY,
+        });
+        if (rect) {
+          const newSel =
+            selDrag.kind === 'rect'
+              ? getRectSelection(rect.x0, rect.y0, rect.x1, rect.y1, width, height)
+              : getEllipseSelection(rect.x0, rect.y0, rect.x1, rect.y1, width, height);
+          combineSelection(newSel, selDrag.effectiveMode);
+        } else if (selDrag.effectiveMode === 'replace') {
+          onSelectionUpdate(null);
+        }
+        setPolyPoints([]);
+        scheduleRenderUI();
+        return;
+      }
+
+      if (selDrag.kind === 'lasso') {
+        if (!selDrag.movedBeyondClick && selDrag.effectiveMode === 'replace') {
+          onSelectionUpdate(null);
+        } else if (polyPoints.length >= 3) {
+          combineSelection(getPolygonSelection(polyPoints, width, height), selDrag.effectiveMode);
+        }
+        setPolyPoints([]);
+        scheduleRenderUI();
+        return;
+      }
+    }
+
+    if (isDrawing) {
       setIsDrawing(false);
       setStartPos(null);
       setPolyPoints([]);
@@ -1542,10 +2118,11 @@ export const Canvas: React.FC<CanvasProps> = ({
     }
   };
 
-  const combineSelection = (newSelection: SelectionMask) => {
+  const combineSelection = (newSelection: SelectionMask, modeOverride?: SelectionMode) => {
+    const mode = modeOverride ?? selectionMode;
     let finalSel: SelectionMask;
     const current = selectionMask;
-    switch (selectionMode) {
+    switch (mode) {
       case 'replace':
         finalSel = newSelection;
         break;
@@ -1562,14 +2139,31 @@ export const Canvas: React.FC<CanvasProps> = ({
     onSelectionUpdate(finalSel.size > 0 ? finalSel : null);
   };
 
-  const pointerHandlersRef = useRef({ handlePointerDown, handlePointerMove, handlePointerUp, isDrawing });
+  const pointerHandlersRef = useRef({
+    handlePointerDown,
+    handlePointerMove,
+    handlePointerUp,
+    cancelActiveDrag,
+    combineSelection,
+    isDrawing,
+  });
   useLayoutEffect(() => {
-    pointerHandlersRef.current = { handlePointerDown, handlePointerMove, handlePointerUp, isDrawing };
+    pointerHandlersRef.current = {
+      handlePointerDown,
+      handlePointerMove,
+      handlePointerUp,
+      cancelActiveDrag,
+      combineSelection,
+      isDrawing,
+    };
   });
 
-  // Allow dragging crop handles smoothly even if pointer leaves the canvas container
+  // Window-level capture during Crop, Transform, or Selection drags so dragging past the
+  // canvas viewport edge never prematurely commits, and Escape / Space / Alt / Shift work live.
+  const isModalDragActive = isCropDragging || activeTransformMode !== null || isSelectionDragging;
   useEffect(() => {
-    if (!isCropDragging) return;
+    if (!isModalDragActive) return;
+
     const onWinMove = (e: MouseEvent) => {
       pointerHandlersRef.current.handlePointerMove(e.clientX, e.clientY, {
         shift: e.shiftKey,
@@ -1581,13 +2175,158 @@ export const Canvas: React.FC<CanvasProps> = ({
     const onWinUp = () => {
       pointerHandlersRef.current.handlePointerUp();
     };
+    const onWinKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        pointerHandlersRef.current.cancelActiveDrag();
+        return;
+      }
+      // Live Space-drag to reposition marquee while drawing
+      if (e.code === 'Space' && selectionDragRef.current) {
+        const sDrag = selectionDragRef.current;
+        if (sDrag.kind === 'rect' || sDrag.kind === 'ellipse') {
+          e.preventDefault();
+          if (!sDrag.spaceDragging) {
+            sDrag.spaceDragging = true;
+            const curCoords = getPixelCoords(sDrag.lastClientX, sDrag.lastClientY);
+            sDrag.spaceAnchorPixel = curCoords ?? {
+              x: sDrag.currentPixel.x + sDrag.spaceOffsetX,
+              y: sDrag.currentPixel.y + sDrag.spaceOffsetY,
+            };
+            scheduleRenderUI();
+          }
+        }
+        return;
+      }
+      // Live Shift / Alt toggle without needing mouse movement
+      if (e.key === 'Shift' || e.key === 'Alt') {
+        const tDrag = transformDragRef.current;
+        const sDrag = selectionDragRef.current;
+        if (tDrag) {
+          pointerHandlersRef.current.handlePointerMove(tDrag.lastClientX, tDrag.lastClientY, {
+            shift: e.shiftKey,
+            ctrl: e.ctrlKey,
+            alt: e.altKey,
+            meta: e.metaKey,
+          });
+        } else if (sDrag) {
+          pointerHandlersRef.current.handlePointerMove(sDrag.lastClientX, sDrag.lastClientY, {
+            shift: e.shiftKey,
+            ctrl: e.ctrlKey,
+            alt: e.altKey,
+            meta: e.metaKey,
+          });
+        }
+      }
+    };
+    const onWinKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space' && selectionDragRef.current?.spaceDragging) {
+        selectionDragRef.current.spaceDragging = false;
+        selectionDragRef.current.spaceAnchorPixel = null;
+        scheduleRenderUI();
+        return;
+      }
+      if (e.key === 'Shift' || e.key === 'Alt') {
+        const tDrag = transformDragRef.current;
+        const sDrag = selectionDragRef.current;
+        if (tDrag) {
+          pointerHandlersRef.current.handlePointerMove(tDrag.lastClientX, tDrag.lastClientY, {
+            shift: e.shiftKey,
+            ctrl: e.ctrlKey,
+            alt: e.altKey,
+            meta: e.metaKey,
+          });
+        } else if (sDrag) {
+          pointerHandlersRef.current.handlePointerMove(sDrag.lastClientX, sDrag.lastClientY, {
+            shift: e.shiftKey,
+            ctrl: e.ctrlKey,
+            alt: e.altKey,
+            meta: e.metaKey,
+          });
+        }
+      }
+    };
+
     window.addEventListener('mousemove', onWinMove);
     window.addEventListener('mouseup', onWinUp);
+    window.addEventListener('keydown', onWinKeyDown, true);
+    window.addEventListener('keyup', onWinKeyUp, true);
     return () => {
       window.removeEventListener('mousemove', onWinMove);
       window.removeEventListener('mouseup', onWinUp);
+      window.removeEventListener('keydown', onWinKeyDown, true);
+      window.removeEventListener('keyup', onWinKeyUp, true);
     };
-  }, [isCropDragging]);
+  }, [isModalDragActive, getPixelCoords, scheduleRenderUI]);
+
+  // Keyboard ergonomics for in-progress Polygonal Lasso (Backspace = undo point, Enter = close, Escape = cancel)
+  useEffect(() => {
+    if (tool !== 'poly-lasso-select' || polyPoints.length === 0) return;
+    const onPolyKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Backspace' || e.key === 'Delete') {
+        e.preventDefault();
+        e.stopPropagation();
+        setPolyPoints((prev) => prev.slice(0, -1));
+        scheduleRenderUI();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setPolyPoints([]);
+        polyHoverCloseRef.current = false;
+        scheduleRenderUI();
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (polyPoints.length >= 3) {
+          pointerHandlersRef.current.combineSelection(
+            getPolygonSelection(polyPoints, width, height),
+            polyEffectiveModeRef.current
+          );
+        }
+        setPolyPoints([]);
+        polyHoverCloseRef.current = false;
+        scheduleRenderUI();
+      } else if (e.key === 'Shift') {
+        polyShiftRef.current = true;
+        scheduleRenderUI();
+      }
+    };
+    const onPolyKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Shift') {
+        polyShiftRef.current = false;
+        scheduleRenderUI();
+      }
+    };
+    window.addEventListener('keydown', onPolyKeyDown, true);
+    window.addEventListener('keyup', onPolyKeyUp, true);
+    return () => {
+      window.removeEventListener('keydown', onPolyKeyDown, true);
+      window.removeEventListener('keyup', onPolyKeyUp, true);
+    };
+  }, [tool, polyPoints, width, height, scheduleRenderUI]);
+
+  // Track Alt key while Move tool is hovered so cursor switches between move/copy live
+  useEffect(() => {
+    if (tool !== 'move') {
+      if (altHoveringMove) setAltHoveringMove(false);
+      return;
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Alt') {
+        setAltHoveringMove(e.altKey);
+      }
+    };
+    const onBlur = () => setAltHoveringMove(false);
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('keyup', onKey);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keyup', onKey);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [tool, altHoveringMove]);
 
   const handleWheel = useCallback((e: WheelEvent) => {
     e.preventDefault();
@@ -1914,19 +2653,29 @@ export const Canvas: React.FC<CanvasProps> = ({
 
     const drawTransformFloat = (
       targetCtx: CanvasRenderingContext2D,
-      preview: TransformPreviewCache,
+      floatCanvas: HTMLCanvasElement,
+      box: { x: number; y: number; w: number; h: number },
       dragState: TransformDragState,
       offsetX: number,
       offsetY: number
     ) => {
       if (dragState.mode === 'scale') {
-        targetCtx.drawImage(
-          preview.floatCanvas,
-          offsetX + dragState.currentBox.x * curZoom,
-          offsetY + dragState.currentBox.y * curZoom,
-          dragState.currentBox.w * curZoom,
-          dragState.currentBox.h * curZoom
-        );
+        const dx = offsetX + dragState.currentBox.x * curZoom;
+        const dy = offsetY + dragState.currentBox.y * curZoom;
+        const dw = dragState.currentBox.w * curZoom;
+        const dh = dragState.currentBox.h * curZoom;
+        if (dragState.currentBox.flipX || dragState.currentBox.flipY) {
+          targetCtx.save();
+          targetCtx.translate(dx + dw / 2, dy + dh / 2);
+          targetCtx.scale(
+            dragState.currentBox.flipX ? -1 : 1,
+            dragState.currentBox.flipY ? -1 : 1
+          );
+          targetCtx.drawImage(floatCanvas, -dw / 2, -dh / 2, dw, dh);
+          targetCtx.restore();
+        } else {
+          targetCtx.drawImage(floatCanvas, dx, dy, dw, dh);
+        }
       } else if (dragState.mode === 'rotate') {
         targetCtx.save();
         targetCtx.translate(
@@ -1935,20 +2684,37 @@ export const Canvas: React.FC<CanvasProps> = ({
         );
         targetCtx.rotate(dragState.rotationAngle);
         targetCtx.drawImage(
-          preview.floatCanvas,
-          (preview.box.x - dragState.rotationPivot.x) * curZoom,
-          (preview.box.y - dragState.rotationPivot.y) * curZoom,
-          preview.box.w * curZoom,
-          preview.box.h * curZoom
+          floatCanvas,
+          (box.x - dragState.rotationPivot.x) * curZoom,
+          (box.y - dragState.rotationPivot.y) * curZoom,
+          box.w * curZoom,
+          box.h * curZoom
         );
         targetCtx.restore();
-      } else {
+      } else if (dragState.mode === 'pivot') {
         targetCtx.drawImage(
-          preview.floatCanvas,
-          offsetX + (preview.box.x + dragState.moveOffset.x) * curZoom,
-          offsetY + (preview.box.y + dragState.moveOffset.y) * curZoom,
-          preview.box.w * curZoom,
-          preview.box.h * curZoom
+          floatCanvas,
+          offsetX + box.x * curZoom,
+          offsetY + box.y * curZoom,
+          box.w * curZoom,
+          box.h * curZoom
+        );
+      } else {
+        if (dragState.duplicate) {
+          targetCtx.drawImage(
+            floatCanvas,
+            offsetX + box.x * curZoom,
+            offsetY + box.y * curZoom,
+            box.w * curZoom,
+            box.h * curZoom
+          );
+        }
+        targetCtx.drawImage(
+          floatCanvas,
+          offsetX + (box.x + dragState.moveOffset.x) * curZoom,
+          offsetY + (box.y + dragState.moveOffset.y) * curZoom,
+          box.w * curZoom,
+          box.h * curZoom
         );
       }
     };
@@ -1957,7 +2723,7 @@ export const Canvas: React.FC<CanvasProps> = ({
     ctx.imageSmoothingEnabled = curZoom < 1;
 
     // Viewport-direct multi-layer composite path:
-    // Used during live multi-layer opacity drags OR transform drags under upper layers / blend modes.
+    // Used during live multi-layer opacity drags OR transform drags under upper layers / blend modes / multi-layer selections.
     // Composites ONLY the visible viewport pixels directly to artCanvasRef (zero 4K offscreen/mipmap churn!).
     const useViewportMultiLayer =
       liveOpacityViewportModeRef.current ||
@@ -2009,11 +2775,12 @@ export const Canvas: React.FC<CanvasProps> = ({
           if (effOpacity <= 0) continue;
 
           const compositeOp = getCompositeOp(layer.blendMode);
-          if (tp && drag && layer.id === tp.layerId) {
+          const tpEntry = tp && drag ? tp.layers.get(layer.id) : undefined;
+          if (tp && drag && tpEntry) {
             ctx.globalCompositeOperation = compositeOp;
             ctx.globalAlpha = tileAlpha * (effOpacity / 100);
-            ctx.drawImage(tp.bgCanvas, sx0, sy0, sw, sh, dx, dy, dw, dh);
-            drawTransformFloat(ctx, tp, drag, offsetX, offsetY);
+            ctx.drawImage(tpEntry.bgCanvas, sx0, sy0, sw, sh, dx, dy, dw, dh);
+            drawTransformFloat(ctx, tpEntry.floatCanvas, tp.box, drag, offsetX, offsetY);
             continue;
           }
 
@@ -2064,7 +2831,14 @@ export const Canvas: React.FC<CanvasProps> = ({
     const srcScaleY = mipLevel ? mipLevel.height / h : 1;
     const maxSrcW = mipLevel ? mipLevel.width : w;
     const maxSrcH = mipLevel ? mipLevel.height : h;
-    const overlayTransform = tp !== null && drag !== null && tp.overlayOnPresentSource && tp.effOpacity > 0;
+    const singleTransformEntry =
+      tp && tp.singleLayerId ? tp.layers.get(tp.singleLayerId) ?? null : null;
+    const overlayTransform =
+      tp !== null &&
+      drag !== null &&
+      tp.overlayOnPresentSource &&
+      tp.effOpacity > 0 &&
+      singleTransformEntry !== null;
 
     const drawClippedInstance = (offsetX: number, offsetY: number, alpha: number) => {
       const sx0 = Math.max(0, Math.floor(-offsetX / curZoom));
@@ -2089,13 +2863,13 @@ export const Canvas: React.FC<CanvasProps> = ({
       ctx.globalAlpha = alpha * baseAlpha;
       ctx.drawImage(drawSource, msx, msy, msw, msh, dx, dy, dw, dh);
 
-      if (overlayTransform && tp && drag) {
+      if (overlayTransform && tp && drag && singleTransformEntry) {
         ctx.save();
         ctx.beginPath();
         ctx.rect(offsetX, offsetY, w * curZoom, h * curZoom);
         ctx.clip();
         ctx.globalAlpha = alpha * (tp.effOpacity / 100);
-        drawTransformFloat(ctx, tp, drag, offsetX, offsetY);
+        drawTransformFloat(ctx, singleTransformEntry.floatCanvas, tp.box, drag, offsetX, offsetY);
         ctx.restore();
       }
     };
@@ -2178,7 +2952,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         activeLive.frameIndex === activeFrameIndex &&
         activeLive.layerId === layer.id;
       const layerPixels = useLive ? activeLive.pixels : currentArtFrame.layerData[layer.id];
-      if (!layerPixels && !(tp && layer.id === tp.layerId)) continue;
+      if (!layerPixels && !(tp && tp.layers.has(layer.id))) continue;
       visibleDrawables.push({ layer, effOpacity, pixels: layerPixels });
     }
 
@@ -2328,9 +3102,11 @@ export const Canvas: React.FC<CanvasProps> = ({
     ) {
       const { layer, effOpacity, pixels: layerPixels } = visibleDrawables[0];
 
-      // Single-layer transform fast path: present tp.bgCanvas directly (zero offscreen allocation!)
-      // and overlay tp.floatCanvas at 60 FPS inside presentArtViewport.
-      if (tp && layer.id === tp.layerId) {
+      // Single-layer transform fast path: present tpSingleEntry.bgCanvas directly (zero offscreen allocation!)
+      // and overlay tpSingleEntry.floatCanvas at 60 FPS inside presentArtViewport.
+      const tpSingleEntry =
+        tp && tp.singleLayerId === layer.id ? tp.layers.get(layer.id) ?? null : null;
+      if (tp && tpSingleEntry) {
         tp.overlayOnPresentSource = true;
         tp.effOpacity = effOpacity;
         if (isLargeCanvas && offscreenCanvasRef.current) {
@@ -2340,10 +3116,10 @@ export const Canvas: React.FC<CanvasProps> = ({
         lastCompositeMetaRef.current = null;
         directLayerIdRef.current = null;
         const prevSource = presentSourceRef.current;
-        presentSourceRef.current = tp.bgCanvas;
+        presentSourceRef.current = tpSingleEntry.bgCanvas;
         presentSourceAlphaRef.current = effOpacity / 100;
-        if (prevSource !== tp.bgCanvas) {
-          invalidateMipmaps(tp.bgCanvas, width, height);
+        if (prevSource !== tpSingleEntry.bgCanvas) {
+          invalidateMipmaps(tpSingleEntry.bgCanvas, width, height);
         }
         presentArtViewport();
         return;
@@ -2550,7 +3326,7 @@ export const Canvas: React.FC<CanvasProps> = ({
     for (let i = 0; i < visibleDrawables.length; i++) {
       const item = visibleDrawables[i];
       layerSig += `${item.layer.id}:${item.effOpacity}:${item.layer.blendMode}|`;
-      if (tp && item.layer.id === tp.layerId) {
+      if (tp && tp.layers.has(item.layer.id)) {
         syncedDrawables.push({
           layer: item.layer,
           effOpacity: item.effOpacity,
@@ -2648,12 +3424,16 @@ export const Canvas: React.FC<CanvasProps> = ({
       invalidateMipmaps(offscreen, width, height, { x: rx, y: ry, w: rw, h: rh });
     } else if (tp) {
       // Transform-active multi-layer setup (runs ONCE on pointerdown, never during drag!).
-      // If active transform layer is top-most with normal blendMode, composite static base ONCE
-      // into offscreenCanvasRef + mipmaps and overlay tp.floatCanvas at 60 FPS in presentArtViewport.
-      // Otherwise, presentArtViewport composites visible viewport slice directly from synced layer caches.
-      const transformIdx = syncedDrawables.findIndex((d) => d.isTransform);
+      // If transforming a single top-most layer with normal blendMode, composite static base ONCE
+      // into offscreenCanvasRef + mipmaps and overlay its floatCanvas at 60 FPS in presentArtViewport.
+      // Otherwise (multi-layer or non-top/blendMode), presentArtViewport composites visible viewport slice directly.
+      const singleEntry =
+        tp.layers.size === 1 && tp.singleLayerId ? tp.layers.get(tp.singleLayerId) ?? null : null;
+      const transformIdx =
+        singleEntry !== null ? syncedDrawables.findIndex((d) => d.isTransform) : -1;
       const transformDrawable = transformIdx >= 0 ? syncedDrawables[transformIdx] : null;
       const canOverlayOnOffscreen =
+        singleEntry !== null &&
         transformDrawable !== null &&
         transformIdx === syncedDrawables.length - 1 &&
         transformDrawable.layer.blendMode === 'normal';
@@ -2661,7 +3441,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       tp.overlayOnPresentSource = canOverlayOnOffscreen;
       tp.effOpacity = transformDrawable ? transformDrawable.effOpacity : 0;
 
-      if (canOverlayOnOffscreen) {
+      if (canOverlayOnOffscreen && singleEntry) {
         offCtx.globalCompositeOperation = 'source-over';
         offCtx.globalAlpha = 1;
         offCtx.clearRect(0, 0, width, height);
@@ -2678,7 +3458,7 @@ export const Canvas: React.FC<CanvasProps> = ({
           if (d.isTransform) {
             offCtx.globalAlpha = d.effOpacity / 100;
             offCtx.globalCompositeOperation = compositeOp;
-            offCtx.drawImage(tp.bgCanvas, 0, 0);
+            offCtx.drawImage(singleEntry.bgCanvas, 0, 0);
             offCtx.globalAlpha = 1;
             offCtx.globalCompositeOperation = 'source-over';
             continue;
@@ -3184,228 +3964,559 @@ export const Canvas: React.FC<CanvasProps> = ({
         ctx.restore();
     }
 
+    // Shared translucent HUD pill renderer (consistent with Crop readout)
+    const vwUi = containerSize.width || canvas.width / dpr;
+    const vhUi = containerSize.height || canvas.height / dpr;
+    const drawHudPill = (label: string, anchorX: number, anchorY: number, fallbackBelowY?: number) => {
+      ctx.save();
+      ctx.font = '600 11px "JetBrains Mono", ui-monospace, monospace';
+      const textMetrics = ctx.measureText(label);
+      const pillPadX = 8;
+      const pillW = Math.ceil(textMetrics.width + pillPadX * 2);
+      const pillH = 22;
+
+      let pillX = anchorX - pillW / 2;
+      let pillY = anchorY - pillH - 10;
+      if (pillY < 10) {
+        pillY = fallbackBelowY !== undefined ? fallbackBelowY + 10 : anchorY + 14;
+        if (pillY + pillH > vhUi - 16) {
+          pillY = Math.max(10, vhUi - pillH - 16);
+        }
+      }
+      pillX = Math.max(10, Math.min(vwUi - pillW - 10, pillX));
+
+      ctx.fillStyle = 'rgba(20, 20, 23, 0.92)';
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.roundRect(pillX, pillY, pillW, pillH, 5);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#f4f4f5';
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'center';
+      ctx.fillText(label, pillX + pillW / 2, pillY + pillH / 2 + 0.5);
+      ctx.restore();
+    };
+
+    const formatSigned = (n: number) => (n >= 0 ? `+${n}` : `${n}`);
+    const modeBadgeText = (mode: SelectionMode) =>
+      mode === 'add' ? ' · + Add' : mode === 'subtract' ? ' · − Sub' : mode === 'intersect' ? ' · ∩ Int' : '';
+
     // 3. Draw Selection (Marching Ants with cached Path2D & sub-pixel decimation for 4K selections)
     const drag = transformDragRef.current;
+    const selDrag = selectionDragRef.current;
     const dragIsScaling = drag?.mode === 'scale';
     const dragIsRotating = drag?.mode === 'rotate';
     const dragIsMoving = drag?.mode === 'move';
+    const dragIsPivot = drag?.mode === 'pivot';
     const dragCurrentBox = dragIsScaling ? drag.currentBox : null;
     const dragRotationPivot = dragIsRotating ? drag.rotationPivot : null;
     const dragRotationAngle = dragIsRotating ? drag.rotationAngle : 0;
     const dragMoveOffset = dragIsMoving ? drag.moveOffset : null;
+    const outlineMoveOffset = selDrag?.kind === 'move-outline' ? selDrag.outlineOffset : null;
 
     if (selectionMask && selectionMask.size > 0) {
       ctx.save();
       ctx.translate(px, py);
-      
+
       if (dragIsScaling && dragCurrentBox) {
-          ctx.beginPath();
-          ctx.rect(dragCurrentBox.x * z, dragCurrentBox.y * z, dragCurrentBox.w * z, dragCurrentBox.h * z);
-          ctx.lineWidth = 1;
-          ctx.setLineDash([]); ctx.strokeStyle = '#000000'; ctx.stroke();
-          ctx.setLineDash([4, 4]); ctx.lineDashOffset = -dashOffset; ctx.strokeStyle = '#ffffff'; ctx.stroke();
+        ctx.beginPath();
+        ctx.rect(dragCurrentBox.x * z, dragCurrentBox.y * z, dragCurrentBox.w * z, dragCurrentBox.h * z);
+        ctx.lineWidth = 1;
+        ctx.setLineDash([]);
+        ctx.strokeStyle = '#000000';
+        ctx.stroke();
+        ctx.setLineDash([4, 4]);
+        ctx.lineDashOffset = -dashOffset;
+        ctx.strokeStyle = '#ffffff';
+        ctx.stroke();
       } else {
-          if (dragIsRotating && dragRotationPivot) {
-            const rpx = dragRotationPivot.x * z; const rpy = dragRotationPivot.y * z;
-            ctx.translate(rpx, rpy); ctx.rotate(dragRotationAngle); ctx.translate(-rpx, -rpy);
-          }
-          
-          const ox = dragMoveOffset ? dragMoveOffset.x : 0;
-          const oy = dragMoveOffset ? dragMoveOffset.y : 0;
-          
-          if (selectionBorderSegments && selectionBorderSegments.length > 0) {
-            const cWidth = containerSize.width || canvas.width / dpr;
-            const cHeight = containerSize.height || canvas.height / dpr;
-            const reqMinX = (-px) / z - ox - 2;
-            const reqMaxX = (cWidth - px) / z - ox + 2;
-            const reqMinY = (-py) / z - oy - 2;
-            const reqMaxY = (cHeight - py) / z - oy + 2;
+        if (dragIsRotating && dragRotationPivot) {
+          const rpx = dragRotationPivot.x * z;
+          const rpy = dragRotationPivot.y * z;
+          ctx.translate(rpx, rpy);
+          ctx.rotate(dragRotationAngle);
+          ctx.translate(-rpx, -rpy);
+        }
 
-            let cachedPath = selectionPathCacheRef.current;
-            const pathCacheHit =
-              cachedPath !== null &&
-              cachedPath.segments === selectionBorderSegments &&
-              cachedPath.zoom === z &&
-              cachedPath.isRotated === dragIsRotating &&
-              (dragIsRotating ||
-                cachedPath.coversAll ||
-                (reqMinX >= cachedPath.visMinX &&
-                  reqMaxX <= cachedPath.visMaxX &&
-                  reqMinY >= cachedPath.visMinY &&
-                  reqMaxY <= cachedPath.visMaxY));
+        const ox = dragMoveOffset ? dragMoveOffset.x : outlineMoveOffset ? outlineMoveOffset.x : 0;
+        const oy = dragMoveOffset ? dragMoveOffset.y : outlineMoveOffset ? outlineMoveOffset.y : 0;
 
-            if (!pathCacheHit) {
-              const path = new Path2D();
-              const segCount = selectionBorderSegments.length;
-              const padX = (cWidth / Math.max(z, 0.05)) * 0.25;
-              const padY = (cHeight / Math.max(z, 0.05)) * 0.25;
-              const padMinX = reqMinX - padX;
-              const padMaxX = reqMaxX + padX;
-              const padMinY = reqMinY - padY;
-              const padMaxY = reqMaxY + padY;
+        if (selectionBorderSegments && selectionBorderSegments.length > 0) {
+          const cWidth = vwUi;
+          const cHeight = vhUi;
+          const reqMinX = (-px) / z - ox - 2;
+          const reqMaxX = (cWidth - px) / z - ox + 2;
+          const reqMinY = (-py) / z - oy - 2;
+          const reqMaxY = (cHeight - py) / z - oy + 2;
 
-              const coversAll = dragIsRotating || segCount <= 20_000;
-              const shouldCull = !coversAll;
-              // For huge zoomed-out 4K magic-wand selections, deduplicate sub-pixel segments
-              // into 2x2 screen-pixel cells so Path2D stroking stays <1ms at 25 FPS.
-              const useScreenDecimation = segCount > 8_000 && z < 1;
+          let cachedPath = selectionPathCacheRef.current;
+          const pathCacheHit =
+            cachedPath !== null &&
+            cachedPath.segments === selectionBorderSegments &&
+            cachedPath.zoom === z &&
+            cachedPath.isRotated === dragIsRotating &&
+            (dragIsRotating ||
+              cachedPath.coversAll ||
+              (reqMinX >= cachedPath.visMinX &&
+                reqMaxX <= cachedPath.visMaxX &&
+                reqMinY >= cachedPath.visMinY &&
+                reqMaxY <= cachedPath.visMaxY));
 
-              let decGrid: Uint32Array | null = null;
-              let decOriginX = 0;
-              let decOriginY = 0;
-              let decGridW = 0;
-              let decGridH = 0;
-              let decCellPx = 2;
+          if (!pathCacheHit) {
+            const path = new Path2D();
+            const segCount = selectionBorderSegments.length;
+            const padX = (cWidth / Math.max(z, 0.05)) * 0.25;
+            const padY = (cHeight / Math.max(z, 0.05)) * 0.25;
+            const padMinX = reqMinX - padX;
+            const padMaxX = reqMaxX + padX;
+            const padMinY = reqMinY - padY;
+            const padMaxY = reqMaxY + padY;
 
-              if (useScreenDecimation) {
-                const spanMinX = shouldCull ? Math.max(0, padMinX) : 0;
-                const spanMaxX = shouldCull ? Math.min(width, padMaxX) : width;
-                const spanMinY = shouldCull ? Math.max(0, padMinY) : 0;
-                const spanMaxY = shouldCull ? Math.min(height, padMaxY) : height;
+            const coversAll = dragIsRotating || segCount <= 20_000;
+            const shouldCull = !coversAll;
+            const useScreenDecimation = segCount > 8_000 && z < 1;
+
+            let decGrid: Uint32Array | null = null;
+            let decOriginX = 0;
+            let decOriginY = 0;
+            let decGridW = 0;
+            let decGridH = 0;
+            let decCellPx = 2;
+
+            if (useScreenDecimation) {
+              const spanMinX = shouldCull ? Math.max(0, padMinX) : 0;
+              const spanMaxX = shouldCull ? Math.min(width, padMaxX) : width;
+              const spanMinY = shouldCull ? Math.max(0, padMinY) : 0;
+              const spanMaxY = shouldCull ? Math.min(height, padMaxY) : height;
+              decOriginX = Math.floor((spanMinX * z) / decCellPx);
+              decOriginY = Math.floor((spanMinY * z) / decCellPx);
+              decGridW = Math.max(1, Math.ceil(((spanMaxX - spanMinX) * z) / decCellPx) + 2);
+              decGridH = Math.max(1, Math.ceil(((spanMaxY - spanMinY) * z) / decCellPx) + 2);
+              if (decGridW * decGridH > 2_000_000) {
+                decCellPx = 4;
                 decOriginX = Math.floor((spanMinX * z) / decCellPx);
                 decOriginY = Math.floor((spanMinY * z) / decCellPx);
                 decGridW = Math.max(1, Math.ceil(((spanMaxX - spanMinX) * z) / decCellPx) + 2);
                 decGridH = Math.max(1, Math.ceil(((spanMaxY - spanMinY) * z) / decCellPx) + 2);
-                if (decGridW * decGridH > 2_000_000) {
-                  decCellPx = 4;
-                  decOriginX = Math.floor((spanMinX * z) / decCellPx);
-                  decOriginY = Math.floor((spanMinY * z) / decCellPx);
-                  decGridW = Math.max(1, Math.ceil(((spanMaxX - spanMinX) * z) / decCellPx) + 2);
-                  decGridH = Math.max(1, Math.ceil(((spanMaxY - spanMinY) * z) / decCellPx) + 2);
+              }
+              decGrid = new Uint32Array(((decGridW * decGridH) + 31) >>> 5);
+            }
+
+            for (let i = 0; i < segCount; i++) {
+              const seg = selectionBorderSegments[i];
+              if (shouldCull) {
+                const sMinX = seg.x1 < seg.x2 ? seg.x1 : seg.x2;
+                const sMaxX = seg.x1 > seg.x2 ? seg.x1 : seg.x2;
+                const sMinY = seg.y1 < seg.y2 ? seg.y1 : seg.y2;
+                const sMaxY = seg.y1 > seg.y2 ? seg.y1 : seg.y2;
+                if (sMaxX < padMinX || sMinX > padMaxX || sMaxY < padMinY || sMinY > padMaxY) {
+                  continue;
                 }
-                decGrid = new Uint32Array(((decGridW * decGridH) + 31) >>> 5);
+              }
+              const sx1 = seg.x1 * z;
+              const sy1 = seg.y1 * z;
+              const sx2 = seg.x2 * z;
+              const sy2 = seg.y2 * z;
+
+              if (decGrid && Math.abs(sx2 - sx1) + Math.abs(sy2 - sy1) < 1.5) {
+                const cx = Math.floor(((sx1 + sx2) * 0.5) / decCellPx) - decOriginX;
+                const cy = Math.floor(((sy1 + sy2) * 0.5) / decCellPx) - decOriginY;
+                if (cx >= 0 && cx < decGridW && cy >= 0 && cy < decGridH) {
+                  const bitIdx = cy * decGridW + cx;
+                  const wordIdx = bitIdx >>> 5;
+                  const mask = 1 << (bitIdx & 31);
+                  if ((decGrid[wordIdx] & mask) !== 0) continue;
+                  decGrid[wordIdx] |= mask;
+                }
               }
 
-              for (let i = 0; i < segCount; i++) {
-                const seg = selectionBorderSegments[i];
-                if (shouldCull) {
-                  const sMinX = seg.x1 < seg.x2 ? seg.x1 : seg.x2;
-                  const sMaxX = seg.x1 > seg.x2 ? seg.x1 : seg.x2;
-                  const sMinY = seg.y1 < seg.y2 ? seg.y1 : seg.y2;
-                  const sMaxY = seg.y1 > seg.y2 ? seg.y1 : seg.y2;
-                  if (sMaxX < padMinX || sMinX > padMaxX || sMaxY < padMinY || sMinY > padMaxY) {
-                    continue;
-                  }
-                }
-                const sx1 = seg.x1 * z;
-                const sy1 = seg.y1 * z;
-                const sx2 = seg.x2 * z;
-                const sy2 = seg.y2 * z;
-
-                if (decGrid && Math.abs(sx2 - sx1) + Math.abs(sy2 - sy1) < 1.5) {
-                  const cx = Math.floor(((sx1 + sx2) * 0.5) / decCellPx) - decOriginX;
-                  const cy = Math.floor(((sy1 + sy2) * 0.5) / decCellPx) - decOriginY;
-                  if (cx >= 0 && cx < decGridW && cy >= 0 && cy < decGridH) {
-                    const bitIdx = cy * decGridW + cx;
-                    const wordIdx = bitIdx >>> 5;
-                    const mask = 1 << (bitIdx & 31);
-                    if ((decGrid[wordIdx] & mask) !== 0) continue;
-                    decGrid[wordIdx] |= mask;
-                  }
-                }
-
-                path.moveTo(sx1, sy1);
-                path.lineTo(sx2, sy2);
-              }
-
-              cachedPath = {
-                segments: selectionBorderSegments,
-                zoom: z,
-                visMinX: padMinX,
-                visMaxX: padMaxX,
-                visMinY: padMinY,
-                visMaxY: padMaxY,
-                coversAll,
-                isRotated: dragIsRotating,
-                path,
-              };
-              selectionPathCacheRef.current = cachedPath;
+              path.moveTo(sx1, sy1);
+              path.lineTo(sx2, sy2);
             }
 
-            ctx.save();
-            if (ox !== 0 || oy !== 0) {
-              ctx.translate(ox * z, oy * z);
-            }
-            ctx.lineWidth = 1;
-            // 1st pass: Solid black line for crisp contrast
-            ctx.setLineDash([]);
-            ctx.strokeStyle = '#000000';
-            ctx.stroke(cachedPath.path);
-
-            // 2nd pass: Animated white dashed marching ants
-            ctx.setLineDash([4, 4]);
-            ctx.lineDashOffset = -dashOffset;
-            ctx.strokeStyle = '#ffffff';
-            ctx.stroke(cachedPath.path);
-            ctx.restore();
+            cachedPath = {
+              segments: selectionBorderSegments,
+              zoom: z,
+              visMinX: padMinX,
+              visMaxX: padMaxX,
+              visMinY: padMinY,
+              visMaxY: padMaxY,
+              coversAll,
+              isRotated: dragIsRotating,
+              path,
+            };
+            selectionPathCacheRef.current = cachedPath;
           }
-      }
 
-      // Transformation Handles
-      if (tool === 'move' && !dragIsMoving) {
-          const box = dragIsScaling && dragCurrentBox ? dragCurrentBox : selectionBoundingBox;
-          if (box) {
-            if (!dragIsScaling) {
-                const hx = (box.x + box.w / 2) * z;
-                const hy = (box.y - 1.5) * z;
-                ctx.setLineDash([]); ctx.strokeStyle = 'white'; ctx.beginPath(); ctx.moveTo(hx, box.y * z); ctx.lineTo(hx, hy); ctx.stroke();
-                ctx.fillStyle = dragIsRotating ? 'white' : 'rgba(255,255,255,0.8)';
-                ctx.beginPath(); ctx.arc(hx, hy, 4, 0, Math.PI * 2); ctx.fill(); ctx.strokeStyle = 'black'; ctx.stroke();
-            }
-            const hs = 4;
-            const handles = [
-                {x: box.x, y: box.y}, {x: box.x + box.w/2, y: box.y}, {x: box.x + box.w, y: box.y},
-                {x: box.x + box.w, y: box.y + box.h/2}, {x: box.x + box.w, y: box.y + box.h},
-                {x: box.x + box.w/2, y: box.y + box.h}, {x: box.x, y: box.y + box.h}, {x: box.x, y: box.y + box.h/2}
-            ];
-            ctx.fillStyle = 'white'; ctx.strokeStyle = 'black'; ctx.setLineDash([]);
-            handles.forEach(h => {
-                ctx.fillRect(h.x * z - hs, h.y * z - hs, hs*2, hs*2);
-                ctx.strokeRect(h.x * z - hs, h.y * z - hs, hs*2, hs*2);
-            });
+          ctx.save();
+          if (ox !== 0 || oy !== 0) {
+            ctx.translate(ox * z, oy * z);
           }
+          ctx.lineWidth = 1;
+          ctx.setLineDash([]);
+          ctx.strokeStyle = '#000000';
+          ctx.stroke(cachedPath.path);
+
+          ctx.setLineDash([4, 4]);
+          ctx.lineDashOffset = -dashOffset;
+          ctx.strokeStyle = '#ffffff';
+          ctx.stroke(cachedPath.path);
+          ctx.restore();
+        }
       }
       ctx.restore();
     } else {
       selectionPathCacheRef.current = null;
     }
 
-    // 4. Draw Active Selection Preview (Rect/Ellipse/Lasso)
-    if (isDrawing && startPos && cursorPos) {
-        ctx.save();
-        ctx.translate(px, py);
-        const minX = Math.min(startPos.x, cursorPos.x);
-        const maxX = Math.max(startPos.x, cursorPos.x);
-        const minY = Math.min(startPos.y, cursorPos.y);
-        const maxY = Math.max(startPos.y, cursorPos.y);
-        const rx = minX * z;
-        const ry = minY * z;
-        const rw = (maxX - minX + 1) * z;
-        const rh = (maxY - minY + 1) * z;
-        ctx.beginPath();
-        if (tool === 'rect-select') {
-            ctx.rect(rx, ry, rw, rh);
-        } else if (tool === 'ellipse-select') {
-            ctx.ellipse(rx + rw/2, ry + rh/2, rw/2, rh/2, 0, 0, 2 * Math.PI);
+    // 3b. Transform Bounding Box, Screen-Space Handles, Pivot Reticle, Axis Guides & Live HUD
+    if (tool === 'move') {
+      const box = dragIsScaling && dragCurrentBox ? dragCurrentBox : transformTargetBox;
+      if (box) {
+        const hoverH = drag
+          ? dragIsScaling
+            ? drag.scaleHandle
+            : dragIsRotating
+              ? 'rotate'
+              : dragIsPivot
+                ? 'pivot'
+                : 'move'
+          : transformHoverHandleRef.current;
+
+        const curMoveOx = dragIsMoving && dragMoveOffset ? dragMoveOffset.x : 0;
+        const curMoveOy = dragIsMoving && dragMoveOffset ? dragMoveOffset.y : 0;
+        const curPivot =
+          dragIsRotating && dragRotationPivot
+            ? dragRotationPivot
+            : dragIsPivot && drag
+              ? drag.rotationPivot
+              : customPivotRef.current ?? { x: box.x + box.w / 2, y: box.y + box.h / 2 };
+
+        const sx0 = px + (box.x + curMoveOx) * z;
+        const sy0 = py + (box.y + curMoveOy) * z;
+        const swPx = box.w * z;
+        const shPx = box.h * z;
+
+        // Axis-lock guide line while Move-dragging with Shift
+        if (dragIsMoving && drag?.constrainAxis) {
+          const originSx = px + (box.x + box.w / 2) * z;
+          const originSy = py + (box.y + box.h / 2) * z;
+          ctx.save();
+          ctx.strokeStyle = 'rgba(56, 189, 248, 0.75)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([4, 4]);
+          ctx.beginPath();
+          if (drag.constrainAxis === 'h') {
+            ctx.moveTo(0, originSy);
+            ctx.lineTo(vwUi, originSy);
+          } else if (drag.constrainAxis === 'v') {
+            ctx.moveTo(originSx, 0);
+            ctx.lineTo(originSx, vhUi);
+          } else {
+            const slope = drag.constrainAxis === 'diag-pos' ? 1 : -1;
+            const span = Math.max(vwUi, vhUi) * 1.5;
+            ctx.moveTo(originSx - span, originSy - span * slope);
+            ctx.lineTo(originSx + span, originSy + span * slope);
+          }
+          ctx.stroke();
+          ctx.restore();
         }
-        ctx.lineWidth = 1;
-        ctx.setLineDash([]); ctx.strokeStyle = '#000000'; ctx.stroke();
-        ctx.setLineDash([4, 4]); ctx.lineDashOffset = -dashOffset; ctx.strokeStyle = '#ffffff'; ctx.stroke();
+
+        ctx.save();
+        if (dragIsRotating && dragRotationPivot) {
+          const rpx = px + dragRotationPivot.x * z;
+          const rpy = py + dragRotationPivot.y * z;
+          ctx.translate(rpx, rpy);
+          ctx.rotate(dragRotationAngle);
+          ctx.translate(-rpx, -rpy);
+        }
+
+        // Crisp transform bounding box frame (essential both when no selection is active and for non-rect selections)
+        const showBoxOutline = !selectionMask || selectionMask.size === 0 || !selectionMask.isRect || dragIsRotating || dragIsScaling;
+        if (showBoxOutline) {
+          ctx.save();
+          ctx.lineWidth = 1;
+          ctx.setLineDash([]);
+          ctx.strokeStyle = 'rgba(0, 0, 0, 0.7)';
+          ctx.strokeRect(Math.round(sx0) + 0.5, Math.round(sy0) + 0.5, Math.round(swPx), Math.round(shPx));
+          ctx.strokeStyle = 'rgba(56, 189, 248, 0.92)';
+          ctx.setLineDash(selectionMask && selectionMask.size > 0 && !selectionMask.isRect ? [4, 4] : []);
+          ctx.strokeRect(Math.round(sx0) + 0.5, Math.round(sy0) + 0.5, Math.round(swPx), Math.round(shPx));
+          ctx.restore();
+        }
+
+        // Handles & Pivot (hidden during Move drag for unobstructed alignment)
+        if (!dragIsMoving) {
+          // Fixed screen-space lollipop rotation stem (always 24px above top edge regardless of zoom)
+          if (!dragIsScaling) {
+            const stemTopX = sx0 + swPx / 2;
+            const stemTopY = sy0 - ROTATE_STEM_SCREEN_PX;
+            const isRotActive = hoverH === 'rotate' || dragIsRotating;
+            ctx.setLineDash([]);
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = 'rgba(0, 0, 0, 0.65)';
+            ctx.beginPath();
+            ctx.moveTo(stemTopX, sy0);
+            ctx.lineTo(stemTopX, stemTopY);
+            ctx.stroke();
+            ctx.lineWidth = 1;
+            ctx.strokeStyle = isRotActive ? '#38bdf8' : '#ffffff';
+            ctx.beginPath();
+            ctx.moveTo(stemTopX, sy0);
+            ctx.lineTo(stemTopX, stemTopY);
+            ctx.stroke();
+
+            ctx.beginPath();
+            ctx.arc(stemTopX, stemTopY, 4.5, 0, Math.PI * 2);
+            ctx.fillStyle = isRotActive ? '#38bdf8' : '#ffffff';
+            ctx.fill();
+            ctx.lineWidth = 1.25;
+            ctx.strokeStyle = '#09090b';
+            ctx.stroke();
+          }
+
+          // 8 Screen-Space Scale Handles
+          const hs = 4;
+          const handlePoints: { id: TransformScaleHandle; x: number; y: number }[] = [
+            { id: 'nw', x: sx0, y: sy0 },
+            { id: 'n', x: sx0 + swPx / 2, y: sy0 },
+            { id: 'ne', x: sx0 + swPx, y: sy0 },
+            { id: 'e', x: sx0 + swPx, y: sy0 + shPx / 2 },
+            { id: 'se', x: sx0 + swPx, y: sy0 + shPx },
+            { id: 's', x: sx0 + swPx / 2, y: sy0 + shPx },
+            { id: 'sw', x: sx0, y: sy0 + shPx },
+            { id: 'w', x: sx0, y: sy0 + shPx / 2 },
+          ];
+          ctx.setLineDash([]);
+          ctx.lineWidth = 1.25;
+          for (let i = 0; i < handlePoints.length; i++) {
+            const hp = handlePoints[i];
+            const active = hoverH === hp.id;
+            const r = active ? hs + 0.5 : hs;
+            ctx.fillStyle = active ? '#38bdf8' : '#ffffff';
+            ctx.strokeStyle = '#09090b';
+            ctx.fillRect(Math.round(hp.x - r) + 0.5, Math.round(hp.y - r) + 0.5, r * 2, r * 2);
+            ctx.strokeRect(Math.round(hp.x - r) + 0.5, Math.round(hp.y - r) + 0.5, r * 2, r * 2);
+          }
+
+          // Center / Custom Rotation Pivot Reticle
+          if (!dragIsScaling && swPx >= 18 && shPx >= 18) {
+            const pivSx = px + curPivot.x * z;
+            const pivSy = py + curPivot.y * z;
+            const isPivActive = hoverH === 'pivot' || dragIsPivot;
+            const isCustomPiv = customPivotRef.current !== null;
+            const pivColor = isPivActive ? '#38bdf8' : isCustomPiv ? '#f59e0b' : 'rgba(255,255,255,0.92)';
+
+            ctx.save();
+            ctx.setLineDash([]);
+            // Outer shadow for contrast
+            ctx.strokeStyle = 'rgba(0, 0, 0, 0.8)';
+            ctx.lineWidth = 2.5;
+            ctx.beginPath();
+            ctx.arc(pivSx, pivSy, 4.5, 0, Math.PI * 2);
+            ctx.moveTo(pivSx - 7.5, pivSy);
+            ctx.lineTo(pivSx + 7.5, pivSy);
+            ctx.moveTo(pivSx, pivSy - 7.5);
+            ctx.lineTo(pivSx, pivSy + 7.5);
+            ctx.stroke();
+
+            ctx.strokeStyle = pivColor;
+            ctx.lineWidth = 1.25;
+            ctx.beginPath();
+            ctx.arc(pivSx, pivSy, 4.5, 0, Math.PI * 2);
+            ctx.moveTo(pivSx - 7, pivSy);
+            ctx.lineTo(pivSx + 7, pivSy);
+            ctx.moveTo(pivSx, pivSy - 7);
+            ctx.lineTo(pivSx, pivSy + 7);
+            ctx.stroke();
+            ctx.restore();
+          }
+        }
         ctx.restore();
+
+        // Live Transform HUD Readout Pill
+        if (drag) {
+          if (dragIsMoving && dragMoveOffset) {
+            const dupTag = drag.duplicate ? ' · Duplicate' : '';
+            const axisTag = drag.constrainAxis ? ' · Lock' : '';
+            drawHudPill(
+              `Δ ${formatSigned(dragMoveOffset.x)}, ${formatSigned(dragMoveOffset.y)} px${dupTag}${axisTag}`,
+              sx0 + swPx / 2,
+              sy0,
+              sy0 + shPx
+            );
+          } else if (dragIsScaling && dragCurrentBox) {
+            const pctX = Math.round((dragCurrentBox.w / Math.max(1, drag.initialBox.w)) * 100);
+            const pctY = Math.round((dragCurrentBox.h / Math.max(1, drag.initialBox.h)) * 100);
+            const flipTag =
+              dragCurrentBox.flipX && dragCurrentBox.flipY
+                ? ' · Flip HV'
+                : dragCurrentBox.flipX
+                  ? ' · Flip H'
+                  : dragCurrentBox.flipY
+                    ? ' · Flip V'
+                    : '';
+            const pctStr = pctX === pctY ? `${pctX}%` : `${pctX}% × ${pctY}%`;
+            drawHudPill(
+              `${dragCurrentBox.w} × ${dragCurrentBox.h} px (${pctStr})${flipTag}`,
+              sx0 + swPx / 2,
+              sy0,
+              sy0 + shPx
+            );
+          } else if (dragIsRotating) {
+            const degStr = Number.isInteger(drag.rotationDeg)
+              ? `${drag.rotationDeg}°`
+              : `${drag.rotationDeg.toFixed(1)}°`;
+            const snapTag = drag.rotationSnapped ? ' · 15° Snap' : '';
+            drawHudPill(
+              `${degStr}${snapTag}`,
+              sx0 + swPx / 2,
+              sy0 - ROTATE_STEM_SCREEN_PX,
+              sy0 + shPx
+            );
+          } else if (dragIsPivot) {
+            drawHudPill(
+              `Pivot ${curPivot.x.toFixed(1)}, ${curPivot.y.toFixed(1)} px`,
+              px + curPivot.x * z,
+              py + curPivot.y * z
+            );
+          }
+        }
+      }
     }
 
-    // 5. Draw Lasso/PolyLasso Points
-    if (polyPoints.length > 0) {
+    // 3c. Selection Outline Move Axis Guide & HUD
+    if (selDrag?.kind === 'move-outline' && selectionBoundingBox) {
+      const box = selectionBoundingBox;
+      const sx0 = px + (box.x + selDrag.outlineOffset.x) * z;
+      const sy0 = py + (box.y + selDrag.outlineOffset.y) * z;
+      const swPx = box.w * z;
+      const shPx = box.h * z;
+      if (selDrag.outlineAxis) {
+        const originSx = px + (box.x + box.w / 2) * z;
+        const originSy = py + (box.y + box.h / 2) * z;
         ctx.save();
-        ctx.translate(px, py);
-        ctx.beginPath();
-        ctx.moveTo(polyPoints[0].x * z + z/2, polyPoints[0].y * z + z/2);
-        for(let i=1; i<polyPoints.length; i++) ctx.lineTo(polyPoints[i].x * z + z/2, polyPoints[i].y * z + z/2);
-        if (cursorPos && (tool === 'lasso-select' || tool === 'poly-lasso-select')) ctx.lineTo(cursorPos.x * z + z/2, cursorPos.y * z + z/2);
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.7)';
         ctx.lineWidth = 1;
-        ctx.setLineDash([]); ctx.strokeStyle = '#000000'; ctx.stroke();
-        ctx.setLineDash([4, 4]); ctx.lineDashOffset = -dashOffset; ctx.strokeStyle = '#ffffff'; ctx.stroke();
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        if (selDrag.outlineAxis === 'h') {
+          ctx.moveTo(0, originSy);
+          ctx.lineTo(vwUi, originSy);
+        } else if (selDrag.outlineAxis === 'v') {
+          ctx.moveTo(originSx, 0);
+          ctx.lineTo(originSx, vhUi);
+        } else {
+          const slope = selDrag.outlineAxis === 'diag-pos' ? 1 : -1;
+          const span = Math.max(vwUi, vhUi) * 1.5;
+          ctx.moveTo(originSx - span, originSy - span * slope);
+          ctx.lineTo(originSx + span, originSy + span * slope);
+        }
+        ctx.stroke();
         ctx.restore();
+      }
+      drawHudPill(
+        `Selection Δ ${formatSigned(selDrag.outlineOffset.x)}, ${formatSigned(selDrag.outlineOffset.y)} px`,
+        sx0 + swPx / 2,
+        sy0,
+        sy0 + shPx
+      );
+    }
+
+    // 4. Draw Active Marquee Preview (Rect / Ellipse with Shift 1:1, Alt from-center, Space reposition)
+    if (selDrag && (selDrag.kind === 'rect' || selDrag.kind === 'ellipse')) {
+      const rect = computeMarqueeRect(
+        selDrag.startPixel,
+        selDrag.currentPixel,
+        {
+          square: selDrag.square,
+          fromCenter: selDrag.fromCenter,
+          width,
+          height,
+          offsetX: selDrag.spaceOffsetX,
+          offsetY: selDrag.spaceOffsetY,
+        }
+      );
+      if (rect) {
+        const rx = px + rect.x * z;
+        const ry = py + rect.y * z;
+        const rw = rect.w * z;
+        const rh = rect.h * z;
+        ctx.save();
+        ctx.beginPath();
+        if (selDrag.kind === 'rect') {
+          ctx.rect(rx, ry, rw, rh);
+        } else {
+          ctx.ellipse(rx + rw / 2, ry + rh / 2, rw / 2, rh / 2, 0, 0, 2 * Math.PI);
+        }
+        ctx.lineWidth = 1;
+        ctx.setLineDash([]);
+        ctx.strokeStyle = '#000000';
+        ctx.stroke();
+        ctx.setLineDash([4, 4]);
+        ctx.lineDashOffset = -dashOffset;
+        ctx.strokeStyle = '#ffffff';
+        ctx.stroke();
+        ctx.restore();
+
+        const sqTag = selDrag.square ? ' · 1:1' : '';
+        drawHudPill(
+          `${rect.w} × ${rect.h} px${sqTag}${modeBadgeText(selDrag.effectiveMode)}`,
+          rx + rw / 2,
+          ry,
+          ry + rh
+        );
+      }
+    }
+
+    // 5. Draw Lasso / Polygonal Lasso Preview (45° Shift snap, vertex markers, close-snap ring)
+    if (polyPoints.length > 0) {
+      ctx.save();
+      ctx.translate(px, py);
+      ctx.beginPath();
+      ctx.moveTo(polyPoints[0].x * z + z / 2, polyPoints[0].y * z + z / 2);
+      for (let i = 1; i < polyPoints.length; i++) {
+        ctx.lineTo(polyPoints[i].x * z + z / 2, polyPoints[i].y * z + z / 2);
+      }
+      if (tool === 'poly-lasso-select' && cursorPos) {
+        const previewPt = polyShiftRef.current
+          ? snapPolyPoint45(polyPoints[polyPoints.length - 1], cursorPos)
+          : cursorPos;
+        ctx.lineTo(previewPt.x * z + z / 2, previewPt.y * z + z / 2);
+      } else if (tool === 'lasso-select' && polyPoints.length > 2) {
+        // Show closed loop hint for freehand lasso
+        ctx.closePath();
+      }
+      ctx.lineWidth = 1;
+      ctx.setLineDash([]);
+      ctx.strokeStyle = '#000000';
+      ctx.stroke();
+      ctx.setLineDash([4, 4]);
+      ctx.lineDashOffset = -dashOffset;
+      ctx.strokeStyle = '#ffffff';
+      ctx.stroke();
+
+      // Vertex markers & close-snap ring for Polygonal Lasso
+      if (tool === 'poly-lasso-select') {
+        ctx.setLineDash([]);
+        for (let i = 0; i < polyPoints.length; i++) {
+          const vx = polyPoints[i].x * z + z / 2;
+          const vy = polyPoints[i].y * z + z / 2;
+          const isCloseTarget = i === 0 && polyPoints.length >= 3 && polyHoverCloseRef.current;
+          ctx.beginPath();
+          ctx.arc(vx, vy, isCloseTarget ? 6 : 2.5, 0, Math.PI * 2);
+          ctx.fillStyle = isCloseTarget ? 'rgba(56, 189, 248, 0.35)' : '#ffffff';
+          ctx.fill();
+          ctx.lineWidth = isCloseTarget ? 1.75 : 1;
+          ctx.strokeStyle = isCloseTarget ? '#38bdf8' : '#09090b';
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
     }
 
     // 5b. Draw Live Filled-Shape Vector Preview (instant GPU overlay for 4K filled-rect / filled-ellipse)
@@ -3749,7 +4860,7 @@ export const Canvas: React.FC<CanvasProps> = ({
     }
 
     ctx.restore();
-  }, [projectId, containerSize, showGrid, width, height, symmetryX, symmetryY, tool, brushSize, brushShape, selectionMask, selectionBorderSegments, selectionBoundingBox, startPos, polyPoints, isDrawing, activeTransformMode, cropRect, cropGuideMode, cropHoverHandle]);
+  }, [projectId, containerSize, showGrid, width, height, symmetryX, symmetryY, tool, brushSize, brushShape, selectionMask, selectionBorderSegments, selectionBoundingBox, transformTargetBox, transformHoverHandle, customPivot, startPos, polyPoints, isDrawing, isSelectionDragging, activeTransformMode, cropRect, cropGuideMode, cropHoverHandle]);
 
   useLayoutEffect(() => {
     renderUIRef.current = renderUI;
@@ -3760,8 +4871,9 @@ export const Canvas: React.FC<CanvasProps> = ({
   }, [renderUI]);
 
   const hasMarchingAnts = Boolean(
-    (selectionMask && selectionMask.size > 0) || 
-    polyPoints.length > 0 || 
+    (selectionMask && selectionMask.size > 0) ||
+    polyPoints.length > 0 ||
+    isSelectionDragging ||
     (isDrawing && startPos && ['rect-select', 'ellipse-select', 'lasso-select'].includes(tool))
   );
 
@@ -3795,12 +4907,25 @@ export const Canvas: React.FC<CanvasProps> = ({
   const hasVisibleSprite = clipRight > clipLeft && clipBottom > clipTop;
 
   const isCropTool = tool === 'crop' && Boolean(cropRect);
+  const isMoveTool = tool === 'move';
+  const isSelectionMoveOutline =
+    selectionDragRef.current?.kind === 'move-outline' ||
+    (selectionHoverMoveOutline &&
+      ['rect-select', 'ellipse-select', 'lasso-select', 'poly-lasso-select', 'magic-wand'].includes(tool));
   const effectiveCursor = isCropTool
     ? getCropHandleCursor(cropHoverHandle)
-    : showCursor && useCustomCursor
-      ? 'none'
-      : 'crosshair';
-  const showPixelCrosshair = showCursor && useCustomCursor && !isCropTool;
+    : isMoveTool
+      ? getTransformHandleCursor(transformHoverHandle, {
+          altDuplicate: altHoveringMove,
+          hasTarget: Boolean(transformTargetBox),
+        })
+      : isSelectionMoveOutline
+        ? 'move'
+        : showCursor && useCustomCursor
+          ? 'none'
+          : 'crosshair';
+  const showPixelCrosshair =
+    showCursor && useCustomCursor && !isCropTool && !isMoveTool && !isSelectionMoveOutline;
   const cropChanged = cropRect ? !isFullCanvasCrop(cropRect, width, height) : false;
 
   return (
@@ -3815,7 +4940,7 @@ export const Canvas: React.FC<CanvasProps> = ({
           lastReportedCoordsRef.current = null;
           scheduleRenderUI();
           if (onMousePosUpdate) onMousePosUpdate(null);
-          if (!cropDragRef.current) {
+          if (!cropDragRef.current && !transformDragRef.current && !selectionDragRef.current) {
             handlePointerUp();
           }
         }}
@@ -3827,9 +4952,38 @@ export const Canvas: React.FC<CanvasProps> = ({
         onMouseUp={handlePointerUp}
         onDoubleClick={(e) => {
           if (e.target instanceof Element && e.target.closest('[data-canvas-ui]')) return;
+          if (tool === 'move' && transformTargetBox) {
+            const screen = getScreenCoords(e.clientX, e.clientY);
+            if (screen) {
+              const curPivot =
+                customPivotRef.current ?? {
+                  x: transformTargetBox.x + transformTargetBox.w / 2,
+                  y: transformTargetBox.y + transformTargetBox.h / 2,
+                };
+              const hit = hitTestTransformHandle(
+                screen.sx,
+                screen.sy,
+                transformTargetBox,
+                panRef.current.x,
+                panRef.current.y,
+                zoomRef.current,
+                curPivot
+              );
+              if (hit === 'pivot') {
+                customPivotRef.current = null;
+                setCustomPivot(null);
+                scheduleRenderUI();
+                return;
+              }
+            }
+          }
           if (tool === 'poly-lasso-select' && polyPoints.length > 2) {
-            combineSelection(getPolygonSelection(polyPoints, width, height));
+            combineSelection(
+              getPolygonSelection(polyPoints, width, height),
+              polyEffectiveModeRef.current
+            );
             setPolyPoints([]);
+            polyHoverCloseRef.current = false;
             return;
           }
           if (tool === 'crop' && cropRect) {

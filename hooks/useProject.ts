@@ -1,6 +1,6 @@
 
 import { useState, useEffect, useLayoutEffect, useRef } from 'react';
-import { ProjectState, Frame, Layer, FrameTag, SavedPalette, PixelGrid, HistoryEntry, PixelHistoryPatch, PixelLayerPatch, ToolType, RecentProject, FileSystemFileHandle, ProjectInstance, ColorMode, PixelValue, Slice, CropRect } from '../types';
+import { ProjectState, Frame, Layer, FrameTag, SavedPalette, PixelGrid, HistoryEntry, PixelHistoryPatch, PixelLayerPatch, ToolType, RecentProject, FileSystemFileHandle, ProjectInstance, ColorMode, PixelValue, Slice, CropRect, SelectionMode } from '../types';
 import { INITIAL_STATE, DEFAULT_PALETTE, GAMEBOY_PALETTE, ENDESGA_64_PALETTE } from '../constants';
 import {
   EMPTY_PIXEL,
@@ -27,6 +27,8 @@ import {
   hexToRgb,
   findNearestPaletteIndex,
   getSelectionBoundingBox,
+  getLayerNonTransparentSelection,
+  getLayersContentBounds,
   isDescendant,
   getGroupChildren,
   SelectionMask,
@@ -537,6 +539,16 @@ export function useProject() {
 
   const [activeProjectId, setActiveProjectId] = useState<string>('home');
   const [recentProjects, setRecentProjects] = useState<RecentProject[]>([]);
+  const clipboardRef = useRef<{
+    width: number;
+    height: number;
+    originX: number;
+    originY: number;
+    pixels: Uint32Array;
+    mask: Uint8Array;
+    colorMode: ColorMode;
+    palette: string[];
+  } | null>(null);
 
   // Load recents from IndexedDB on mount
   useEffect(() => {
@@ -2347,14 +2359,32 @@ export function useProject() {
       updateState({ ...state, tiled }, { action: tiled ? 'Enable Tiled Mode' : 'Disable Tiled Mode' });
   };
 
+  const resolveEditableLayerIds = (state: ProjectState, onlyActive: boolean = false): string[] => {
+      const candidates = onlyActive
+        ? [state.activeLayerId]
+        : (state.selectedLayerIds.length > 0 ? state.selectedLayerIds : [state.activeLayerId]);
+      const layerMap = new Map(state.layers.map((l) => [l.id, l]));
+      const editable = candidates.filter((id) => {
+        const layer = layerMap.get(id);
+        return layer && layer.type !== 'group' && !layer.locked;
+      });
+      if (editable.length === 0) {
+        const hasLocked = candidates.some((id) => layerMap.get(id)?.locked);
+        toast.info(hasLocked ? 'Selected layer is locked' : 'Select an unlocked layer first');
+      }
+      return editable;
+  };
+
   const flipPixels = (axis: 'h' | 'v') => {
       const { activeProjectId, state: rawState } = latestRef.current;
       if (activeProjectId === 'home') return;
       const state = ensureProjectHydrated(rawState);
-      const { frames, width, height, activeFrameIndex, selectedLayerIds, selection } = state;
-      
-      const box = selection 
-          ? getSelectionBoundingBox(selection, width) 
+      const { frames, width, height, activeFrameIndex, selection } = state;
+      const editableLayerIds = resolveEditableLayerIds(state);
+      if (editableLayerIds.length === 0) return;
+
+      const box = selection
+          ? getSelectionBoundingBox(selection, width)
           : { x: 0, y: 0, w: width, h: height };
       if (box.w <= 0 || box.h <= 0) return;
 
@@ -2362,7 +2392,7 @@ export function useProject() {
       const newFrames = frames.map((f, i) => {
           if (i !== activeFrameIndex) return f;
           const newLayerData = { ...f.layerData };
-          selectedLayerIds.forEach(lId => {
+          editableLayerIds.forEach(lId => {
               const basePixels = f.layerData[lId];
               if (!basePixels) return;
               const { grid: updatedPixels, isInPlace } = prepareCoWGrid(basePixels, width * height);
@@ -2447,13 +2477,15 @@ export function useProject() {
       const { activeProjectId, state: rawState } = latestRef.current;
       if (activeProjectId === 'home') return;
       const state = ensureProjectHydrated(rawState);
-      const { frames, width, height, activeFrameIndex, selectedLayerIds } = state;
-      
+      const { frames, width, height, activeFrameIndex } = state;
+      const editableLayerIds = resolveEditableLayerIds(state);
+      if (editableLayerIds.length === 0) return;
+
       const currentFrame = frames[activeFrameIndex];
       let minX = width, minY = height, maxX = -1, maxY = -1;
       let hasPixels = false;
 
-      selectedLayerIds.forEach(lId => {
+      editableLayerIds.forEach(lId => {
           const pixels = currentFrame.layerData[lId];
           if (!pixels) return;
           for (let y = 0; y < height; y++) {
@@ -2494,7 +2526,7 @@ export function useProject() {
       const newFrames = frames.map((f, i) => {
           if (i !== activeFrameIndex) return f;
           const newLayerData = { ...f.layerData };
-          selectedLayerIds.forEach(lId => {
+          editableLayerIds.forEach(lId => {
               const oldPixels = f.layerData[lId];
               if (!oldPixels) return;
               if (!isPixelGridBufferShared(oldPixels)) {
@@ -2598,6 +2630,8 @@ export function useProject() {
       const state = ensureProjectHydrated(rawState);
       const { frames, width, height, activeFrameIndex, activeLayerId, selection, primaryColor, colorMode, palette } = state;
       if (!selection || selection.size === 0) return;
+      const editableLayerIds = resolveEditableLayerIds(state, true);
+      if (editableLayerIds.length === 0) return;
 
       const strokeColor = resolveColorToPixel(primaryColor, colorMode, palette);
       const box = getSelectionBoundingBox(selection, width);
@@ -2666,8 +2700,10 @@ export function useProject() {
       const { activeProjectId, state: rawState } = latestRef.current;
       if (activeProjectId === 'home') return;
       const state = ensureProjectHydrated(rawState);
-      const { frames, width, height, activeFrameIndex, selectedLayerIds, selection } = state;
+      const { frames, width, height, activeFrameIndex, selection } = state;
       if (!selection || selection.size === 0) return;
+      const editableLayerIds = resolveEditableLayerIds(state);
+      if (editableLayerIds.length === 0) return;
 
       const box = getSelectionBoundingBox(selection, width);
       if (box.w <= 0 || box.h <= 0) return;
@@ -2677,7 +2713,7 @@ export function useProject() {
       const newFrames = frames.map((f, i) => {
           if (i !== activeFrameIndex) return f;
           const newLayerData = { ...f.layerData };
-          selectedLayerIds.forEach(lId => {
+          editableLayerIds.forEach(lId => {
               const basePixels = f.layerData[lId];
               if (!basePixels) return;
               const { grid: layerPixels, isInPlace } = prepareCoWGrid(basePixels, width * height);
@@ -2717,6 +2753,300 @@ export function useProject() {
             action: `Clear Selection`,
             patch: layerPatches.length > 0 ? { frameIndex: activeFrameIndex, layers: layerPatches } : undefined,
           }
+      );
+  };
+
+  const copySelection = (): boolean => {
+      const { activeProjectId, state: rawState } = latestRef.current;
+      if (activeProjectId === 'home') return false;
+      const state = ensureProjectHydrated(rawState);
+      const { frames, width, height, activeFrameIndex, activeLayerId, selection, colorMode, palette } = state;
+      const frame = frames[activeFrameIndex];
+      if (!frame) return false;
+      const layerPixels = resolveHydratedPixelGrid(frame.layerData[activeLayerId]);
+      if (!layerPixels) {
+        toast.info('Nothing to copy on active layer');
+        return false;
+      }
+
+      let copyMask: SelectionMask | null = selection && selection.size > 0 ? selection : null;
+      let box = copyMask ? getSelectionBoundingBox(copyMask, width) : getLayersContentBounds(frame.layerData, [activeLayerId], width, height);
+      if (!box || box.w <= 0 || box.h <= 0) {
+        toast.info('Nothing to copy');
+        return false;
+      }
+      if (!copyMask) {
+        copyMask = SelectionMask.fromRect(box.x, box.y, box.w, box.h, width, height);
+      }
+
+      const clipPixels = new Uint32Array(box.w * box.h);
+      const clipMask = new Uint8Array(box.w * box.h);
+      let nonEmptyCount = 0;
+
+      copyMask.forEachCoord((x, y, idx) => {
+        const localIdx = (y - box!.y) * box!.w + (x - box!.x);
+        if (localIdx >= 0 && localIdx < clipPixels.length) {
+          clipMask[localIdx] = 1;
+          const val = layerPixels[idx];
+          clipPixels[localIdx] = val;
+          if (val !== EMPTY_PIXEL) nonEmptyCount++;
+        }
+      });
+
+      if (nonEmptyCount === 0 && !selection) {
+        toast.info('Nothing to copy');
+        return false;
+      }
+
+      clipboardRef.current = {
+        width: box.w,
+        height: box.h,
+        originX: box.x,
+        originY: box.y,
+        pixels: clipPixels,
+        mask: clipMask,
+        colorMode,
+        palette: [...palette],
+      };
+      toast.info(`Copied ${box.w}×${box.h} px`);
+      return true;
+  };
+
+  const cutSelection = (): boolean => {
+      const { activeProjectId, state: rawState } = latestRef.current;
+      if (activeProjectId === 'home') return false;
+      const state = ensureProjectHydrated(rawState);
+      const editableLayerIds = resolveEditableLayerIds(state, true);
+      if (editableLayerIds.length === 0) return false;
+
+      if (!copySelection()) return false;
+      const clip = clipboardRef.current;
+      if (!clip) return false;
+
+      const { frames, width, height, activeFrameIndex, activeLayerId, selection } = state;
+      const cutMask = selection && selection.size > 0
+        ? selection
+        : SelectionMask.fromRect(clip.originX, clip.originY, clip.width, clip.height, width, height);
+      const box = getSelectionBoundingBox(cutMask, width);
+      if (box.w <= 0 || box.h <= 0) return false;
+      const bounds = { minX: box.x, minY: box.y, maxX: box.x + box.w - 1, maxY: box.y + box.h - 1 };
+      const layerPatches: PixelLayerPatch[] = [];
+
+      const newFrames = frames.map((f, i) => {
+        if (i !== activeFrameIndex) return f;
+        const newLayerData = { ...f.layerData };
+        const basePixels = f.layerData[activeLayerId];
+        if (!basePixels) return f;
+        const { grid: layerPixels, isInPlace } = prepareCoWGrid(basePixels, width * height);
+        const beforeRect = isInPlace
+          ? extractRectPatch(basePixels, width, box.x, box.y, box.w, box.h)
+          : null;
+        cutMask.forEach((idx) => { layerPixels[idx] = EMPTY_PIXEL; });
+        newLayerData[activeLayerId] = layerPixels;
+
+        let patch: PixelLayerPatch | null;
+        if (beforeRect) {
+          const afterRect = extractRectPatch(layerPixels, width, box.x, box.y, box.w, box.h);
+          patch = buildLayerPatchFromRect(
+            activeLayerId,
+            box.x,
+            box.y,
+            box.w,
+            box.h,
+            beforeRect,
+            afterRect,
+            layerPixels,
+            basePixels
+          );
+        } else {
+          patch = buildLayerPatch(activeLayerId, basePixels, layerPixels, width, height, bounds);
+        }
+        if (patch) {
+          markPixelGridDelta(layerPixels, basePixels, { x: patch.x, y: patch.y, w: patch.w, h: patch.h });
+          layerPatches.push(patch);
+        }
+        return { ...f, layerData: newLayerData };
+      });
+
+      updateState(
+        { ...state, frames: newFrames },
+        {
+          action: 'Cut Selection',
+          patch: layerPatches.length > 0 ? { frameIndex: activeFrameIndex, layers: layerPatches } : undefined,
+        }
+      );
+      return true;
+  };
+
+  const pasteSelection = (): boolean => {
+      const { activeProjectId, state: rawState } = latestRef.current;
+      if (activeProjectId === 'home') return false;
+      const clip = clipboardRef.current;
+      if (!clip) {
+        toast.info('Clipboard is empty');
+        return false;
+      }
+      const state = ensureProjectHydrated(rawState);
+      const editableLayerIds = resolveEditableLayerIds(state, true);
+      if (editableLayerIds.length === 0) return false;
+
+      const { frames, width, height, activeFrameIndex, activeLayerId, colorMode, palette } = state;
+
+      // Keep original position when inside canvas; otherwise center into the target canvas
+      let destX = clip.originX;
+      let destY = clip.originY;
+      if (destX >= width || destY >= height || destX + clip.width <= 0 || destY + clip.height <= 0) {
+        destX = Math.floor((width - clip.width) / 2);
+        destY = Math.floor((height - clip.height) / 2);
+      }
+
+      const clipMinX = Math.max(0, destX);
+      const clipMinY = Math.max(0, destY);
+      const clipMaxX = Math.min(width - 1, destX + clip.width - 1);
+      const clipMaxY = Math.min(height - 1, destY + clip.height - 1);
+      if (clipMaxX < clipMinX || clipMaxY < clipMinY) return false;
+
+      const patchW = clipMaxX - clipMinX + 1;
+      const patchH = clipMaxY - clipMinY + 1;
+      const bounds = { minX: clipMinX, minY: clipMinY, maxX: clipMaxX, maxY: clipMaxY };
+      const nextSelection = SelectionMask.empty(width, height);
+      const layerPatches: PixelLayerPatch[] = [];
+
+      const convertClipPixel = (val: PixelValue): PixelValue => {
+        if (val === EMPTY_PIXEL) return EMPTY_PIXEL;
+        if (clip.colorMode === colorMode) {
+          if (colorMode === 'rgba') return val;
+          // Indexed -> Indexed: remap via RGB if palettes differ
+          const rgb = pixelToRgb(val, clip.palette);
+          if (!rgb) return val;
+          return encodeIndexedPixel(findNearestPaletteIndex(rgb[0], rgb[1], rgb[2], palette));
+        }
+        const rgb = pixelToRgb(val, clip.palette);
+        if (!rgb) return EMPTY_PIXEL;
+        if (colorMode === 'rgba') {
+          const alpha = (val >>> 24) !== 0 ? (val >>> 24) & 0xff : 255;
+          return packRGBA(rgb[0], rgb[1], rgb[2], alpha);
+        }
+        return encodeIndexedPixel(findNearestPaletteIndex(rgb[0], rgb[1], rgb[2], palette));
+      };
+
+      const newFrames = frames.map((f, i) => {
+        if (i !== activeFrameIndex) return f;
+        const newLayerData = { ...f.layerData };
+        const basePixels = f.layerData[activeLayerId];
+        const { grid: layerPixels, isInPlace } = prepareCoWGrid(basePixels, width * height);
+        const beforeRect = isInPlace && basePixels
+          ? extractRectPatch(basePixels, width, clipMinX, clipMinY, patchW, patchH)
+          : null;
+
+        for (let cy = 0; cy < clip.height; cy++) {
+          const ty = destY + cy;
+          if (ty < 0 || ty >= height) continue;
+          const rowOff = ty * width;
+          const srcRowOff = cy * clip.width;
+          for (let cx = 0; cx < clip.width; cx++) {
+            const tx = destX + cx;
+            if (tx < 0 || tx >= width) continue;
+            const cIdx = srcRowOff + cx;
+            if (!clip.mask[cIdx]) continue;
+            nextSelection.addCoord(tx, ty);
+            const rawVal = clip.pixels[cIdx];
+            if (rawVal !== EMPTY_PIXEL) {
+              layerPixels[rowOff + tx] = convertClipPixel(rawVal);
+            }
+          }
+        }
+
+        newLayerData[activeLayerId] = layerPixels;
+        let patch: PixelLayerPatch | null;
+        if (beforeRect) {
+          const afterRect = extractRectPatch(layerPixels, width, clipMinX, clipMinY, patchW, patchH);
+          patch = buildLayerPatchFromRect(
+            activeLayerId,
+            clipMinX,
+            clipMinY,
+            patchW,
+            patchH,
+            beforeRect,
+            afterRect,
+            layerPixels,
+            basePixels
+          );
+        } else {
+          patch = buildLayerPatch(activeLayerId, basePixels, layerPixels, width, height, bounds);
+        }
+        if (patch) {
+          markPixelGridDelta(layerPixels, basePixels, { x: patch.x, y: patch.y, w: patch.w, h: patch.h });
+          layerPatches.push(patch);
+        }
+        return { ...f, layerData: newLayerData };
+      });
+
+      const finalSelection = nextSelection.size > 0 ? nextSelection : null;
+      updateState(
+        { ...state, frames: newFrames, selection: finalSelection, tool: 'move' },
+        {
+          action: 'Paste Selection',
+          tool: 'move',
+          patch: layerPatches.length > 0 ? {
+            frameIndex: activeFrameIndex,
+            layers: layerPatches,
+            selectionBefore: state.selection,
+            selectionAfter: finalSelection,
+          } : undefined,
+        }
+      );
+      toast.info(`Pasted ${clip.width}×${clip.height} px`);
+      return true;
+  };
+
+  const expandSelection = (radius: number = 1) => {
+      const { activeProjectId, state } = latestRef.current;
+      if (activeProjectId === 'home') return;
+      if (!state.selection || state.selection.size === 0) return;
+      const expanded = state.selection.expand(radius);
+      updateState(
+        { ...state, selection: expanded.size > 0 ? expanded : null },
+        { action: `Expand Selection (${radius}px)` }
+      );
+  };
+
+  const contractSelection = (radius: number = 1) => {
+      const { activeProjectId, state } = latestRef.current;
+      if (activeProjectId === 'home') return;
+      if (!state.selection || state.selection.size === 0) return;
+      const contracted = state.selection.contract(radius);
+      updateState(
+        { ...state, selection: contracted.size > 0 ? contracted : null },
+        { action: `Contract Selection (${radius}px)` }
+      );
+  };
+
+  const selectLayerPixels = (layerId?: string, mode: SelectionMode = 'replace') => {
+      const { activeProjectId, state: rawState } = latestRef.current;
+      if (activeProjectId === 'home') return;
+      const state = ensureProjectHydrated(rawState);
+      const targetId = layerId ?? state.activeLayerId;
+      const frame = state.frames[state.activeFrameIndex];
+      if (!frame) return;
+      const layerMask = getLayerNonTransparentSelection(frame.layerData[targetId], state.width, state.height);
+
+      let nextSelection: SelectionMask;
+      const prev = state.selection;
+      if (!prev || prev.size === 0 || mode === 'replace') {
+        nextSelection = layerMask;
+      } else if (mode === 'add') {
+        nextSelection = prev.union(layerMask);
+      } else if (mode === 'subtract') {
+        nextSelection = prev.subtract(layerMask);
+      } else {
+        nextSelection = prev.intersect(layerMask);
+      }
+
+      const finalSelection = nextSelection.size > 0 ? nextSelection : null;
+      updateState(
+        { ...state, selection: finalSelection },
+        { action: 'Select Layer Pixels' }
       );
   };
 
@@ -3019,6 +3349,12 @@ export function useProject() {
     setTiled,
     flipPixels,
     clearSelection,
+    copySelection,
+    cutSelection,
+    pasteSelection,
+    expandSelection,
+    contractSelection,
+    selectLayerPixels,
     cropCanvas,
     cropToRect,
     trimTransparentPixels,
@@ -3089,6 +3425,12 @@ export function useProject() {
     setTiled,
     flipPixels,
     clearSelection,
+    copySelection,
+    cutSelection,
+    pasteSelection,
+    expandSelection,
+    contractSelection,
+    selectLayerPixels,
     cropCanvas,
     cropToRect,
     trimTransparentPixels,

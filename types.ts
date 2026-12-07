@@ -168,6 +168,8 @@ export interface ProjectState {
   brushSize: number;
   brushShape: 'square' | 'circle';
   fillContiguous: boolean;
+  wandTolerance?: number; // 0 to 255 color distance tolerance for Magic Wand
+  wandSampleAllLayers?: boolean; // Sample visible composite across all layers for Magic Wand
   pixelPerfect: boolean;
   ditheringEnabled: boolean; // For palette conversion and effects
   rotationAlgorithm: 'nearest' | 'rotsprite';

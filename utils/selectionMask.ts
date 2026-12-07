@@ -667,6 +667,134 @@ export class SelectionMask {
     return out;
   }
 
+  /**
+   * Expands (dilates) the selection outward by `radius` pixels using 8-connected morphology.
+   * O(1) fast-path for axis-aligned rectangles.
+   */
+  expand(radius: number = 1): SelectionMask {
+    const r = Math.max(0, radius | 0);
+    if (this.isEmpty || r === 0) return this.clone();
+    if (this._rect) {
+      return SelectionMask.fromRect(
+        this._rect.x - r,
+        this._rect.y - r,
+        this._rect.w + r * 2,
+        this._rect.h + r * 2,
+        this.width,
+        this.height
+      );
+    }
+
+    let current: SelectionMask = this;
+    const w = this.width;
+    const h = this.height;
+    for (let step = 0; step < r; step++) {
+      const box = current.getBoundingBox();
+      if (!box) return SelectionMask.empty(w, h);
+      const next = SelectionMask.empty(w, h);
+      const minX = Math.max(0, box.x - 1);
+      const maxX = Math.min(w - 1, box.x + box.w);
+      const minY = Math.max(0, box.y - 1);
+      const maxY = Math.min(h - 1, box.y + box.h);
+
+      for (let y = minY; y <= maxY; y++) {
+        let runStart = -1;
+        for (let x = minX; x <= maxX; x++) {
+          let hit = current.hasCoord(x, y);
+          if (!hit) {
+            for (let dy = -1; dy <= 1 && !hit; dy++) {
+              const ny = y + dy;
+              if (ny < 0 || ny >= h) continue;
+              for (let dx = -1; dx <= 1; dx++) {
+                const nx = x + dx;
+                if (nx >= 0 && nx < w && current.hasCoord(nx, ny)) {
+                  hit = true;
+                  break;
+                }
+              }
+            }
+          }
+          if (hit) {
+            if (runStart === -1) runStart = x;
+          } else if (runStart !== -1) {
+            next.addHorizontalSpan(y, runStart, x - 1);
+            runStart = -1;
+          }
+        }
+        if (runStart !== -1) {
+          next.addHorizontalSpan(y, runStart, maxX);
+        }
+      }
+      current = next;
+    }
+    return current;
+  }
+
+  /**
+   * Contracts (erodes) the selection inward by `radius` pixels using 8-connected morphology.
+   * O(1) fast-path for axis-aligned rectangles.
+   */
+  contract(radius: number = 1): SelectionMask {
+    const r = Math.max(0, radius | 0);
+    if (this.isEmpty || r === 0) return this.clone();
+    if (this._rect) {
+      const nw = this._rect.w - r * 2;
+      const nh = this._rect.h - r * 2;
+      if (nw <= 0 || nh <= 0) return SelectionMask.empty(this.width, this.height);
+      return SelectionMask.fromRect(
+        this._rect.x + r,
+        this._rect.y + r,
+        nw,
+        nh,
+        this.width,
+        this.height
+      );
+    }
+
+    let current: SelectionMask = this;
+    const w = this.width;
+    const h = this.height;
+    for (let step = 0; step < r; step++) {
+      const box = current.getBoundingBox();
+      if (!box || box.w <= 2 || box.h <= 2) return SelectionMask.empty(w, h);
+      const next = SelectionMask.empty(w, h);
+      const minX = box.x + 1;
+      const maxX = box.x + box.w - 2;
+      const minY = box.y + 1;
+      const maxY = box.y + box.h - 2;
+
+      for (let y = minY; y <= maxY; y++) {
+        let runStart = -1;
+        for (let x = minX; x <= maxX; x++) {
+          let keep = current.hasCoord(x, y);
+          if (keep) {
+            for (let dy = -1; dy <= 1 && keep; dy++) {
+              const ny = y + dy;
+              for (let dx = -1; dx <= 1; dx++) {
+                if (!current.hasCoord(x + dx, ny)) {
+                  keep = false;
+                  break;
+                }
+              }
+            }
+          }
+          if (keep) {
+            if (runStart === -1) runStart = x;
+          } else if (runStart !== -1) {
+            next.addHorizontalSpan(y, runStart, x - 1);
+            runStart = -1;
+          }
+        }
+        if (runStart !== -1) {
+          next.addHorizontalSpan(y, runStart, maxX);
+        }
+      }
+      current = next;
+      if (current.isEmpty) break;
+    }
+    return current;
+  }
+
   toArray(): number[] {
     const arr: number[] = [];
     this.forEach((idx) => arr.push(idx));
