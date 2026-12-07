@@ -178,76 +178,162 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                 isShading && (
                   <>
                     <span className="shrink-0">
-                      <kbd className="font-mono text-foreground">Click</kbd> Next shade
+                      <kbd className="font-mono text-foreground">Left</kbd> Next shade
                     </span>
                     <span className="shrink-0">
-                      <kbd className="font-mono text-foreground">Ctrl+Click</kbd> Prev shade
+                      <kbd className="font-mono text-foreground">Right / Ctrl</kbd> Prev shade
+                    </span>
+                    <span className="shrink-0">
+                      <kbd className="font-mono text-foreground">Alt</kbd> Eyedropper
+                    </span>
+                    <span className="shrink-0">
+                      <kbd className="font-mono text-foreground">Space</kbd> Pan
                     </span>
                   </>
                 )}
               {tool === 'pencil' && !isShading && (
                 <>
                   <span className="shrink-0">
-                    <kbd className="font-mono text-foreground">Shift</kbd> Line
+                    <kbd className="font-mono text-foreground">Shift</kbd> Line / Chain
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Right-Click</kbd> Secondary
                   </span>
                   <span className="shrink-0">
                     <kbd className="font-mono text-foreground">Alt</kbd> Eyedropper
                   </span>
                   <span className="shrink-0">
-                    <kbd className="font-mono text-foreground">Ctrl</kbd> Secondary
+                    <kbd className="font-mono text-foreground">Space</kbd> Pan
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Esc</kbd> Cancel
                   </span>
                 </>
               )}
               {tool === 'smudge' && (
-                <span className="shrink-0">
-                  <kbd className="font-mono text-foreground">Drag</kbd>{' '}
-                  {smudgeMode === 'push' ? 'Push pixels' : 'Smear colors'}
-                </span>
+                <>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Drag</kbd>{' '}
+                    {smudgeMode === 'push' ? 'Push pixels' : 'Smear colors'}
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Shift</kbd> Line / Chain
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Alt</kbd> Eyedropper
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Space</kbd> Pan
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Esc</kbd> Cancel
+                  </span>
+                </>
               )}
               {tool === 'line' && !isShading && (
                 <>
                   <span className="shrink-0">
-                    <kbd className="font-mono text-foreground">Shift</kbd> Snap angle
+                    <kbd className="font-mono text-foreground">Shift</kbd> 15° Snap
                   </span>
                   <span className="shrink-0">
-                    <kbd className="font-mono text-foreground">Alt</kbd> Eyedropper
+                    <kbd className="font-mono text-foreground">Alt</kbd> Center / Eyedropper
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Space</kbd> Reposition
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Right-Click</kbd> Secondary
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Esc</kbd> Cancel
                   </span>
                 </>
               )}
               {['rect', 'filled-rect', 'ellipse', 'filled-ellipse'].includes(tool) && !isShading && (
                 <>
                   <span className="shrink-0">
-                    <kbd className="font-mono text-foreground">Shift</kbd> Equal aspect
+                    <kbd className="font-mono text-foreground">Shift</kbd> 1:1
                   </span>
                   <span className="shrink-0">
-                    <kbd className="font-mono text-foreground">Alt</kbd> Eyedropper
+                    <kbd className="font-mono text-foreground">Alt</kbd> Center / Eyedropper
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Space</kbd> Reposition
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Right-Click</kbd> Secondary
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Esc</kbd> Cancel
                   </span>
                 </>
               )}
               {tool === 'eraser' && (
-                <span className="shrink-0">
-                  <kbd className="font-mono text-foreground">Shift</kbd> Line
-                </span>
+                <>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Shift</kbd> Line / Chain
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Alt</kbd> Eyedropper
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Space</kbd> Pan
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Esc</kbd> Cancel
+                  </span>
+                </>
               )}
-              {tool === 'blur' && (
-                <span className="shrink-0">
-                  <kbd className="font-mono text-foreground">R</kbd> Soften edges
-                </span>
-              )}
-              {tool === 'sharpen' && (
-                <span className="shrink-0">
-                  <kbd className="font-mono text-foreground">Shift+R</kbd> Crisp edges
-                </span>
+              {(tool === 'blur' || tool === 'sharpen') && (
+                <>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Shift</kbd> Line / Chain
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Alt</kbd> Eyedropper
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Space</kbd> Pan
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Esc</kbd> Cancel
+                  </span>
+                </>
               )}
               {tool === 'color-replace' && (
-                <span className="shrink-0">
-                  <kbd className="font-mono text-foreground">Drag</kbd> Replace secondary with primary
-                </span>
+                <>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Left</kbd> BG→FG
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Right</kbd> FG→BG
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Shift</kbd> Line / Chain
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Alt</kbd> Eyedropper
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Esc</kbd> Cancel
+                  </span>
+                </>
               )}
               {tool === 'bucket' && !isShading && (
-                <span className="shrink-0">
-                  <kbd className="font-mono text-foreground">Shift</kbd> Global fill
-                </span>
+                <>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Shift</kbd> Global fill
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Right-Click</kbd> Secondary
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Alt</kbd> Eyedropper
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Space</kbd> Pan
+                  </span>
+                </>
               )}
               {tool === 'move' && (
                 <>
@@ -288,9 +374,17 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                 </>
               )}
               {tool === 'eyedropper' && (
-                <span className="shrink-0">
-                  <kbd className="font-mono text-foreground">Alt</kbd> Set secondary
-                </span>
+                <>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Drag</kbd> Live Loupe
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Right-Click / Alt</kbd> Secondary
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Esc</kbd> Cancel
+                  </span>
+                </>
               )}
             </>
           )}

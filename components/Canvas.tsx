@@ -72,11 +72,63 @@ import {
   LiveStrokePayload,
   subscribeLiveShapePreview,
   getLiveShapePreview,
+  subscribeLiveEyedropper,
+  getLiveEyedropper,
+  getLastStrokeAnchor,
   subscribeLiveLayerOpacity,
   getLiveLayerOpacity,
   LiveLayerOpacityPreview,
 } from '../hooks/useLiveStrokeStore';
+import { getBrushContour } from '../utils/brushEngine';
 import { MIN_ZOOM, MAX_ZOOM } from '../constants';
+
+const PAINT_SECONDARY_TOOLS: ReadonlySet<ToolType> = new Set([
+  'pencil',
+  'eraser',
+  'smudge',
+  'blur',
+  'sharpen',
+  'color-replace',
+  'bucket',
+  'line',
+  'rect',
+  'filled-rect',
+  'ellipse',
+  'filled-ellipse',
+  'eyedropper',
+]);
+
+const ALT_EYEDROPPER_HOVER_TOOLS: ReadonlySet<ToolType> = new Set([
+  'pencil',
+  'eraser',
+  'smudge',
+  'blur',
+  'sharpen',
+  'color-replace',
+  'bucket',
+  'line',
+  'rect',
+  'filled-rect',
+  'ellipse',
+  'filled-ellipse',
+]);
+
+const BRUSH_CHAIN_HOVER_TOOLS: ReadonlySet<ToolType> = new Set([
+  'pencil',
+  'eraser',
+  'smudge',
+  'blur',
+  'sharpen',
+  'color-replace',
+]);
+
+const SHAPE_DRAG_TOOLS: ReadonlySet<ToolType> = new Set([
+  'line',
+  'rect',
+  'filled-rect',
+  'ellipse',
+  'filled-ellipse',
+]);
 
 const CURSOR_SVG = `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path fill-rule="evenodd" clip-rule="evenodd" d="M10 2H14V8H10V2ZM10 16H14V22H10V16ZM2 10H8V14H2V10ZM16 10H22V14H16V10ZM10 10H14V14H10V10Z" fill="white"/></svg>`;
 const CURSOR_URI = `data:image/svg+xml;utf8,${encodeURIComponent(CURSOR_SVG)}`;
@@ -334,51 +386,14 @@ function uploadDirtyRectToCanvas(
   return { x: minX, y: minY, w: rw, h: rh };
 }
 
-// Precomputed circle brush boundary contours for instant, allocation-free rendering
-const CIRCLE_CONTOUR_CACHE = new Map<number, Segment[]>();
-
+// Exact brush contour from shared brushEngine ensures preview matches painted pixels 1:1
 const getCircleContour = (size: number): Segment[] => {
-  let cached = CIRCLE_CONTOUR_CACHE.get(size);
-  if (cached) return cached;
-
-  if (size <= 1) {
-    cached = [
-      { x1: 0, y1: 0, x2: 1, y2: 0 },
-      { x1: 1, y1: 0, x2: 1, y2: 1 },
-      { x1: 0, y1: 1, x2: 1, y2: 1 },
-      { x1: 0, y1: 0, x2: 0, y2: 1 }
-    ];
-    CIRCLE_CONTOUR_CACHE.set(size, cached);
-    return cached;
+  const edges = getBrushContour(size, 'circle');
+  const segments: Segment[] = new Array(edges.length);
+  for (let i = 0; i < edges.length; i++) {
+    const e = edges[i];
+    segments[i] = { x1: e[0], y1: e[1], x2: e[2], y2: e[3] };
   }
-
-  const radiusSq = Math.pow(size / 2 - 0.1, 2);
-  const inCircle: boolean[][] = [];
-  for (let dy = 0; dy < size; dy++) {
-    inCircle[dy] = [];
-    for (let dx = 0; dx < size; dx++) {
-      const cx = dx - (size - 1) / 2;
-      const cy = dy - (size - 1) / 2;
-      inCircle[dy][dx] = (cx * cx + cy * cy <= radiusSq);
-    }
-  }
-
-  const segments: Segment[] = [];
-  for (let dy = 0; dy < size; dy++) {
-    for (let dx = 0; dx < size; dx++) {
-      if (!inCircle[dy][dx]) continue;
-      // Top edge
-      if (dy === 0 || !inCircle[dy - 1][dx]) segments.push({ x1: dx, y1: dy, x2: dx + 1, y2: dy });
-      // Bottom edge
-      if (dy === size - 1 || !inCircle[dy + 1][dx]) segments.push({ x1: dx, y1: dy + 1, x2: dx + 1, y2: dy + 1 });
-      // Left edge
-      if (dx === 0 || !inCircle[dy][dx - 1]) segments.push({ x1: dx, y1: dy, x2: dx, y2: dy + 1 });
-      // Right edge
-      if (dx === size - 1 || !inCircle[dy][dx + 1]) segments.push({ x1: dx + 1, y1: dy, x2: dx + 1, y2: dy + 1 });
-    }
-  }
-
-  CIRCLE_CONTOUR_CACHE.set(size, segments);
   return segments;
 };
 
@@ -412,6 +427,7 @@ interface CanvasProps {
   onDrawStart: (pos: Position, modifiers: Modifiers) => void;
   onDraw: (x: number, y: number, modifiers: Modifiers) => void;
   onDrawEnd: () => void;
+  onDrawCancel?: () => void;
   onSelectionUpdate: (sel: SelectionMask | null) => void;
   onMovePixels: (newSelection: SelectionMask | null, offset: Position, options?: { duplicate?: boolean }) => void;
   onRotatePixels: (newSelection: SelectionMask | null, angle: number, pivot: Position) => void;
@@ -474,9 +490,10 @@ export const Canvas: React.FC<CanvasProps> = ({
   wandSampleAllLayers = false,
   rotationAlgorithm,
   referenceImage,
-  onDrawStart, 
-  onDraw, 
+  onDrawStart,
+  onDraw,
   onDrawEnd,
+  onDrawCancel,
   onSelectionUpdate,
   onMovePixels,
   onRotatePixels,
@@ -505,6 +522,16 @@ export const Canvas: React.FC<CanvasProps> = ({
   const [transformHoverHandle, setTransformHoverHandle] = useState<TransformHandle>(null);
   const transformHoverHandleRef = useRef<TransformHandle>(null);
   const [altHoveringMove, setAltHoveringMove] = useState(false);
+  const [altHoveringPaint, setAltHoveringPaint] = useState(false);
+  const [shiftHoveringBrush, setShiftHoveringBrush] = useState(false);
+  const [spacePanMode, setSpacePanMode] = useState(false);
+  const [isPanning, setIsPanning] = useState(false);
+  const spacePanModeRef = useRef<boolean>(false);
+  const panDragRef = useRef<{ lastClientX: number; lastClientY: number } | null>(null);
+  const activeDrawSecondaryRef = useRef<boolean>(false);
+  const spaceHeldDuringDrawRef = useRef<boolean>(false);
+  const lastDrawClientRef = useRef<{ x: number; y: number } | null>(null);
+  const isDrawingRef = useRef<boolean>(false);
   const [selectionHoverMoveOutline, setSelectionHoverMoveOutline] = useState(false);
   const [customPivot, setCustomPivot] = useState<Position | null>(null);
   const customPivotRef = useRef<Position | null>(null);
@@ -696,12 +723,15 @@ export const Canvas: React.FC<CanvasProps> = ({
     setCustomPivot(null);
   }, [selection, activeLayerId, activeFrameIndex, projectId]);
   
-  const callbacks = useRef({ onDrawStart, onDraw, onDrawEnd });
+  const callbacks = useRef({ onDrawStart, onDraw, onDrawEnd, onDrawCancel });
   useEffect(() => {
-    callbacks.current = { onDrawStart, onDraw, onDrawEnd };
-  }, [onDrawStart, onDraw, onDrawEnd]);
+    callbacks.current = { onDrawStart, onDraw, onDrawEnd, onDrawCancel };
+  }, [onDrawStart, onDraw, onDrawEnd, onDrawCancel]);
 
   const [isDrawing, setIsDrawing] = useState(false);
+  useLayoutEffect(() => {
+    isDrawingRef.current = isDrawing;
+  }, [isDrawing]);
   const cursorPosRef = useRef<Position | null>(null);
   const uiRafIdRef = useRef<number | null>(null);
   const [showCursor, setShowCursor] = useState(false);
@@ -1232,9 +1262,19 @@ export const Canvas: React.FC<CanvasProps> = ({
   );
 
   const handlePointerDown = (clientX: number, clientY: number, modifiers: Modifiers, button: number = 0) => {
-    if (button !== 0 && button !== -1) return; // Support touch (-1 usually or treat as 0)
     refreshContainerRect();
-    
+
+    // Middle-mouse-button OR Spacebar + Left-Drag panning (Photoshop / Affinity / Aseprite standard)
+    if (button === 1 || (button === 0 && spacePanModeRef.current)) {
+      panDragRef.current = { lastClientX: clientX, lastClientY: clientY };
+      setIsPanning(true);
+      return;
+    }
+
+    const isRightClick = button === 2;
+    if (isRightClick && !PAINT_SECONDARY_TOOLS.has(tool)) return;
+    if (button !== 0 && button !== -1 && !isRightClick) return; // Support left, touch (-1), and paint right-click (2)
+
     const coords = getPixelCoords(clientX, clientY);
     if (!coords) return;
     const { x, y } = coords;
@@ -1565,9 +1605,18 @@ export const Canvas: React.FC<CanvasProps> = ({
     }
 
     if (x >= 0 && x < width && y >= 0 && y < height) {
+      const drawModifiers: Modifiers = {
+        ...modifiers,
+        secondary: isRightClick,
+        space: false,
+      };
+      activeDrawSecondaryRef.current = isRightClick;
+      spaceHeldDuringDrawRef.current = false;
+      lastDrawClientRef.current = { x: clientX, y: clientY };
+      isDrawingRef.current = true;
       setIsDrawing(true);
-      callbacks.current.onDrawStart({x, y}, modifiers);
-      callbacks.current.onDraw(x, y, modifiers);
+      callbacks.current.onDrawStart({ x, y }, drawModifiers);
+      callbacks.current.onDraw(x, y, drawModifiers);
     }
   };
 
@@ -1631,11 +1680,40 @@ export const Canvas: React.FC<CanvasProps> = ({
       renderUIRef.current();
       return true;
     }
+    if (isDrawingRef.current) {
+      isDrawingRef.current = false;
+      activeDrawSecondaryRef.current = false;
+      spaceHeldDuringDrawRef.current = false;
+      lastDrawClientRef.current = null;
+      setIsDrawing(false);
+      setStartPos(null);
+      setPolyPoints([]);
+      callbacks.current.onDrawCancel?.();
+      renderUIRef.current();
+      return true;
+    }
     return false;
   }, [releaseTransformPreview, onCropRectChange]);
 
   const handlePointerMove = (clientX: number, clientY: number, modifiers: Modifiers) => {
     updateCustomCursor(clientX, clientY);
+
+    // Imperative 60fps hand panning (Space+Drag or Middle-Mouse-Button Drag)
+    const activePanDrag = panDragRef.current;
+    if (activePanDrag) {
+      const dx = clientX - activePanDrag.lastClientX;
+      const dy = clientY - activePanDrag.lastClientY;
+      activePanDrag.lastClientX = clientX;
+      activePanDrag.lastClientY = clientY;
+      if (dx !== 0 || dy !== 0) {
+        panRef.current = { x: panRef.current.x + dx, y: panRef.current.y + dy };
+        syncViewportDom();
+        presentArtViewportRef.current();
+        renderUIRef.current();
+      }
+      return;
+    }
+
     const coords = getPixelCoords(clientX, clientY);
     const activeDrag = transformDragRef.current;
     const activeSelDrag = selectionDragRef.current;
@@ -1992,19 +2070,36 @@ export const Canvas: React.FC<CanvasProps> = ({
     }
 
     if (isDrawing) {
-      if (['line', 'rect', 'filled-rect', 'ellipse', 'filled-ellipse'].includes(tool)) {
+      lastDrawClientRef.current = { x: clientX, y: clientY };
+      const drawModifiers: Modifiers = {
+        ...modifiers,
+        secondary: activeDrawSecondaryRef.current,
+        space: spaceHeldDuringDrawRef.current,
+      };
+      if (SHAPE_DRAG_TOOLS.has(tool) || tool === 'eyedropper' || getLiveEyedropper() !== null) {
         const cx = Math.max(0, Math.min(width - 1, x));
         const cy = Math.max(0, Math.min(height - 1, y));
-        callbacks.current.onDraw(cx, cy, modifiers);
+        callbacks.current.onDraw(cx, cy, drawModifiers);
       } else if (['pencil', 'eraser', 'smudge', 'blur', 'sharpen', 'color-replace'].includes(tool)) {
+        const cx = Math.max(0, Math.min(width - 1, x));
+        const cy = Math.max(0, Math.min(height - 1, y));
         if (x >= 0 && x < width && y >= 0 && y < height) {
-          callbacks.current.onDraw(x, y, modifiers);
+          callbacks.current.onDraw(x, y, drawModifiers);
+        } else if (modifiers.shift) {
+          // Allow Shift-line drag smoothly to the canvas border when cursor crosses outside
+          callbacks.current.onDraw(cx, cy, drawModifiers);
         }
       }
     }
   };
 
   const handlePointerUp = () => {
+    if (panDragRef.current) {
+      panDragRef.current = null;
+      setIsPanning(false);
+      setPan({ ...panRef.current });
+      return;
+    }
     const cDrag = cropDragRef.current;
     if (cDrag) {
       cropDragRef.current = null;
@@ -2123,6 +2218,10 @@ export const Canvas: React.FC<CanvasProps> = ({
     }
 
     if (isDrawing) {
+      isDrawingRef.current = false;
+      activeDrawSecondaryRef.current = false;
+      spaceHeldDuringDrawRef.current = false;
+      lastDrawClientRef.current = null;
       setIsDrawing(false);
       setStartPos(null);
       setPolyPoints([]);
@@ -2170,9 +2269,9 @@ export const Canvas: React.FC<CanvasProps> = ({
     };
   });
 
-  // Window-level capture during Crop, Transform, or Selection drags so dragging past the
-  // canvas viewport edge never prematurely commits, and Escape / Space / Alt / Shift work live.
-  const isModalDragActive = isCropDragging || activeTransformMode !== null || isSelectionDragging;
+  // Window-level capture during Crop, Transform, Selection, Drawing, or Panning drags so dragging
+  // past the canvas viewport edge never prematurely cuts off a stroke, and Escape / Space / Alt / Shift work live.
+  const isModalDragActive = isCropDragging || activeTransformMode !== null || isSelectionDragging || isDrawing || isPanning;
   useEffect(() => {
     if (!isModalDragActive) return;
 
@@ -2194,25 +2293,33 @@ export const Canvas: React.FC<CanvasProps> = ({
         pointerHandlersRef.current.cancelActiveDrag();
         return;
       }
-      // Live Space-drag to reposition marquee while drawing
-      if (e.code === 'Space' && selectionDragRef.current) {
-        const sDrag = selectionDragRef.current;
-        if (sDrag.kind === 'rect' || sDrag.kind === 'ellipse') {
-          e.preventDefault();
-          if (!sDrag.spaceDragging) {
-            sDrag.spaceDragging = true;
-            const curCoords = getPixelCoords(sDrag.lastClientX, sDrag.lastClientY);
-            sDrag.spaceAnchorPixel = curCoords ?? {
-              x: sDrag.currentPixel.x + sDrag.spaceOffsetX,
-              y: sDrag.currentPixel.y + sDrag.spaceOffsetY,
-            };
-            scheduleRenderUI();
+      // Live Space-drag to reposition marquee OR shape origin while drawing
+      if (e.code === 'Space') {
+        if (selectionDragRef.current) {
+          const sDrag = selectionDragRef.current;
+          if (sDrag.kind === 'rect' || sDrag.kind === 'ellipse') {
+            e.preventDefault();
+            if (!sDrag.spaceDragging) {
+              sDrag.spaceDragging = true;
+              const curCoords = getPixelCoords(sDrag.lastClientX, sDrag.lastClientY);
+              sDrag.spaceAnchorPixel = curCoords ?? {
+                x: sDrag.currentPixel.x + sDrag.spaceOffsetX,
+                y: sDrag.currentPixel.y + sDrag.spaceOffsetY,
+              };
+              scheduleRenderUI();
+            }
           }
+          return;
         }
-        return;
+        if (isDrawingRef.current && SHAPE_DRAG_TOOLS.has(tool)) {
+          e.preventDefault();
+          e.stopPropagation();
+          spaceHeldDuringDrawRef.current = true;
+          return;
+        }
       }
-      // Live Shift / Alt toggle without needing mouse movement
-      if (e.key === 'Shift' || e.key === 'Alt') {
+      // Live Shift / Alt / Control toggle without needing mouse movement
+      if (e.key === 'Shift' || e.key === 'Alt' || e.key === 'Control') {
         const tDrag = transformDragRef.current;
         const sDrag = selectionDragRef.current;
         if (tDrag) {
@@ -2229,17 +2336,34 @@ export const Canvas: React.FC<CanvasProps> = ({
             alt: e.altKey,
             meta: e.metaKey,
           });
+        } else if (isDrawingRef.current && lastDrawClientRef.current) {
+          pointerHandlersRef.current.handlePointerMove(
+            lastDrawClientRef.current.x,
+            lastDrawClientRef.current.y,
+            {
+              shift: e.shiftKey,
+              ctrl: e.ctrlKey,
+              alt: e.altKey,
+              meta: e.metaKey,
+            }
+          );
         }
       }
     };
     const onWinKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && selectionDragRef.current?.spaceDragging) {
-        selectionDragRef.current.spaceDragging = false;
-        selectionDragRef.current.spaceAnchorPixel = null;
-        scheduleRenderUI();
-        return;
+      if (e.code === 'Space') {
+        if (selectionDragRef.current?.spaceDragging) {
+          selectionDragRef.current.spaceDragging = false;
+          selectionDragRef.current.spaceAnchorPixel = null;
+          scheduleRenderUI();
+          return;
+        }
+        if (spaceHeldDuringDrawRef.current) {
+          spaceHeldDuringDrawRef.current = false;
+          return;
+        }
       }
-      if (e.key === 'Shift' || e.key === 'Alt') {
+      if (e.key === 'Shift' || e.key === 'Alt' || e.key === 'Control') {
         const tDrag = transformDragRef.current;
         const sDrag = selectionDragRef.current;
         if (tDrag) {
@@ -2256,6 +2380,17 @@ export const Canvas: React.FC<CanvasProps> = ({
             alt: e.altKey,
             meta: e.metaKey,
           });
+        } else if (isDrawingRef.current && lastDrawClientRef.current) {
+          pointerHandlersRef.current.handlePointerMove(
+            lastDrawClientRef.current.x,
+            lastDrawClientRef.current.y,
+            {
+              shift: e.shiftKey,
+              ctrl: e.ctrlKey,
+              alt: e.altKey,
+              meta: e.metaKey,
+            }
+          );
         }
       }
     };
@@ -2270,7 +2405,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       window.removeEventListener('keydown', onWinKeyDown, true);
       window.removeEventListener('keyup', onWinKeyUp, true);
     };
-  }, [isModalDragActive, getPixelCoords, scheduleRenderUI]);
+  }, [isModalDragActive, tool, getPixelCoords, scheduleRenderUI]);
 
   // Keyboard ergonomics for in-progress Polygonal Lasso (Backspace = undo point, Enter = close, Escape = cancel)
   useEffect(() => {
@@ -2318,27 +2453,81 @@ export const Canvas: React.FC<CanvasProps> = ({
     };
   }, [tool, polyPoints, width, height, scheduleRenderUI]);
 
-  // Track Alt key while Move tool is hovered so cursor switches between move/copy live
+  // Track Space (Hand Pan), Alt (Move Duplicate / Paint Eyedropper), and Shift (Brush Line Chain preview)
   useEffect(() => {
-    if (tool !== 'move') {
-      if (altHoveringMove) setAltHoveringMove(false);
-      return;
-    }
-    const onKey = (e: KeyboardEvent) => {
+    const isTypingTarget = (target: EventTarget | null) => {
+      if (!(target instanceof HTMLElement)) return false;
+      return (
+        target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable
+      );
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Alt') {
-        setAltHoveringMove(e.altKey);
+        if (tool === 'move') setAltHoveringMove(true);
+        if (ALT_EYEDROPPER_HOVER_TOOLS.has(tool) && !isDrawingRef.current) {
+          setAltHoveringPaint(true);
+          scheduleRenderUI();
+        }
+      } else if (e.key === 'Shift') {
+        if (BRUSH_CHAIN_HOVER_TOOLS.has(tool) && !isDrawingRef.current) {
+          setShiftHoveringBrush(true);
+          scheduleRenderUI();
+        }
+      } else if (e.code === 'Space') {
+        if (
+          !isTypingTarget(e.target) &&
+          !isDrawingRef.current &&
+          !selectionDragRef.current &&
+          !transformDragRef.current &&
+          !cropDragRef.current
+        ) {
+          e.preventDefault();
+          if (!spacePanModeRef.current) {
+            spacePanModeRef.current = true;
+            setSpacePanMode(true);
+          }
+        }
       }
     };
-    const onBlur = () => setAltHoveringMove(false);
-    window.addEventListener('keydown', onKey);
-    window.addEventListener('keyup', onKey);
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Alt') {
+        setAltHoveringMove(false);
+        setAltHoveringPaint(false);
+        scheduleRenderUI();
+      } else if (e.key === 'Shift') {
+        setShiftHoveringBrush(false);
+        scheduleRenderUI();
+      } else if (e.code === 'Space') {
+        if (spacePanModeRef.current) {
+          spacePanModeRef.current = false;
+          setSpacePanMode(false);
+        }
+      }
+    };
+
+    const onBlur = () => {
+      setAltHoveringMove(false);
+      setAltHoveringPaint(false);
+      setShiftHoveringBrush(false);
+      spacePanModeRef.current = false;
+      setSpacePanMode(false);
+      scheduleRenderUI();
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', onBlur);
     return () => {
-      window.removeEventListener('keydown', onKey);
-      window.removeEventListener('keyup', onKey);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
     };
-  }, [tool, altHoveringMove]);
+  }, [tool, scheduleRenderUI]);
 
   const handleWheel = useCallback((e: WheelEvent) => {
     e.preventDefault();
@@ -3960,11 +4149,18 @@ export const Canvas: React.FC<CanvasProps> = ({
     return subscribeLiveLayerOpacity(handleLiveOpacity);
   }, [presentArtViewport]);
 
-  // Subscribe to lightweight live filled-shape vector previews (zero React re-renders during drag)
+  // Subscribe to lightweight live shape & eyedropper loupe previews (zero React re-renders during drag)
   useEffect(() => {
-    return subscribeLiveShapePreview(() => {
+    const unsubShape = subscribeLiveShapePreview(() => {
       scheduleRenderUI();
     });
+    const unsubEye = subscribeLiveEyedropper(() => {
+      scheduleRenderUI();
+    });
+    return () => {
+      unsubShape();
+      unsubEye();
+    };
   }, [scheduleRenderUI]);
 
   // UI Rendering Effect (Grid, Selection, Shape Preview, Brush)
@@ -4587,9 +4783,10 @@ export const Canvas: React.FC<CanvasProps> = ({
       ctx.restore();
     }
 
-    // 5b. Draw Live Filled-Shape Vector Preview (instant GPU overlay for 4K filled-rect / filled-ellipse)
+    // 5b. Draw Live Shape / Line Vector Preview & On-Canvas Dimension/Angle HUD Pill
     const shapePreview = getLiveShapePreview();
     if (shapePreview && shapePreview.projectId === projectId) {
+      if (shapePreview.renderVectorFill && (shapePreview.tool === 'filled-rect' || shapePreview.tool === 'filled-ellipse')) {
         const rects: { l: number; t: number; r: number; b: number }[] = [
           { l: shapePreview.left, t: shapePreview.top, r: shapePreview.right, b: shapePreview.bottom },
         ];
@@ -4640,7 +4837,8 @@ export const Canvas: React.FC<CanvasProps> = ({
         }
 
         ctx.save();
-        ctx.globalAlpha = shapePreview.isShading ? 0.25 : 0.65;
+        const op = shapePreview.opacity ?? 1;
+        ctx.globalAlpha = shapePreview.isShading ? 0.25 : Math.max(0.12, Math.min(0.85, op * 0.72));
         ctx.fillStyle = shapePreview.isShading ? '#ffffff' : shapePreview.colorHex;
         ctx.fill();
         ctx.restore();
@@ -4654,52 +4852,253 @@ export const Canvas: React.FC<CanvasProps> = ({
         ctx.strokeStyle = '#ffffff';
         ctx.stroke();
         ctx.restore();
+      }
+
+      // Live HUD Pill (W × H px for Rect/Ellipse, Length + Angle for Line)
+      const vw = containerSize.width || canvas.width / dpr;
+      const vh = containerSize.height || canvas.height / dpr;
+      let hudText: string;
+      let anchorSx: number;
+      let anchorSy: number;
+      if (shapePreview.tool === 'line') {
+        const dx = shapePreview.x1 - shapePreview.x0;
+        const dy = shapePreview.y1 - shapePreview.y0;
+        const lenPx = Math.round(Math.hypot(dx, dy) + 1);
+        const degRaw = (Math.atan2(-dy, dx) * 180) / Math.PI;
+        const deg = Math.round(degRaw);
+        hudText = `${lenPx} px  ·  ${deg}°  (${dx >= 0 ? '+' : ''}${dx}, ${dy >= 0 ? '+' : ''}${dy})`;
+        anchorSx = px + ((shapePreview.x0 + shapePreview.x1 + 1) / 2) * z;
+        anchorSy = py + Math.min(shapePreview.y0, shapePreview.y1) * z;
+      } else {
+        const wPx = shapePreview.right - shapePreview.left + 1;
+        const hPx = shapePreview.bottom - shapePreview.top + 1;
+        hudText = `${wPx} × ${hPx} px`;
+        anchorSx = px + ((shapePreview.left + shapePreview.right + 1) / 2) * z;
+        anchorSy = py + shapePreview.top * z;
+      }
+
+      ctx.save();
+      ctx.font = '600 11px "JetBrains Mono", ui-monospace, monospace';
+      const tw = ctx.measureText(hudText).width;
+      const pillW = Math.ceil(tw + 16);
+      const pillH = 22;
+      let pillX = anchorSx - pillW / 2;
+      let pillY = anchorSy - pillH - 10;
+      if (pillY < 10) {
+        pillY = py + (shapePreview.bottom + 1) * z + 10;
+      }
+      pillX = Math.max(10, Math.min(vw - pillW - 10, pillX));
+      pillY = Math.max(10, Math.min(vh - pillH - 10, pillY));
+
+      ctx.fillStyle = 'rgba(20, 20, 23, 0.92)';
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(pillX, pillY, pillW, pillH, 5);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#f4f4f5';
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'center';
+      ctx.fillText(hudText, pillX + pillW / 2, pillY + pillH / 2 + 0.5);
+      ctx.restore();
     }
 
-    // 6. Draw Brush Preview (Optimized with direct rect & contour caching)
-    const isBrushTool = ['pencil', 'eraser', 'smudge', 'blur', 'sharpen', 'color-replace'].includes(tool);
-    const isOtherToolWithPreview = ['bucket', 'line', 'rect', 'filled-rect', 'ellipse', 'filled-ellipse', 'eyedropper'].includes(tool);
-    if (cursorPos && !drag && (isBrushTool || (!isDrawing && isOtherToolWithPreview))) {
-        const { x, y } = cursorPos;
-        const size = (tool === 'bucket' || tool === 'eyedropper') ? 1 : brushSize;
-        const startOffset = Math.floor(size / 2);
-        const variants = [{ x, y }];
-        if (symmetryX) variants.push({ x: width - 1 - x, y: y });
-        if (symmetryY) variants.push({ x: x, y: height - 1 - y });
-        if (symmetryX && symmetryY) variants.push({ x: width - 1 - x, y: height - 1 - y });
-
+    // 5c. Shift-Hover Straight-Line Chain Guide (from previous stroke end to cursor)
+    if (shiftHoveringBrush && !isDrawing && cursorPos && BRUSH_CHAIN_HOVER_TOOLS.has(tool)) {
+      const anchor = getLastStrokeAnchor();
+      if (
+        anchor &&
+        anchor.projectId === projectId &&
+        anchor.layerId === activeLayerId &&
+        anchor.frameIndex === activeFrameIndex &&
+        anchor.tool === tool
+      ) {
+        const ax = px + (anchor.x + 0.5) * z;
+        const ay = py + (anchor.y + 0.5) * z;
+        const bx = px + (cursorPos.x + 0.5) * z;
+        const by = py + (cursorPos.y + 0.5) * z;
         ctx.save();
-        ctx.translate(px, py);
         ctx.beginPath();
-        
-        const isSquare = brushShape === 'square' || size <= 1 || ['bucket', 'eyedropper'].includes(tool);
-
-        if (isSquare) {
-          variants.forEach(variant => {
-            const bx = (variant.x - startOffset) * z;
-            const by = (variant.y - startOffset) * z;
-            const bw = size * z;
-            ctx.rect(bx, by, bw, bw);
-          });
-        } else {
-          const circleSegments = getCircleContour(size);
-          variants.forEach(variant => {
-            const ox = (variant.x - startOffset) * z;
-            const oy = (variant.y - startOffset) * z;
-            for (let i = 0; i < circleSegments.length; i++) {
-              const seg = circleSegments[i];
-              ctx.moveTo(ox + seg.x1 * z, oy + seg.y1 * z);
-              ctx.lineTo(ox + seg.x2 * z, oy + seg.y2 * z);
-            }
-          });
-        }
-        ctx.strokeStyle = 'rgba(0, 0, 0, 0.78)';
+        ctx.moveTo(ax, ay);
+        ctx.lineTo(bx, by);
         ctx.lineWidth = 2.5;
+        ctx.setLineDash([]);
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.65)';
         ctx.stroke();
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.95)';
+        ctx.lineWidth = 1.25;
+        ctx.setLineDash([5, 4]);
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.arc(ax, ay, 3, 0, Math.PI * 2);
+        ctx.fillStyle = '#38bdf8';
+        ctx.fill();
+        ctx.strokeStyle = '#09090b';
         ctx.lineWidth = 1;
         ctx.stroke();
         ctx.restore();
+      }
+    }
+
+    // 5d. Photoshop / Affinity-Style Dual-Ring Eyedropper Color Loupe
+    const eyePreview = getLiveEyedropper();
+    if (eyePreview && eyePreview.projectId === projectId) {
+      const vw = containerSize.width || canvas.width / dpr;
+      const vh = containerSize.height || canvas.height / dpr;
+      const targetSx = px + (eyePreview.x + 0.5) * z;
+      const targetSy = py + (eyePreview.y + 0.5) * z;
+
+      const outerR = 30;
+      const innerR = 19;
+      let cx = targetSx;
+      let cy = targetSy - outerR - 18;
+      if (cy - outerR < 10) {
+        cy = targetSy + outerR + 18;
+      }
+      cx = Math.max(outerR + 12, Math.min(vw - outerR - 12, cx));
+      cy = Math.max(outerR + 12, Math.min(vh - outerR - 38, cy));
+
+      ctx.save();
+      // Subtle highlight square around the sampled pixel
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)';
+      ctx.lineWidth = 2.5;
+      ctx.strokeRect(px + eyePreview.x * z, py + eyePreview.y * z, Math.max(1, z), Math.max(1, z));
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(px + eyePreview.x * z, py + eyePreview.y * z, Math.max(1, z), Math.max(1, z));
+
+      // Drop shadow for loupe ring
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
+      ctx.shadowBlur = 10;
+      ctx.shadowOffsetY = 2;
+
+      // Top half-ring: newly sampled color
+      ctx.beginPath();
+      ctx.arc(cx, cy, outerR, Math.PI, Math.PI * 2, false);
+      ctx.arc(cx, cy, innerR, Math.PI * 2, Math.PI, true);
+      ctx.closePath();
+      ctx.fillStyle = eyePreview.pickedHex ?? '#27272a';
+      ctx.fill();
+
+      // Bottom half-ring: previous FG/BG color for instant comparison
+      ctx.shadowBlur = 0;
+      ctx.shadowOffsetY = 0;
+      ctx.beginPath();
+      ctx.arc(cx, cy, outerR, 0, Math.PI, false);
+      ctx.arc(cx, cy, innerR, Math.PI, 0, true);
+      ctx.closePath();
+      ctx.fillStyle = eyePreview.previousHex;
+      ctx.fill();
+
+      // Inner center preview fill
+      ctx.beginPath();
+      ctx.arc(cx, cy, innerR - 1, 0, Math.PI * 2);
+      ctx.fillStyle = eyePreview.pickedHex ?? '#18181b';
+      ctx.fill();
+
+      // Crisp inner & outer divider borders
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.78)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(cx, cy, outerR, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(cx, cy, outerR - 0.5, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(cx, cy, innerR, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Horizontal split ticks between new (top) and previous (bottom)
+      ctx.beginPath();
+      ctx.moveTo(cx - outerR, cy);
+      ctx.lineTo(cx - innerR, cy);
+      ctx.moveTo(cx + innerR, cy);
+      ctx.lineTo(cx + outerR, cy);
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.75)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      // Attached hex & FG/BG badge below loupe
+      const badgeTarget = eyePreview.target === 'secondary' ? 'BG' : 'FG';
+      const alphaPct = Math.round((eyePreview.alpha / 255) * 100);
+      const hexLabel = eyePreview.pickedHex
+        ? `${badgeTarget} ${eyePreview.pickedHex.toUpperCase()}${alphaPct < 100 ? ` · ${alphaPct}%` : ''}`
+        : `${badgeTarget} Transparent`;
+      ctx.font = '600 10.5px "JetBrains Mono", ui-monospace, monospace';
+      const bw = Math.ceil(ctx.measureText(hexLabel).width + 14);
+      const bh = 20;
+      const bx = Math.max(8, Math.min(vw - bw - 8, cx - bw / 2));
+      const by = Math.min(vh - bh - 8, cy + outerR + 6);
+
+      ctx.fillStyle = 'rgba(20, 20, 23, 0.94)';
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(bx, by, bw, bh, 5);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#f4f4f5';
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'center';
+      ctx.fillText(hexLabel, bx + bw / 2, by + bh / 2 + 0.5);
+      ctx.restore();
+    }
+
+    // 6. Draw Brush Preview (Exact symmetric contour matching brushEngine)
+    const isBrushTool = ['pencil', 'eraser', 'smudge', 'blur', 'sharpen', 'color-replace'].includes(tool);
+    const isOtherToolWithPreview = ['bucket', 'line', 'rect', 'filled-rect', 'ellipse', 'filled-ellipse', 'eyedropper'].includes(tool);
+    if (cursorPos && !drag && !spacePanMode && !isPanning && !eyePreview && (isBrushTool || (!isDrawing && isOtherToolWithPreview))) {
+      const { x, y } = cursorPos;
+      const effectivePickingHover = altHoveringPaint || tool === 'eyedropper';
+      const size = (effectivePickingHover || tool === 'bucket') ? 1 : brushSize;
+      const startOffset = Math.floor(size / 2);
+      const variants = [{ x, y }];
+      if (!effectivePickingHover) {
+        if (symmetryX) variants.push({ x: width - 1 - x, y });
+        if (symmetryY) variants.push({ x, y: height - 1 - y });
+        if (symmetryX && symmetryY) variants.push({ x: width - 1 - x, y: height - 1 - y });
+      }
+
+      ctx.save();
+      ctx.translate(px, py);
+      ctx.beginPath();
+
+      const isSquare = brushShape === 'square' || size <= 1 || effectivePickingHover || tool === 'bucket';
+
+      if (isSquare) {
+        variants.forEach(variant => {
+          const bx = (variant.x - startOffset) * z;
+          const by = (variant.y - startOffset) * z;
+          const bw = size * z;
+          ctx.rect(bx, by, bw, bw);
+        });
+      } else {
+        const circleSegments = getCircleContour(size);
+        variants.forEach(variant => {
+          const ox = (variant.x - startOffset) * z;
+          const oy = (variant.y - startOffset) * z;
+          for (let i = 0; i < circleSegments.length; i++) {
+            const seg = circleSegments[i];
+            ctx.moveTo(ox + seg.x1 * z, oy + seg.y1 * z);
+            ctx.lineTo(ox + seg.x2 * z, oy + seg.y2 * z);
+          }
+        });
+      }
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.78)';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+      ctx.strokeStyle = effectivePickingHover ? '#38bdf8' : 'rgba(255, 255, 255, 0.95)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.restore();
     }
 
     // 7. Interactive Crop Overlay (Darkened Scrim, Expansion Preview, Guides, Pro Handles & Live Readout)
@@ -4928,7 +5327,7 @@ export const Canvas: React.FC<CanvasProps> = ({
     }
 
     ctx.restore();
-  }, [projectId, containerSize, showGrid, width, height, symmetryX, symmetryY, tool, brushSize, brushShape, selectionMask, selectionBorderSegments, selectionBoundingBox, transformTargetBox, transformHoverHandle, customPivot, startPos, polyPoints, isDrawing, isSelectionDragging, activeTransformMode, cropRect, cropGuideMode, cropHoverHandle]);
+  }, [projectId, activeLayerId, activeFrameIndex, containerSize, showGrid, width, height, symmetryX, symmetryY, tool, brushSize, brushShape, selectionMask, selectionBorderSegments, selectionBoundingBox, transformTargetBox, transformHoverHandle, customPivot, startPos, polyPoints, isDrawing, isSelectionDragging, activeTransformMode, cropRect, cropGuideMode, cropHoverHandle, altHoveringPaint, shiftHoveringBrush, spacePanMode, isPanning]);
 
   useLayoutEffect(() => {
     renderUIRef.current = renderUI;
@@ -4980,20 +5379,26 @@ export const Canvas: React.FC<CanvasProps> = ({
     selectionDragRef.current?.kind === 'move-outline' ||
     (selectionHoverMoveOutline &&
       ['rect-select', 'ellipse-select', 'lasso-select', 'poly-lasso-select', 'magic-wand'].includes(tool));
-  const effectiveCursor = isCropTool
-    ? getCropHandleCursor(cropHoverHandle)
-    : isMoveTool
-      ? getTransformHandleCursor(transformHoverHandle, {
-          altDuplicate: altHoveringMove,
-          hasTarget: Boolean(transformTargetBox),
-        })
-      : isSelectionMoveOutline
-        ? 'move'
-        : showCursor && useCustomCursor
-          ? 'none'
-          : 'crosshair';
+  const effectiveCursor = isPanning
+    ? 'grabbing'
+    : spacePanMode
+      ? 'grab'
+      : isCropTool
+        ? getCropHandleCursor(cropHoverHandle)
+        : isMoveTool
+          ? getTransformHandleCursor(transformHoverHandle, {
+              altDuplicate: altHoveringMove,
+              hasTarget: Boolean(transformTargetBox),
+            })
+          : isSelectionMoveOutline
+            ? 'move'
+            : altHoveringPaint
+              ? 'crosshair'
+              : showCursor && useCustomCursor
+                ? 'none'
+                : 'crosshair';
   const showPixelCrosshair =
-    showCursor && useCustomCursor && !isCropTool && !isMoveTool && !isSelectionMoveOutline;
+    showCursor && useCustomCursor && !isPanning && !spacePanMode && !altHoveringPaint && !isCropTool && !isMoveTool && !isSelectionMoveOutline;
   const cropChanged = cropRect ? !isFullCanvasCrop(cropRect, width, height) : false;
 
   return (
@@ -5001,19 +5406,23 @@ export const Canvas: React.FC<CanvasProps> = ({
         ref={containerRef}
         className="w-full h-full flex-1 bg-canvas overflow-hidden relative shadow-inner border-l border-r border-background touch-none"
         style={{ cursor: effectiveCursor }}
+        onContextMenu={(e) => e.preventDefault()}
         onMouseEnter={(e) => { refreshContainerRect(); mousePosRef.current = { x: e.clientX, y: e.clientY }; setShowCursor(true); }}
         onMouseLeave={() => {
           setShowCursor(false);
-          cursorPosRef.current = null;
-          lastReportedCoordsRef.current = null;
-          scheduleRenderUI();
-          if (onMousePosUpdate) onMousePosUpdate(null);
-          if (!cropDragRef.current && !transformDragRef.current && !selectionDragRef.current) {
+          if (!isDrawingRef.current && !panDragRef.current) {
+            cursorPosRef.current = null;
+            lastReportedCoordsRef.current = null;
+            scheduleRenderUI();
+            if (onMousePosUpdate) onMousePosUpdate(null);
+          }
+          if (!cropDragRef.current && !transformDragRef.current && !selectionDragRef.current && !isDrawingRef.current && !panDragRef.current) {
             handlePointerUp();
           }
         }}
         onMouseDown={(e) => {
           if (e.target instanceof Element && e.target.closest('[data-canvas-ui]')) return;
+          if (e.button === 1) e.preventDefault();
           handlePointerDown(e.clientX, e.clientY, getModifiers(e), e.button);
         }}
         onMouseMove={(e) => handlePointerMove(e.clientX, e.clientY, getModifiers(e))}
@@ -5032,10 +5441,10 @@ export const Canvas: React.FC<CanvasProps> = ({
                 screen.sx,
                 screen.sy,
                 transformTargetBox,
+                curPivot,
                 panRef.current.x,
                 panRef.current.y,
-                zoomRef.current,
-                curPivot
+                zoomRef.current
               );
               if (hit === 'pivot') {
                 customPivotRef.current = null;

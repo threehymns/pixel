@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Allotment } from 'allotment';
-import { ProjectState, SelectionMode, ToolType } from '../types';
+import { ColorMode, ProjectState, SelectionMode, ToolType } from '../types';
 import { SelectionMask } from '../utils';
 import { MAX_BRUSH_SIZE, SELECTION_TOOLS } from '../constants';
 import { DragZonePosition } from '../hooks/useLayout';
@@ -100,6 +100,17 @@ const BRUSH_OPTION_TOOLS: ToolType[] = [
   'filled-ellipse',
   'blur',
   'sharpen',
+  'color-replace',
+];
+const OPACITY_OPTION_TOOLS: ToolType[] = [
+  'pencil',
+  'eraser',
+  'line',
+  'rect',
+  'filled-rect',
+  'ellipse',
+  'filled-ellipse',
+  'bucket',
   'color-replace',
 ];
 const DOCK_SLOTS = ['left', 'right', 'bottom'] as const;
@@ -680,6 +691,7 @@ const ToolRail: React.FC<ToolRailProps> = ({
 
 interface ToolOptionsBarProps {
   tool: ToolType;
+  colorMode: ColorMode;
   inkType: 'simple' | 'shading';
   shades: string[];
   primaryColor: string;
@@ -687,10 +699,16 @@ interface ToolOptionsBarProps {
   symmetryY: boolean;
   brushSize: number;
   brushShape: 'square' | 'circle';
+  brushOpacity: number;
   pixelPerfect: boolean;
   smudgeMode?: 'blend' | 'push';
   smudgeStrength?: number;
+  effectStrength: number;
+  colorReplaceTolerance: number;
   fillContiguous: boolean;
+  fillTolerance: number;
+  fillSampleAllLayers: boolean;
+  eyedropperSampleAllLayers: boolean;
   selectionMode: SelectionMode;
   wandTolerance: number;
   wandSampleAllLayers: boolean;
@@ -716,6 +734,7 @@ interface ToolOptionsBarProps {
 
 const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
   tool,
+  colorMode,
   inkType,
   shades,
   primaryColor,
@@ -723,10 +742,16 @@ const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
   symmetryY,
   brushSize,
   brushShape,
+  brushOpacity,
   pixelPerfect,
   smudgeMode,
   smudgeStrength,
+  effectStrength,
+  colorReplaceTolerance,
   fillContiguous,
+  fillTolerance,
+  fillSampleAllLayers,
+  eyedropperSampleAllLayers,
   selectionMode,
   wandTolerance,
   wandSampleAllLayers,
@@ -1227,6 +1252,71 @@ const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
                 </div>
               </>
             )}
+
+            {(tool === 'blur' || tool === 'sharpen') && (
+              <>
+                <div className="h-4 w-px bg-border" />
+                <div className="flex shrink-0 items-center gap-2">
+                  <span className="text-[11px] font-medium text-muted-foreground">Strength</span>
+                  <CustomSlider
+                    min={10}
+                    max={100}
+                    step={5}
+                    value={Math.round(effectStrength * 100)}
+                    onValueChange={(val) =>
+                      updateState((prev) => ({ ...prev, effectStrength: val / 100 }))
+                    }
+                    aria-label={tool === 'blur' ? 'Blur strength' : 'Sharpen strength'}
+                    className="w-20"
+                  />
+                  <span className="w-8 font-mono text-[11px] text-foreground tabular-nums">
+                    {Math.round(effectStrength * 100)}%
+                  </span>
+                </div>
+              </>
+            )}
+
+            {tool === 'color-replace' && (
+              <>
+                <div className="h-4 w-px bg-border" />
+                <div className="flex shrink-0 items-center gap-2">
+                  <span className="text-[11px] font-medium text-muted-foreground">Tolerance</span>
+                  <CustomSlider
+                    min={0}
+                    max={255}
+                    value={colorReplaceTolerance}
+                    onValueChange={(val) =>
+                      updateState((prev) => ({ ...prev, colorReplaceTolerance: val }))
+                    }
+                    aria-label="Color replace tolerance"
+                    className="w-20"
+                  />
+                  <span className="w-7 text-right font-mono text-[11px] text-foreground tabular-nums">
+                    {colorReplaceTolerance}
+                  </span>
+                </div>
+              </>
+            )}
+          </>
+        )}
+
+        {colorMode === 'rgba' && OPACITY_OPTION_TOOLS.includes(tool) && (
+          <>
+            <div className="h-4 w-px bg-border" />
+            <div className="flex shrink-0 items-center gap-2">
+              <span className="text-[11px] font-medium text-muted-foreground">Opacity</span>
+              <CustomSlider
+                min={1}
+                max={100}
+                value={brushOpacity}
+                onValueChange={(val) => updateState((prev) => ({ ...prev, brushOpacity: val }))}
+                aria-label="Brush opacity"
+                className="w-20"
+              />
+              <span className="w-8 text-right font-mono text-[11px] text-foreground tabular-nums">
+                {brushOpacity}%
+              </span>
+            </div>
           </>
         )}
 
@@ -1281,6 +1371,38 @@ const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
           </>
         )}
 
+        {tool === 'bucket' && (
+          <>
+            <div className="flex shrink-0 items-center gap-2">
+              <span className="text-[11px] font-medium text-muted-foreground">Tolerance</span>
+              <CustomSlider
+                min={0}
+                max={255}
+                value={fillTolerance}
+                onValueChange={(val) => updateState((prev) => ({ ...prev, fillTolerance: val }))}
+                aria-label="Fill color tolerance"
+                className="w-20"
+              />
+              <span className="w-7 text-right font-mono text-[11px] text-foreground tabular-nums">
+                {fillTolerance}
+              </span>
+            </div>
+            <label
+              htmlFor="fillSampleAll"
+              className="flex shrink-0 cursor-pointer items-center gap-1.5 text-[11px] whitespace-nowrap text-muted-foreground hover:text-foreground"
+            >
+              <CustomCheckbox
+                id="fillSampleAll"
+                checked={fillSampleAllLayers}
+                onCheckedChange={(checked) =>
+                  updateState((prev) => ({ ...prev, fillSampleAllLayers: !!checked }))
+                }
+              />
+              <span>All Layers</span>
+            </label>
+          </>
+        )}
+
         {tool === 'magic-wand' && (
           <>
             <div className="flex shrink-0 items-center gap-2">
@@ -1310,6 +1432,30 @@ const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
               />
               <span>All Layers</span>
             </label>
+          </>
+        )}
+
+        {tool === 'eyedropper' && (
+          <>
+            <div className="h-4 w-px bg-border" />
+            <div className="flex shrink-0 items-center gap-2">
+              <span className="text-[11px] font-medium text-muted-foreground">Sample</span>
+              <SegmentedControl
+                value={eyedropperSampleAllLayers ? 'all' : 'current'}
+                onValueChange={(val) =>
+                  updateState((prev) => ({ ...prev, eyedropperSampleAllLayers: val === 'all' }))
+                }
+                className="w-auto shrink-0"
+              >
+                <SegmentedControlIndicator />
+                <SegmentedControlItem value="all" className="px-2.5 py-0.5 text-[11px]">
+                  All Layers
+                </SegmentedControlItem>
+                <SegmentedControlItem value="current" className="px-2.5 py-0.5 text-[11px]">
+                  Current Layer
+                </SegmentedControlItem>
+              </SegmentedControl>
+            </div>
           </>
         )}
 
@@ -2223,6 +2369,11 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
     canvasTools.handleDrawEnd();
   };
 
+  const handleCanvasDrawCancel = () => {
+    setDragStartPos(null);
+    canvasTools.handleDrawCancel?.();
+  };
+
   const handleCanvasSelectionUpdate = (sel: SelectionMask | null) => {
     const currentTool = projectActions.getActiveState().tool;
     updateState((prev) => ({ ...prev, selection: sel }), { action: 'Select Area', tool: currentTool });
@@ -2571,6 +2722,7 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
       onDrawStart={handleCanvasDrawStart}
       onDraw={canvasTools.handleDraw}
       onDrawEnd={handleCanvasDrawEnd}
+      onDrawCancel={handleCanvasDrawCancel}
       onSelectionUpdate={handleCanvasSelectionUpdate}
       onMovePixels={canvasTools.handleMovePixels}
       onRotatePixels={canvasTools.handleRotatePixels}
@@ -2596,6 +2748,7 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
     <>
       <ToolOptionsBar
         tool={state.tool}
+        colorMode={state.colorMode}
         inkType={state.inkType}
         shades={state.shades}
         primaryColor={state.inkType === 'shading' ? state.primaryColor : ''}
@@ -2603,10 +2756,16 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
         symmetryY={state.symmetry.y}
         brushSize={state.brushSize}
         brushShape={state.brushShape}
+        brushOpacity={state.brushOpacity ?? 100}
         pixelPerfect={state.pixelPerfect}
         smudgeMode={state.smudgeMode}
         smudgeStrength={state.smudgeStrength}
+        effectStrength={state.effectStrength ?? 0.5}
+        colorReplaceTolerance={state.colorReplaceTolerance ?? 0}
         fillContiguous={state.fillContiguous}
+        fillTolerance={state.fillTolerance ?? 0}
+        fillSampleAllLayers={state.fillSampleAllLayers ?? false}
+        eyedropperSampleAllLayers={state.eyedropperSampleAllLayers ?? true}
         selectionMode={state.selectionMode}
         wandTolerance={state.wandTolerance ?? 0}
         wandSampleAllLayers={state.wandSampleAllLayers ?? false}

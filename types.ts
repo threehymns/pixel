@@ -13,6 +13,8 @@ export interface Modifiers {
   ctrl: boolean;
   alt: boolean;
   meta: boolean;
+  secondary?: boolean;
+  space?: boolean;
 }
 
 export type PixelValue = number;
@@ -168,7 +170,13 @@ export interface ProjectState {
   // Tool Options
   brushSize: number;
   brushShape: 'square' | 'circle';
+  brushOpacity?: number; // 1 to 100 (RGBA non-stacking stroke opacity)
   fillContiguous: boolean;
+  fillTolerance?: number; // 0 to 255 color tolerance for Paint Bucket
+  fillSampleAllLayers?: boolean; // Sample composited visible layers for Paint Bucket
+  eyedropperSampleAllLayers?: boolean; // Sample composited visible layers vs active layer
+  colorReplaceTolerance?: number; // 0 to 255 color tolerance for Color Replace
+  effectStrength?: number; // 0.1 to 1.0 strength for Blur and Sharpen
   wandTolerance?: number; // 0 to 255 color distance tolerance for Magic Wand
   wandSampleAllLayers?: boolean; // Sample visible composite across all layers for Magic Wand
   pixelPerfect: boolean;

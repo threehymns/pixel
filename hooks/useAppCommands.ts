@@ -582,17 +582,44 @@ export function useAppCommands({
           }
         },
         {
+          id: 'tool.resetColors', label: 'Reset Default Colors', category: 'Tools', hotkey: 'D', keys: ['d'],
+          perform: () => {
+            const s = latestRef.current.state;
+            latestRef.current.updateState({
+              ...s,
+              primaryColor: '#000000',
+              secondaryColor: '#ffffff',
+            });
+          }
+        },
+        {
           id: 'tool.brushSize.increase', label: 'Increase Brush Size', category: 'Tools', hotkey: ']', keys: [']'],
           perform: () => {
             const s = latestRef.current.state;
-            latestRef.current.updateState({ ...s, brushSize: Math.min(MAX_BRUSH_SIZE, s.brushSize + 1) });
+            const step = s.brushSize < 10 ? 1 : s.brushSize < 24 ? 2 : 4;
+            latestRef.current.updateState({ ...s, brushSize: Math.min(MAX_BRUSH_SIZE, s.brushSize + step) });
           }
         },
         {
           id: 'tool.brushSize.decrease', label: 'Decrease Brush Size', category: 'Tools', hotkey: '[', keys: ['['],
           perform: () => {
             const s = latestRef.current.state;
-            latestRef.current.updateState({ ...s, brushSize: Math.max(MIN_BRUSH_SIZE, s.brushSize - 1) });
+            const step = s.brushSize <= 10 ? 1 : s.brushSize <= 24 ? 2 : 4;
+            latestRef.current.updateState({ ...s, brushSize: Math.max(MIN_BRUSH_SIZE, s.brushSize - step) });
+          }
+        },
+        {
+          id: 'tool.brushSize.increaseFast', label: 'Increase Brush Size (+5)', category: 'Tools', hotkey: 'Shift+]', keys: ['Shift+}', 'Shift+]'],
+          perform: () => {
+            const s = latestRef.current.state;
+            latestRef.current.updateState({ ...s, brushSize: Math.min(MAX_BRUSH_SIZE, s.brushSize + 5) });
+          }
+        },
+        {
+          id: 'tool.brushSize.decreaseFast', label: 'Decrease Brush Size (-5)', category: 'Tools', hotkey: 'Shift+[', keys: ['Shift+{', 'Shift+['],
+          perform: () => {
+            const s = latestRef.current.state;
+            latestRef.current.updateState({ ...s, brushSize: Math.max(MIN_BRUSH_SIZE, s.brushSize - 5) });
           }
         },
         {

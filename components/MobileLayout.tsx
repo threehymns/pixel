@@ -371,11 +371,18 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
   const isBrushTool = MOBILE_BRUSH_TOOLS.includes(state.tool);
   const isFillTool = state.tool === 'bucket';
   const isMagicWand = state.tool === 'magic-wand';
+  const isEyedropper = state.tool === 'eyedropper';
   const isSelectionTool = SELECTION_TOOLS.includes(state.tool);
   const isMoveTool = state.tool === 'move';
   const isCropTool = state.tool === 'crop';
   const hasAnySettings =
-    isBrushTool || isFillTool || isMagicWand || isSelectionTool || isMoveTool || isCropTool;
+    isBrushTool ||
+    isFillTool ||
+    isMagicWand ||
+    isEyedropper ||
+    isSelectionTool ||
+    isMoveTool ||
+    isCropTool;
 
   useEffect(() => {
     if (isSettingsExpanded && hasAnySettings) {
@@ -396,6 +403,7 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
     if (isCropTool && cropSession) return `${cropSession.cropRect.w}×${cropSession.cropRect.h}`;
     if (isBrushTool) return `${state.brushSize}px`;
     if (isFillTool || isMagicWand) return state.fillContiguous ? 'Contig.' : 'Global';
+    if (isEyedropper) return (state.eyedropperSampleAllLayers ?? true) ? 'All Layers' : 'Layer';
     if (isSelectionTool) return state.selectionMode.slice(0, 3).toUpperCase();
     if (isMoveTool) return state.rotationAlgorithm === 'rotsprite' ? 'RotSprite' : 'Nearest';
     return 'Options';
@@ -410,14 +418,22 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
     }));
   };
 
-  const handleCanvasDrawStart = (pos: any) => {
+  const handleCanvasDrawStart = (pos: any, modifiers?: any) => {
     setDragStartPos(pos);
-    canvasTools.handleDrawStart(pos, { shift: false, ctrl: false, alt: false, meta: false });
+    canvasTools.handleDrawStart(
+      pos,
+      modifiers ?? { shift: false, ctrl: false, alt: false, meta: false }
+    );
   };
 
   const handleCanvasDrawEnd = () => {
     setDragStartPos(null);
     canvasTools.handleDrawEnd();
+  };
+
+  const handleCanvasDrawCancel = () => {
+    setDragStartPos(null);
+    canvasTools.handleDrawCancel?.();
   };
 
   const handleCanvasSelectionUpdate = (sel: SelectionMask | null) => {
@@ -563,6 +579,7 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
           onDrawStart={handleCanvasDrawStart}
           onDraw={canvasTools.handleDraw}
           onDrawEnd={handleCanvasDrawEnd}
+          onDrawCancel={handleCanvasDrawCancel}
           onSelectionUpdate={handleCanvasSelectionUpdate}
           onMovePixels={canvasTools.handleMovePixels}
           onRotatePixels={canvasTools.handleRotatePixels}
@@ -848,6 +865,85 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
                         </div>
                       </div>
                     )}
+                    {state.colorMode === 'rgba' &&
+                      [
+                        'pencil',
+                        'eraser',
+                        'line',
+                        'rect',
+                        'filled-rect',
+                        'ellipse',
+                        'filled-ellipse',
+                        'color-replace',
+                      ].includes(state.tool) && (
+                        <div className="space-y-1.5 border-t border-border pt-3">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[11px] font-medium text-muted-foreground">
+                              Opacity
+                            </span>
+                            <span className="font-mono text-xs text-foreground tabular-nums">
+                              {state.brushOpacity ?? 100}%
+                            </span>
+                          </div>
+                          <CustomSlider
+                            min={1}
+                            max={100}
+                            value={state.brushOpacity ?? 100}
+                            onValueChange={(val) =>
+                              updateState((prev) => ({ ...prev, brushOpacity: val }))
+                            }
+                            aria-label="Brush opacity"
+                            className="w-full"
+                          />
+                        </div>
+                      )}
+
+                    {(state.tool === 'blur' || state.tool === 'sharpen') && (
+                      <div className="space-y-1.5 border-t border-border pt-3">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-medium text-muted-foreground">
+                            Strength
+                          </span>
+                          <span className="font-mono text-xs text-foreground tabular-nums">
+                            {Math.round((state.effectStrength ?? 0.5) * 100)}%
+                          </span>
+                        </div>
+                        <CustomSlider
+                          min={10}
+                          max={100}
+                          step={5}
+                          value={Math.round((state.effectStrength ?? 0.5) * 100)}
+                          onValueChange={(val) =>
+                            updateState((prev) => ({ ...prev, effectStrength: val / 100 }))
+                          }
+                          aria-label={state.tool === 'blur' ? 'Blur strength' : 'Sharpen strength'}
+                          className="w-full"
+                        />
+                      </div>
+                    )}
+
+                    {state.tool === 'color-replace' && (
+                      <div className="space-y-1.5 border-t border-border pt-3">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-medium text-muted-foreground">
+                            Tolerance
+                          </span>
+                          <span className="font-mono text-xs text-foreground tabular-nums">
+                            {state.colorReplaceTolerance ?? 0}
+                          </span>
+                        </div>
+                        <CustomSlider
+                          min={0}
+                          max={255}
+                          value={state.colorReplaceTolerance ?? 0}
+                          onValueChange={(val) =>
+                            updateState((prev) => ({ ...prev, colorReplaceTolerance: val }))
+                          }
+                          aria-label="Color replace tolerance"
+                          className="w-full"
+                        />
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -872,6 +968,65 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
                         </SegmentedControlItem>
                       </SegmentedControl>
                     </div>
+
+                    {isFillTool && (
+                      <>
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[11px] font-medium text-muted-foreground">
+                              Tolerance
+                            </span>
+                            <span className="font-mono text-xs text-foreground tabular-nums">
+                              {state.fillTolerance ?? 0}
+                            </span>
+                          </div>
+                          <CustomSlider
+                            min={0}
+                            max={255}
+                            value={state.fillTolerance ?? 0}
+                            onValueChange={(val) =>
+                              updateState((prev) => ({ ...prev, fillTolerance: val }))
+                            }
+                            aria-label="Fill color tolerance"
+                            className="w-full"
+                          />
+                        </div>
+                        {state.colorMode === 'rgba' && (
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between">
+                              <span className="text-[11px] font-medium text-muted-foreground">
+                                Opacity
+                              </span>
+                              <span className="font-mono text-xs text-foreground tabular-nums">
+                                {state.brushOpacity ?? 100}%
+                              </span>
+                            </div>
+                            <CustomSlider
+                              min={1}
+                              max={100}
+                              value={state.brushOpacity ?? 100}
+                              onValueChange={(val) =>
+                                updateState((prev) => ({ ...prev, brushOpacity: val }))
+                              }
+                              aria-label="Fill opacity"
+                              className="w-full"
+                            />
+                          </div>
+                        )}
+                        <div className="flex items-center justify-between rounded-md border border-border bg-background px-2.5 py-2">
+                          <span className="text-xs font-medium text-foreground">
+                            Sample All Layers
+                          </span>
+                          <Switch
+                            checked={state.fillSampleAllLayers ?? false}
+                            onCheckedChange={(checked) =>
+                              updateState((prev) => ({ ...prev, fillSampleAllLayers: checked }))
+                            }
+                            aria-label="Sample all visible layers for fill"
+                          />
+                        </div>
+                      </>
+                    )}
 
                     {isMagicWand && (
                       <>
@@ -909,6 +1064,31 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
                         </div>
                       </>
                     )}
+                  </div>
+                )}
+
+                {isEyedropper && (
+                  <div className="space-y-2">
+                    <span className="text-[11px] font-medium text-muted-foreground">
+                      Sample Source
+                    </span>
+                    <SegmentedControl
+                      value={(state.eyedropperSampleAllLayers ?? true) ? 'all' : 'current'}
+                      onValueChange={(val) =>
+                        updateState((prev) => ({
+                          ...prev,
+                          eyedropperSampleAllLayers: val === 'all',
+                        }))
+                      }
+                    >
+                      <SegmentedControlIndicator />
+                      <SegmentedControlItem value="all" className="h-11">
+                        All Layers
+                      </SegmentedControlItem>
+                      <SegmentedControlItem value="current" className="h-11">
+                        Current Layer
+                      </SegmentedControlItem>
+                    </SegmentedControl>
                   </div>
                 )}
 
