@@ -1337,10 +1337,11 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
             <Popover>
               <PopoverTrigger
                 render={
-                  <button
-                    type="button"
-                    aria-label="Primary Color"
-                    className="flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-md border-2 border-border-strong shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  <Button
+                    variant="ghost"
+                    size="touch"
+                    aria-label={`Primary Color (${state.primaryColor.toUpperCase()})`}
+                    className="h-11 w-11 shrink-0 rounded-md border-2 border-border-strong p-0 shadow-xs"
                     style={{ backgroundColor: state.primaryColor }}
                   />
                 }
@@ -1353,6 +1354,12 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
                 <ColorPicker
                   color={state.primaryColor}
                   onChange={(c) => updateState((prev) => ({ ...prev, primaryColor: c }))}
+                  palette={state.palette}
+                  colorMode={state.colorMode}
+                  onAddToPalette={projectActions.addPaletteColor}
+                  onSetShadingRamp={(selectedColors) =>
+                    updateState((prev) => ({ ...prev, shades: selectedColors, inkType: 'shading' }))
+                  }
                 />
               </PopoverContent>
             </Popover>
@@ -1360,10 +1367,11 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
             <Popover>
               <PopoverTrigger
                 render={
-                  <button
-                    type="button"
-                    aria-label="Secondary Color"
-                    className="h-11 w-11 shrink-0 cursor-pointer rounded-md border border-border-strong shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  <Button
+                    variant="ghost"
+                    size="touch"
+                    aria-label={`Secondary Color (${state.secondaryColor.toUpperCase()})`}
+                    className="h-11 w-11 shrink-0 rounded-md border border-border-strong p-0 shadow-xs"
                     style={{ backgroundColor: state.secondaryColor }}
                   />
                 }
@@ -1372,6 +1380,12 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
                 <ColorPicker
                   color={state.secondaryColor}
                   onChange={(c) => updateState((prev) => ({ ...prev, secondaryColor: c }))}
+                  palette={state.palette}
+                  colorMode={state.colorMode}
+                  onAddToPalette={projectActions.addPaletteColor}
+                  onSetShadingRamp={(selectedColors) =>
+                    updateState((prev) => ({ ...prev, shades: selectedColors, inkType: 'shading' }))
+                  }
                 />
               </PopoverContent>
             </Popover>
@@ -1491,27 +1505,38 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
                 activePaletteId={state.activePaletteId}
                 primaryColor={state.primaryColor}
                 secondaryColor={state.secondaryColor}
+                frames={state.frames}
+                colorMode={state.colorMode}
+                paletteNames={state.paletteNames}
                 shadingRamp={state.shades}
                 onColorSelect={(c, p) =>
                   updateState((prev) =>
                     p ? { ...prev, primaryColor: c } : { ...prev, secondaryColor: c }
                   )
                 }
-                onAddColor={(c) => {
-                  updateState((prev) => ({
-                    ...prev,
-                    paletteLibrary: prev.paletteLibrary.map((p) =>
-                      p.id === prev.activePaletteId ? { ...p, colors: [...p.colors, c] } : p
-                    ),
-                    palette: [...prev.palette, c],
-                  }));
-                }}
+                onAddColor={projectActions.addPaletteColor}
                 onSelectPalette={projectActions.selectPalette}
                 onImportPalette={projectActions.importPalette}
                 onResizeStart={NOOP}
                 onColorsSelected={(selectedColors) => {
                   updateState((prev) => ({ ...prev, shades: selectedColors, inkType: 'shading' }));
                 }}
+                onPreviewPaletteColor={projectActions.previewPaletteColor}
+                onRevertPalettePreview={projectActions.revertPalettePreview}
+                onEditPaletteColor={projectActions.editPaletteColor}
+                onInsertPaletteColorAt={projectActions.insertPaletteColorAt}
+                onDeletePaletteColors={projectActions.deletePaletteColors}
+                onReorderPaletteColors={projectActions.reorderPaletteColors}
+                onSortPalette={projectActions.sortPalette}
+                onDeduplicatePalette={projectActions.deduplicateActivePalette}
+                onRemoveUnusedColors={projectActions.removeUnusedPaletteColors}
+                onExtractPaletteFromSprite={projectActions.extractPaletteFromCurrentSprite}
+                onApplyPaletteGradient={projectActions.applyPaletteGradient}
+                onAppendPaletteColors={projectActions.appendPaletteColors}
+                onCreatePalette={projectActions.createNewPalette}
+                onDuplicatePalette={projectActions.duplicateActivePalette}
+                onRenamePalette={projectActions.renameActivePalette}
+                onDeletePalette={projectActions.deleteSavedPalette}
               />
             )}
 

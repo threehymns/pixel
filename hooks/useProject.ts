@@ -66,6 +66,21 @@ import { convertLayerColorMode } from '../utils/colorMode';
 import { decodeImageFileFittedToCanvas, isImageFile } from '../utils/fileDrop';
 import { clampCropRect, getProjectContentBounds } from '../utils/crop';
 import { toast } from '../components/ui/toast';
+import {
+  deduplicatePalette,
+  deletePaletteIndices,
+  extractPaletteFromSprite,
+  getUsedPaletteIndices,
+  interpolateColorRamp,
+  normalizeHex,
+  parseGPLWithNames,
+  parseHexPalette,
+  remapIndexedFrames,
+  reorderPaletteIndices,
+  sortPaletteColors,
+  type PaletteSortMode,
+  type RampInterpolationSpace,
+} from '../utils/paletteUtils';
 
 interface PersistedDocSignature {
   title: string;
@@ -3108,38 +3123,582 @@ export function useProject() {
     );
   };
 
+  const syncPaletteInLibrary = (
+    library: SavedPalette[],
+    activePaletteId: string,
+    nextColors: string[]
+  ): SavedPalette[] =>
+    library.map((p) => (p.id === activePaletteId ? { ...p, colors: nextColors } : p));
+
   const importPalette = async (file: File) => {
     const { activeProjectId } = latestRef.current;
     if (activeProjectId === 'home') return;
     try {
       let colors: string[] = [];
-      const name = file.name.split('.')[0];
-      if (file.name.endsWith('.ase')) {
+      let names: Record<number, string> | undefined;
+      const lowerName = file.name.toLowerCase();
+      const baseName = file.name.replace(/\.[^.]+$/, '') || 'Imported Palette';
+      let displayName = baseName;
+
+      if (lowerName.endsWith('.ase')) {
         const buffer = await file.arrayBuffer();
         colors = await parseASE(buffer);
-      } else if (file.name.endsWith('.gpl')) {
+      } else if (lowerName.endsWith('.gpl')) {
         const text = await file.text();
-        colors = await parseGPL(text);
-      } else if (file.name.endsWith('.png')) {
+        const parsed = parseGPLWithNames(text);
+        colors = parsed.colors;
+        names = Object.keys(parsed.names).length > 0 ? parsed.names : undefined;
+        if (parsed.name) displayName = parsed.name;
+      } else if (lowerName.endsWith('.hex') || lowerName.endsWith('.txt')) {
+        const text = await file.text();
+        colors = parseHexPalette(text);
+      } else if (lowerName.endsWith('.png')) {
         colors = await extractColorsFromPNG(file);
       } else {
-        toast.error("Unsupported format. Use .ase, .gpl, or .png");
+        toast.error('Unsupported format. Use .gpl, .hex, .ase, or .png');
         return;
       }
-      if (colors.length === 0) { toast.error("No colors found."); return; }
-      const newPalette: SavedPalette = { id: `pal-${Date.now()}`, name: name, colors: colors };
+      if (colors.length === 0) {
+        toast.error('No colors found in palette file.');
+        return;
+      }
+      const newPalette: SavedPalette = {
+        id: `pal-${Date.now()}`,
+        name: displayName,
+        colors,
+      };
       updateState(
-          (prev) => ({ ...prev, paletteLibrary: [...prev.paletteLibrary, newPalette], palette: newPalette.colors, activePaletteId: newPalette.id }),
-          { action: `Import Palette: ${name}` }
+        (prev) => ({
+          ...prev,
+          paletteLibrary: [...prev.paletteLibrary, newPalette],
+          palette: newPalette.colors,
+          paletteNames: names,
+          activePaletteId: newPalette.id,
+        }),
+        { action: `Import Palette: ${displayName}` }
       );
-    } catch (e) { console.error(e); toast.error("Failed to import palette."); }
+      toast.success(`Imported ${colors.length} colors (${displayName})`);
+    } catch (e) {
+      console.error(e);
+      toast.error('Failed to import palette.');
+    }
   };
 
   const selectPalette = (id: string) => {
-      const { activeProjectId, state } = latestRef.current;
-      if (activeProjectId === 'home') return;
-      const selected = state.paletteLibrary.find(p => p.id === id);
-      if (selected) updateState({ ...state, palette: selected.colors, activePaletteId: selected.id });
+    const { activeProjectId, state } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    const selected = state.paletteLibrary.find((p) => p.id === id);
+    if (!selected || selected.id === state.activePaletteId) return;
+    updateState(
+      {
+        ...state,
+        palette: [...selected.colors],
+        paletteNames: undefined,
+        activePaletteId: selected.id,
+      },
+      { action: `Select Palette: ${selected.name}` }
+    );
+  };
+
+  const addPaletteColor = (color: string) => {
+    const { activeProjectId, state } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    const hex = normalizeHex(color) ?? color;
+    const existingIdx = state.palette.findIndex(
+      (c) => (normalizeHex(c) ?? c.toLowerCase()) === hex
+    );
+    if (existingIdx !== -1) {
+      toast.info(`${hex.toUpperCase()} is already at swatch #${existingIdx}`);
+      return;
+    }
+    const nextPalette = [...state.palette, hex];
+    updateState(
+      (prev) => ({
+        ...prev,
+        palette: nextPalette,
+        paletteLibrary: syncPaletteInLibrary(
+          prev.paletteLibrary,
+          prev.activePaletteId,
+          nextPalette
+        ),
+      }),
+      { action: 'Add Palette Color' }
+    );
+  };
+
+  const previewPaletteColor = (index: number, hex: string) => {
+    const { activeProjectId } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    const normalized = normalizeHex(hex) ?? hex;
+    updateState((prev) => {
+      if (index < 0 || index >= prev.palette.length) return prev;
+      if (prev.palette[index] === normalized) return prev;
+      const nextPalette = [...prev.palette];
+      nextPalette[index] = normalized;
+      return {
+        ...prev,
+        palette: nextPalette,
+        paletteLibrary: syncPaletteInLibrary(
+          prev.paletteLibrary,
+          prev.activePaletteId,
+          nextPalette
+        ),
+      };
+    });
+  };
+
+  const revertPalettePreview = (
+    snapshotPalette: string[],
+    snapshotNames?: Record<number, string>
+  ) => {
+    const { activeProjectId } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    updateState((prev) => ({
+      ...prev,
+      palette: [...snapshotPalette],
+      paletteNames: snapshotNames ? { ...snapshotNames } : undefined,
+      paletteLibrary: syncPaletteInLibrary(
+        prev.paletteLibrary,
+        prev.activePaletteId,
+        [...snapshotPalette]
+      ),
+    }));
+  };
+
+  const editPaletteColor = (index: number, hex: string, name?: string) => {
+    const { activeProjectId, state } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    if (index < 0 || index >= state.palette.length) return;
+    const normalized = normalizeHex(hex) ?? hex;
+    const nextPalette = [...state.palette];
+    nextPalette[index] = normalized;
+    const nextNames: Record<number, string> = { ...(state.paletteNames ?? {}) };
+    if (name && name.trim()) {
+      nextNames[index] = name.trim();
+    } else {
+      delete nextNames[index];
+    }
+    const cleanNames = Object.keys(nextNames).length > 0 ? nextNames : undefined;
+    updateState(
+      (prev) => ({
+        ...prev,
+        palette: nextPalette,
+        paletteNames: cleanNames,
+        paletteLibrary: syncPaletteInLibrary(
+          prev.paletteLibrary,
+          prev.activePaletteId,
+          nextPalette
+        ),
+      }),
+      { action: `Edit Swatch #${index}` }
+    );
+  };
+
+  const insertPaletteColorAt = (index: number, hex: string) => {
+    const { activeProjectId, state: rawState } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    const state =
+      rawState.colorMode === 'indexed' ? ensureProjectHydrated(rawState) : rawState;
+    const normalized = normalizeHex(hex) ?? hex;
+    const insertAt = Math.max(0, Math.min(state.palette.length, index));
+    const nextPalette = [...state.palette];
+    nextPalette.splice(insertAt, 0, normalized);
+
+    let nextNames: Record<number, string> | undefined;
+    if (state.paletteNames) {
+      const shifted: Record<number, string> = {};
+      for (const [k, v] of Object.entries(state.paletteNames)) {
+        if (typeof v !== 'string') continue;
+        const oldIdx = Number(k);
+        shifted[oldIdx >= insertAt ? oldIdx + 1 : oldIdx] = v;
+      }
+      if (Object.keys(shifted).length > 0) nextNames = shifted;
+    }
+
+    let nextFrames = state.frames;
+    if (state.colorMode === 'indexed') {
+      const remap = state.palette.map((_, i) => (i >= insertAt ? i + 1 : i));
+      nextFrames = remapIndexedFrames(state.frames, remap);
+    }
+
+    updateState(
+      {
+        ...state,
+        frames: nextFrames,
+        palette: nextPalette,
+        paletteNames: nextNames,
+        paletteLibrary: syncPaletteInLibrary(
+          state.paletteLibrary,
+          state.activePaletteId,
+          nextPalette
+        ),
+      },
+      { action: 'Insert Palette Color' }
+    );
+  };
+
+  const deletePaletteColors = (indices: number[]) => {
+    const { activeProjectId, state: rawState } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    if (indices.length === 0) return;
+    const state =
+      rawState.colorMode === 'indexed' ? ensureProjectHydrated(rawState) : rawState;
+    const result = deletePaletteIndices(state.palette, indices, state.paletteNames);
+    if (result.deletedCount === 0) {
+      toast.info('Palette must keep at least one color');
+      return;
+    }
+    const nextFrames =
+      state.colorMode === 'indexed'
+        ? remapIndexedFrames(state.frames, result.indexMap)
+        : state.frames;
+    updateState(
+      {
+        ...state,
+        frames: nextFrames,
+        palette: result.palette,
+        paletteNames:
+          Object.keys(result.paletteNames).length > 0 ? result.paletteNames : undefined,
+        paletteLibrary: syncPaletteInLibrary(
+          state.paletteLibrary,
+          state.activePaletteId,
+          result.palette
+        ),
+      },
+      {
+        action:
+          result.deletedCount === 1
+            ? 'Delete Swatch'
+            : `Delete ${result.deletedCount} Swatches`,
+      }
+    );
+  };
+
+  const reorderPaletteColors = (fromIndices: number[], targetIndex: number) => {
+    const { activeProjectId, state: rawState } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    const state =
+      rawState.colorMode === 'indexed' ? ensureProjectHydrated(rawState) : rawState;
+    const result = reorderPaletteIndices(
+      state.palette,
+      fromIndices,
+      targetIndex,
+      state.paletteNames
+    );
+    const changed = result.indexMap.some((mapped, idx) => mapped !== idx);
+    if (!changed) return;
+    const nextFrames =
+      state.colorMode === 'indexed'
+        ? remapIndexedFrames(state.frames, result.indexMap)
+        : state.frames;
+    updateState(
+      {
+        ...state,
+        frames: nextFrames,
+        palette: result.palette,
+        paletteNames:
+          Object.keys(result.paletteNames).length > 0 ? result.paletteNames : undefined,
+        paletteLibrary: syncPaletteInLibrary(
+          state.paletteLibrary,
+          state.activePaletteId,
+          result.palette
+        ),
+      },
+      { action: 'Reorder Palette' }
+    );
+  };
+
+  const sortPalette = (mode: PaletteSortMode) => {
+    const { activeProjectId, state: rawState } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    if (rawState.palette.length <= 1) return;
+    const state =
+      rawState.colorMode === 'indexed' ? ensureProjectHydrated(rawState) : rawState;
+    const result = sortPaletteColors(state.palette, state.paletteNames, mode);
+    const changed = result.indexMap.some((mapped, idx) => mapped !== idx);
+    if (!changed) {
+      toast.info('Palette is already in that order');
+      return;
+    }
+    const nextFrames =
+      state.colorMode === 'indexed'
+        ? remapIndexedFrames(state.frames, result.indexMap)
+        : state.frames;
+    const labels: Record<PaletteSortMode, string> = {
+      hue: 'Sort Palette by Hue',
+      lightness: 'Sort Palette by Lightness',
+      chroma: 'Sort Palette by Chroma',
+      luminance: 'Sort Palette by Luminance',
+      reverse: 'Reverse Palette',
+    };
+    updateState(
+      {
+        ...state,
+        frames: nextFrames,
+        palette: result.palette,
+        paletteNames:
+          Object.keys(result.paletteNames).length > 0 ? result.paletteNames : undefined,
+        paletteLibrary: syncPaletteInLibrary(
+          state.paletteLibrary,
+          state.activePaletteId,
+          result.palette
+        ),
+      },
+      { action: labels[mode] }
+    );
+  };
+
+  const deduplicateActivePalette = () => {
+    const { activeProjectId, state: rawState } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    const state =
+      rawState.colorMode === 'indexed' ? ensureProjectHydrated(rawState) : rawState;
+    const result = deduplicatePalette(state.palette, state.paletteNames);
+    if (result.removedCount === 0) {
+      toast.info('No duplicate colors found');
+      return;
+    }
+    const nextFrames =
+      state.colorMode === 'indexed'
+        ? remapIndexedFrames(state.frames, result.indexMap)
+        : state.frames;
+    updateState(
+      {
+        ...state,
+        frames: nextFrames,
+        palette: result.palette,
+        paletteNames:
+          Object.keys(result.paletteNames).length > 0 ? result.paletteNames : undefined,
+        paletteLibrary: syncPaletteInLibrary(
+          state.paletteLibrary,
+          state.activePaletteId,
+          result.palette
+        ),
+      },
+      { action: `Deduplicate Palette (-${result.removedCount})` }
+    );
+    toast.success(`Removed ${result.removedCount} duplicate color${result.removedCount === 1 ? '' : 's'}`);
+  };
+
+  const removeUnusedPaletteColors = () => {
+    const { activeProjectId, state: rawState } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    const state = ensureProjectHydrated(rawState);
+    const { usedIndices } = getUsedPaletteIndices(
+      state.frames,
+      state.palette,
+      state.colorMode
+    );
+    if (usedIndices.size === 0) {
+      toast.info('No palette colors are currently used on the canvas');
+      return;
+    }
+    const unused: number[] = [];
+    for (let i = 0; i < state.palette.length; i++) {
+      if (!usedIndices.has(i)) unused.push(i);
+    }
+    if (unused.length === 0) {
+      toast.info('All palette colors are in use');
+      return;
+    }
+    const result = deletePaletteIndices(state.palette, unused, state.paletteNames);
+    const nextFrames =
+      state.colorMode === 'indexed'
+        ? remapIndexedFrames(state.frames, result.indexMap)
+        : state.frames;
+    updateState(
+      {
+        ...state,
+        frames: nextFrames,
+        palette: result.palette,
+        paletteNames:
+          Object.keys(result.paletteNames).length > 0 ? result.paletteNames : undefined,
+        paletteLibrary: syncPaletteInLibrary(
+          state.paletteLibrary,
+          state.activePaletteId,
+          result.palette
+        ),
+      },
+      { action: `Remove ${unused.length} Unused Colors` }
+    );
+    toast.success(`Removed ${unused.length} unused color${unused.length === 1 ? '' : 's'}`);
+  };
+
+  const extractPaletteFromCurrentSprite = () => {
+    const { activeProjectId, state: rawState } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    const state = ensureProjectHydrated(rawState);
+    const extracted = extractPaletteFromSprite(state.frames, state.palette);
+    if (extracted.palette.length === 0) {
+      toast.info('Sprite has no opaque pixels to extract');
+      return;
+    }
+    const name = `${state.title || 'Sprite'} Palette`;
+    const newPalette: SavedPalette = {
+      id: `pal-${Date.now()}`,
+      name,
+      colors: extracted.palette,
+    };
+    const nextFrames =
+      state.colorMode === 'indexed'
+        ? remapIndexedFrames(state.frames, extracted.indexMap)
+        : state.frames;
+    updateState(
+      {
+        ...state,
+        frames: nextFrames,
+        paletteLibrary: [...state.paletteLibrary, newPalette],
+        palette: newPalette.colors,
+        paletteNames: undefined,
+        activePaletteId: newPalette.id,
+      },
+      { action: 'Create Palette from Sprite' }
+    );
+    toast.success(`Extracted ${extracted.palette.length} colors from sprite`);
+  };
+
+  const applyPaletteGradient = (
+    fromIndex: number,
+    toIndex: number,
+    space: RampInterpolationSpace = 'oklch'
+  ) => {
+    const { activeProjectId, state } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    const start = Math.min(fromIndex, toIndex);
+    const end = Math.max(fromIndex, toIndex);
+    if (start < 0 || end >= state.palette.length || end - start < 2) return;
+    const steps = end - start + 1;
+    const ramp = interpolateColorRamp(
+      state.palette[start],
+      state.palette[end],
+      steps,
+      space
+    );
+    const nextPalette = [...state.palette];
+    for (let i = 0; i < ramp.length; i++) {
+      nextPalette[start + i] = ramp[i];
+    }
+    updateState(
+      (prev) => ({
+        ...prev,
+        palette: nextPalette,
+        paletteLibrary: syncPaletteInLibrary(
+          prev.paletteLibrary,
+          prev.activePaletteId,
+          nextPalette
+        ),
+      }),
+      { action: 'Generate Swatch Gradient' }
+    );
+  };
+
+  const appendPaletteColors = (
+    colorsToAdd: string[],
+    actionLabel: string = 'Append Palette Colors'
+  ) => {
+    const { activeProjectId, state } = latestRef.current;
+    if (activeProjectId === 'home' || colorsToAdd.length === 0) return;
+    const normalized = colorsToAdd.map((c) => normalizeHex(c) ?? c);
+    const nextPalette = [...state.palette, ...normalized];
+    updateState(
+      (prev) => ({
+        ...prev,
+        palette: nextPalette,
+        paletteLibrary: syncPaletteInLibrary(
+          prev.paletteLibrary,
+          prev.activePaletteId,
+          nextPalette
+        ),
+      }),
+      { action: actionLabel }
+    );
+  };
+
+  const createNewPalette = (name: string, colors?: string[]) => {
+    const { activeProjectId, state } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    const initialColors =
+      colors && colors.length > 0
+        ? Array.from(new Set(colors.map((c) => normalizeHex(c) ?? c)))
+        : [normalizeHex(state.primaryColor) ?? '#000000', normalizeHex(state.secondaryColor) ?? '#ffffff'];
+    const newPalette: SavedPalette = {
+      id: `pal-${Date.now()}`,
+      name: name.trim() || `Palette ${state.paletteLibrary.length + 1}`,
+      colors: initialColors,
+    };
+    updateState(
+      (prev) => ({
+        ...prev,
+        paletteLibrary: [...prev.paletteLibrary, newPalette],
+        palette: [...newPalette.colors],
+        paletteNames: undefined,
+        activePaletteId: newPalette.id,
+      }),
+      { action: `New Palette: ${newPalette.name}` }
+    );
+  };
+
+  const duplicateActivePalette = () => {
+    const { activeProjectId, state } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    const current = state.paletteLibrary.find((p) => p.id === state.activePaletteId);
+    const baseName = current?.name || 'Palette';
+    const copy: SavedPalette = {
+      id: `pal-${Date.now()}`,
+      name: `${baseName} Copy`,
+      colors: [...state.palette],
+    };
+    updateState(
+      (prev) => ({
+        ...prev,
+        paletteLibrary: [...prev.paletteLibrary, copy],
+        palette: [...copy.colors],
+        activePaletteId: copy.id,
+      }),
+      { action: `Duplicate Palette: ${baseName}` }
+    );
+  };
+
+  const renameActivePalette = (name: string) => {
+    const { activeProjectId, state } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    updateState(
+      (prev) => ({
+        ...prev,
+        paletteLibrary: prev.paletteLibrary.map((p) =>
+          p.id === prev.activePaletteId ? { ...p, name: trimmed } : p
+        ),
+      }),
+      { action: `Rename Palette: ${trimmed}` }
+    );
+  };
+
+  const deleteSavedPalette = (id: string) => {
+    const { activeProjectId, state } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    if (state.paletteLibrary.length <= 1) {
+      toast.info('Cannot delete the only palette');
+      return;
+    }
+    const target = state.paletteLibrary.find((p) => p.id === id);
+    if (!target) return;
+    const remaining = state.paletteLibrary.filter((p) => p.id !== id);
+    const nextActive =
+      id === state.activePaletteId
+        ? remaining[0]
+        : remaining.find((p) => p.id === state.activePaletteId) ?? remaining[0];
+    updateState(
+      (prev) => ({
+        ...prev,
+        paletteLibrary: remaining,
+        activePaletteId: nextActive.id,
+        palette: [...nextActive.colors],
+        paletteNames: id === prev.activePaletteId ? undefined : prev.paletteNames,
+      }),
+      { action: `Delete Palette: ${target.name}` }
+    );
   };
 
   const resizeCanvas = (newWidth: number, newHeight: number, anchor: string = 'cc') => {
@@ -4203,6 +4762,23 @@ export function useProject() {
     reorderFrames,
     importPalette,
     selectPalette,
+    addPaletteColor,
+    previewPaletteColor,
+    revertPalettePreview,
+    editPaletteColor,
+    insertPaletteColorAt,
+    deletePaletteColors,
+    reorderPaletteColors,
+    sortPalette,
+    deduplicateActivePalette,
+    removeUnusedPaletteColors,
+    extractPaletteFromCurrentSprite,
+    applyPaletteGradient,
+    appendPaletteColors,
+    createNewPalette,
+    duplicateActivePalette,
+    renameActivePalette,
+    deleteSavedPalette,
     downloadImage,
     downloadSpriteSheet,
     resizeCanvas,
@@ -4291,6 +4867,23 @@ export function useProject() {
     reorderFrames,
     importPalette,
     selectPalette,
+    addPaletteColor,
+    previewPaletteColor,
+    revertPalettePreview,
+    editPaletteColor,
+    insertPaletteColorAt,
+    deletePaletteColors,
+    reorderPaletteColors,
+    sortPalette,
+    deduplicateActivePalette,
+    removeUnusedPaletteColors,
+    extractPaletteFromCurrentSprite,
+    applyPaletteGradient,
+    appendPaletteColors,
+    createNewPalette,
+    duplicateActivePalette,
+    renameActivePalette,
+    deleteSavedPalette,
     downloadImage,
     downloadSpriteSheet,
     resizeCanvas,

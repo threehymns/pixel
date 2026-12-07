@@ -74,6 +74,7 @@ export interface StudioConfirmOptions {
   confirmLabel?: string;
   cancelLabel?: string;
   destructive?: boolean;
+  agentConfirm?: string;
 }
 
 export const studioConfirm = createConfirm<StudioConfirmOptions>();
@@ -106,6 +107,7 @@ export const StudioConfirmHost: React.FC = () => (
                 <Button
                   variant={state.payload?.destructive ? "destructive" : "primary"}
                   size="md"
+                  data-agent-confirm={state.payload?.agentConfirm}
                 />
               }
             >

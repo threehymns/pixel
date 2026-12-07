@@ -41,7 +41,7 @@ import { CustomSlider } from './ui/slider';
 import { CustomCheckbox } from './ui/checkbox';
 import { StudioNumberInput } from './ui/number-input';
 import { StudioSelect } from './ui/select';
-import { Button } from './ui/button';
+import { Button, IconButton } from './ui/button';
 import { Toolbar } from './ui/toolbar';
 import {
   ArrowRightLeft,
@@ -215,10 +215,15 @@ interface ToolRailProps {
   tool: ToolType;
   primaryColor: string;
   secondaryColor: string;
+  palette: string[];
+  colorMode: ColorMode;
   onSelectTool: (tool: ToolType) => void;
   onSetPrimaryColor: (color: string) => void;
   onSetSecondaryColor: (color: string) => void;
   onSwapColors: () => void;
+  onResetColors: () => void;
+  onAddToPalette: (hex: string) => void;
+  onSetShadingRamp: (colors: string[]) => void;
 }
 
 type ToolFlyoutGroup = 'shapes' | 'effects' | 'selections';
@@ -227,10 +232,15 @@ const ToolRail: React.FC<ToolRailProps> = ({
   tool,
   primaryColor,
   secondaryColor,
+  palette,
+  colorMode,
   onSelectTool,
   onSetPrimaryColor,
   onSetSecondaryColor,
   onSwapColors,
+  onResetColors,
+  onAddToPalette,
+  onSetShadingRamp,
 }) => {
   const [prevTool, setPrevTool] = useState<ToolType>(tool);
   const [lastSelectionTool, setLastSelectionTool] = useState<ToolType>('rect-select');
@@ -618,28 +628,41 @@ const ToolRail: React.FC<ToolRailProps> = ({
 
       <div className="flex-1" />
 
-      {/* Primary / Secondary Swatches & Atomic Swap */}
-      <div className="relative mb-2 h-10 w-10 shrink-0">
+      {/* Primary / Secondary Swatches, Swap (X) & Reset Default (D) */}
+      <div className="relative mb-2 h-11 w-10 shrink-0">
         <Popover>
           <Tooltip>
             <TooltipTrigger
               render={
                 <PopoverTrigger
                   render={
-                    <button
-                      type="button"
-                      aria-label="Secondary Color"
-                      className="absolute right-0 bottom-0 h-6 w-6 cursor-pointer rounded-sm border border-border-strong shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      aria-label={`Secondary Color (${secondaryColor.toUpperCase()})`}
+                      className="absolute right-0 bottom-0 h-6 w-6 rounded-sm border border-border-strong p-0 shadow-xs hover:brightness-110"
                       style={{ backgroundColor: secondaryColor }}
                     />
                   }
                 />
               }
             />
-            <TooltipContent side="right">Secondary Color</TooltipContent>
+            <TooltipContent side="right">
+              <span>Secondary Color</span>
+              <span className="font-mono text-[10px] text-muted-foreground uppercase">
+                {secondaryColor}
+              </span>
+            </TooltipContent>
           </Tooltip>
           <PopoverContent side="right" align="end" sideOffset={10} className="w-auto p-3">
-            <ColorPicker color={secondaryColor} onChange={onSetSecondaryColor} />
+            <ColorPicker
+              color={secondaryColor}
+              onChange={onSetSecondaryColor}
+              palette={palette}
+              colorMode={colorMode}
+              onAddToPalette={onAddToPalette}
+              onSetShadingRamp={onSetShadingRamp}
+            />
           </PopoverContent>
         </Popover>
 
@@ -649,31 +672,45 @@ const ToolRail: React.FC<ToolRailProps> = ({
               render={
                 <PopoverTrigger
                   render={
-                    <button
-                      type="button"
-                      aria-label="Primary Color"
-                      className="absolute top-0 left-0 z-10 h-6 w-6 cursor-pointer rounded-sm border border-border-strong shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      aria-label={`Primary Color (${primaryColor.toUpperCase()})`}
+                      className="absolute top-0 left-0 z-10 h-6 w-6 rounded-sm border border-border-strong p-0 shadow-xs hover:brightness-110"
                       style={{ backgroundColor: primaryColor }}
                     />
                   }
                 />
               }
             />
-            <TooltipContent side="right">Primary Color</TooltipContent>
+            <TooltipContent side="right">
+              <span>Primary Color</span>
+              <span className="font-mono text-[10px] text-muted-foreground uppercase">
+                {primaryColor}
+              </span>
+            </TooltipContent>
           </Tooltip>
           <PopoverContent side="right" align="end" sideOffset={10} className="w-auto p-3">
-            <ColorPicker color={primaryColor} onChange={onSetPrimaryColor} />
+            <ColorPicker
+              color={primaryColor}
+              onChange={onSetPrimaryColor}
+              palette={palette}
+              colorMode={colorMode}
+              onAddToPalette={onAddToPalette}
+              onSetShadingRamp={onSetShadingRamp}
+            />
           </PopoverContent>
         </Popover>
 
         <Tooltip>
           <TooltipTrigger
             render={
-              <button
-                type="button"
+              <IconButton
+                variant="ghost"
+                size="xs"
                 aria-label="Swap Primary and Secondary Colors"
                 onClick={onSwapColors}
-                className="absolute top-0 right-0 z-20 flex h-4 w-4 cursor-pointer items-center justify-center rounded-bl-sm border-b border-l border-border bg-card text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                className="absolute top-0 right-0 z-20 h-4 w-4 rounded-bl-sm border-b border-l border-border bg-card p-0 text-muted-foreground hover:text-foreground"
               />
             }
           >
@@ -682,6 +719,29 @@ const ToolRail: React.FC<ToolRailProps> = ({
           <TooltipContent side="right">
             <span>Swap Colors</span>
             <TooltipShortcut>X</TooltipShortcut>
+          </TooltipContent>
+        </Tooltip>
+
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                variant="ghost"
+                size="xs"
+                aria-label="Reset Default Colors (Black and White)"
+                onClick={onResetColors}
+                className="absolute bottom-0 left-0 z-20 h-4 w-4 rounded-xs p-0 hover:bg-accent"
+              />
+            }
+          >
+            <span className="relative block h-3 w-3">
+              <span className="absolute right-0 bottom-0 h-2 w-2 rounded-[1px] border border-border-strong bg-white" />
+              <span className="absolute top-0 left-0 h-2 w-2 rounded-[1px] border border-white/70 bg-black" />
+            </span>
+          </TooltipTrigger>
+          <TooltipContent side="right">
+            <span>Default Colors</span>
+            <TooltipShortcut>D</TooltipShortcut>
           </TooltipContent>
         </Tooltip>
       </div>
@@ -2303,18 +2363,20 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
     }));
   };
 
+  const handleResetColors = () => {
+    updateState((prev) => ({
+      ...prev,
+      primaryColor: '#000000',
+      secondaryColor: '#ffffff',
+    }));
+  };
+
   const handlePaletteColorSelect = (c: string, isPrimary: boolean) => {
     updateState((prev) => (isPrimary ? { ...prev, primaryColor: c } : { ...prev, secondaryColor: c }));
   };
 
   const handlePaletteAddColor = (c: string) => {
-    updateState((prev) => ({
-      ...prev,
-      paletteLibrary: prev.paletteLibrary.map((p) =>
-        p.id === prev.activePaletteId ? { ...p, colors: [...p.colors, c] } : p
-      ),
-      palette: [...prev.palette, c],
-    }));
+    projectActions.addPaletteColor(c);
   };
 
   const handlePaletteColorsSelected = (selectedColors: string[]) => {
@@ -2444,6 +2506,9 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
       activePaletteId={state.activePaletteId}
       primaryColor={state.primaryColor}
       secondaryColor={state.secondaryColor}
+      frames={state.frames}
+      colorMode={state.colorMode}
+      paletteNames={state.paletteNames}
       shadingRamp={state.shades}
       onColorSelect={handlePaletteColorSelect}
       onAddColor={handlePaletteAddColor}
@@ -2451,6 +2516,22 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
       onImportPalette={projectActions.importPalette}
       onResizeStart={NOOP}
       onColorsSelected={handlePaletteColorsSelected}
+      onPreviewPaletteColor={projectActions.previewPaletteColor}
+      onRevertPalettePreview={projectActions.revertPalettePreview}
+      onEditPaletteColor={projectActions.editPaletteColor}
+      onInsertPaletteColorAt={projectActions.insertPaletteColorAt}
+      onDeletePaletteColors={projectActions.deletePaletteColors}
+      onReorderPaletteColors={projectActions.reorderPaletteColors}
+      onSortPalette={projectActions.sortPalette}
+      onDeduplicatePalette={projectActions.deduplicateActivePalette}
+      onRemoveUnusedColors={projectActions.removeUnusedPaletteColors}
+      onExtractPaletteFromSprite={projectActions.extractPaletteFromCurrentSprite}
+      onApplyPaletteGradient={projectActions.applyPaletteGradient}
+      onAppendPaletteColors={projectActions.appendPaletteColors}
+      onCreatePalette={projectActions.createNewPalette}
+      onDuplicatePalette={projectActions.duplicateActivePalette}
+      onRenamePalette={projectActions.renameActivePalette}
+      onDeletePalette={projectActions.deleteSavedPalette}
     />
   );
 
@@ -2684,10 +2765,15 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
       tool={state.tool}
       primaryColor={state.primaryColor}
       secondaryColor={state.secondaryColor}
+      palette={state.palette}
+      colorMode={state.colorMode}
       onSelectTool={handleSelectTool}
       onSetPrimaryColor={handleSetPrimaryColor}
       onSetSecondaryColor={handleSetSecondaryColor}
       onSwapColors={handleSwapColors}
+      onResetColors={handleResetColors}
+      onAddToPalette={handlePaletteAddColor}
+      onSetShadingRamp={handlePaletteColorsSelected}
     />
   );
 

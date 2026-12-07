@@ -63,6 +63,10 @@ interface UseAppCommandsProps {
         generateOutline: () => void;
         openOutlineDialog?: () => void;
         strokeSelection: () => void;
+        sortPalette?: (mode: 'hue' | 'lightness' | 'chroma' | 'luminance' | 'reverse') => void;
+        deduplicateActivePalette?: () => void;
+        removeUnusedPaletteColors?: () => void;
+        extractPaletteFromCurrentSprite?: () => void;
     };
     fileSystemActions: {
         openFolder: () => void;
@@ -591,6 +595,26 @@ export function useAppCommands({
               secondaryColor: '#ffffff',
             });
           }
+        },
+        {
+          id: 'palette.extractFromSprite', label: 'Palette: Create Palette from Sprite', category: 'Sprite',
+          perform: () => latestRef.current.projectActions.extractPaletteFromCurrentSprite?.()
+        },
+        {
+          id: 'palette.sortHue', label: 'Palette: Sort by Hue (OKLCH)', category: 'Sprite',
+          perform: () => latestRef.current.projectActions.sortPalette?.('hue')
+        },
+        {
+          id: 'palette.sortLightness', label: 'Palette: Sort by Lightness (OKLCH)', category: 'Sprite',
+          perform: () => latestRef.current.projectActions.sortPalette?.('lightness')
+        },
+        {
+          id: 'palette.deduplicate', label: 'Palette: Deduplicate Colors', category: 'Sprite',
+          perform: () => latestRef.current.projectActions.deduplicateActivePalette?.()
+        },
+        {
+          id: 'palette.removeUnused', label: 'Palette: Remove Unused Colors', category: 'Sprite',
+          perform: () => latestRef.current.projectActions.removeUnusedPaletteColors?.()
         },
         {
           id: 'tool.brushSize.increase', label: 'Increase Brush Size', category: 'Tools', hotkey: ']', keys: [']'],
