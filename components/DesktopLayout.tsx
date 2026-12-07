@@ -2598,6 +2598,7 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
       selectedLayerIds={state.selectedLayerIds}
       tags={state.tags}
       onSelectFrames={handleSelectFrames}
+      onSelectLayers={handleSelectLayers}
       onAddFrame={projectActions.addFrame}
       onDuplicateFrame={projectActions.duplicateFrame}
       onDeleteFrame={projectActions.deleteFrame}
@@ -2606,6 +2607,7 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
       onInsertFrame={projectActions.insertFrame}
       onTweenFrames={projectActions.tweenFrames}
       onSetFrameDuration={projectActions.setFrameDuration}
+      onSetFramesDuration={projectActions.setFramesDuration}
       onAddTag={projectActions.addTag}
       onSaveTag={projectActions.saveTag}
       onDeleteTag={projectActions.deleteTag}
@@ -2620,8 +2622,29 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
       onUpdateLayer={projectActions.updateLayer}
       onToggleLayerVisibility={handleTimelineToggleLayerVisibility}
       onToggleLayerLock={handleTimelineToggleLayerLock}
+      onSoloLayer={projectActions.soloLayer}
+      onShowAllLayers={projectActions.showAllLayers}
+      onToggleAlphaLock={(id) => projectActions.toggleAlphaLock([id])}
+      onDuplicateLayer={projectActions.duplicateLayer}
+      onDeleteLayer={projectActions.deleteLayer}
+      onOpenLayerProperties={(id) => {
+        const layer = state.layers.find((l) => l.id === id);
+        if (layer) projectActions.openLayerPropertiesDialog?.(layer);
+      }}
       onReorderLayers={projectActions.reorderLayers}
       onReorderFrames={projectActions.reorderFrames}
+      onReorderFrameBlock={projectActions.reorderFrameBlock}
+      onReverseFrames={projectActions.reverseSelectedFrames}
+      onClearCels={projectActions.clearCels}
+      onTransferCels={projectActions.transferCels}
+      onDuplicateCelToNext={projectActions.duplicateCelToNextFrame}
+      onCopyCels={projectActions.copyCels}
+      onPasteCels={projectActions.pasteCels}
+      hasCelClipboard={projectActions.hasCelClipboard}
+      onionSkin={state.onionSkin}
+      onToggleOnionSkin={() =>
+        updateState((prev) => ({ ...prev, onionSkin: !prev.onionSkin }))
+      }
       onDropImageFiles={onAddImageLayers}
     />
   );
@@ -2631,6 +2654,7 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
       width={0}
       frames={state.frames}
       layers={state.layers}
+      tags={state.tags}
       palette={state.palette}
       spriteWidth={state.width}
       spriteHeight={state.height}

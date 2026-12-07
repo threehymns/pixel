@@ -134,6 +134,18 @@ export function useKeyboard(
               if (isInput && !e.ctrlKey && !e.metaKey && e.key !== 'Escape' && !e.key.startsWith('F')) {
                   continue; 
               }
+              if (
+                key === 'enter' &&
+                !e.ctrlKey &&
+                !e.metaKey &&
+                !e.altKey &&
+                e.target instanceof HTMLElement &&
+                e.target.closest(
+                  'button, a, select, summary, [contenteditable="true"], [role="button"], [role="menuitem"], [role="option"], [role="tab"], [role="gridcell"], [role="treeitem"], [role="dialog"], [role="alertdialog"], [role="menu"]'
+                )
+              ) {
+                continue;
+              }
               e.preventDefault();
               cmd.perform();
               return;

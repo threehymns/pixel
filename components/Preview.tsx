@@ -1,13 +1,18 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Frame, Layer } from '../types';
-import { renderFrameToDownsampledCanvas } from '../utils';
-import { Play, Pause, SkipBack, SkipForward, X } from './Icons';
-import { CustomSlider } from './ui/slider';
-import { IconButton } from './ui/button';
-import { Toggle } from './ui/toggle';
-import { Toolbar } from './ui/toolbar';
-import { Tooltip, TooltipTrigger, TooltipContent } from './ui/tooltip';
-import { cn } from '../lib/utils';
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Frame, FrameTag, Layer } from "../types";
+import { renderFrameToDownsampledCanvas } from "../utils";
+import {
+  buildPlaybackSequence,
+  findActiveTagForFrame,
+  getFrameDurationMs,
+} from "../utils/timelineUtils";
+import { Clock, Pause, Play, RefreshCcw, SkipBack, SkipForward, X } from "./Icons";
+import { CustomSlider } from "./ui/slider";
+import { IconButton } from "./ui/button";
+import { Toggle } from "./ui/toggle";
+import { Toolbar } from "./ui/toolbar";
+import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
+import { cn } from "../lib/utils";
 
 const MAX_PREVIEW_DIM = 256;
 
@@ -15,13 +20,14 @@ interface PreviewProps {
   width?: number;
   frames: Frame[];
   layers: Layer[];
+  tags?: FrameTag[];
   palette: string[];
   spriteWidth: number;
   spriteHeight: number;
   activeFrameIndex: number;
   onClose?: () => void;
   isFloating?: boolean;
-  density?: 'compact' | 'touch';
+  density?: "compact" | "touch";
 }
 
 interface CachedFrameRender {
@@ -35,34 +41,63 @@ interface CachedFrameRender {
 export const Preview: React.FC<PreviewProps> = ({
   frames,
   layers,
+  tags,
   palette,
   spriteWidth,
   spriteHeight,
   activeFrameIndex,
   onClose,
-  density = 'compact',
+  density = "compact",
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const frameCacheRef = useRef<WeakMap<Frame, CachedFrameRender>>(new WeakMap());
   const [isPlaying, setIsPlaying] = useState(false);
-  const [previewFrame, setPreviewFrame] = useState(0);
+  const [previewFrame, setPreviewFrame] = useState(activeFrameIndex);
+  const [useFrameDurations, setUseFrameDurations] = useState(true);
+  const [loopActiveTag, setLoopActiveTag] = useState(true);
   const [fps, setFps] = useState(12);
-  const isTouch = density === 'touch';
+  const stepRef = useRef(0);
+  const isTouch = density === "touch";
+
+  const activeTag = useMemo(
+    () => findActiveTagForFrame(tags, activeFrameIndex),
+    [tags, activeFrameIndex]
+  );
+
+  const sequence = useMemo(
+    () =>
+      buildPlaybackSequence(
+        frames.length,
+        loopActiveTag ? activeTag : null
+      ),
+    [frames.length, loopActiveTag, activeTag]
+  );
 
   useEffect(() => {
-    let interval: number | undefined;
-    if (isPlaying && frames.length > 1) {
-      interval = window.setInterval(() => {
-        setPreviewFrame((curr) => (curr + 1) % frames.length);
-      }, 1000 / Math.max(1, fps));
-    } else {
+    if (!isPlaying) {
       setPreviewFrame(activeFrameIndex);
+      const pos = sequence.indexOf(activeFrameIndex);
+      stepRef.current = pos >= 0 ? pos : 0;
     }
+  }, [isPlaying, activeFrameIndex, sequence]);
 
-    return () => {
-      if (interval !== undefined) clearInterval(interval);
-    };
-  }, [isPlaying, fps, frames.length, activeFrameIndex]);
+  useEffect(() => {
+    if (!isPlaying || sequence.length <= 1) return;
+
+    const currentPos = stepRef.current % sequence.length;
+    const currentIdx = sequence[currentPos] ?? 0;
+    const delayMs = useFrameDurations
+      ? getFrameDurationMs(frames[currentIdx])
+      : Math.max(16, Math.round(1000 / Math.max(1, fps)));
+
+    const timer = window.setTimeout(() => {
+      const nextPos = (currentPos + 1) % sequence.length;
+      stepRef.current = nextPos;
+      setPreviewFrame(sequence[nextPos]);
+    }, delayMs);
+
+    return () => window.clearTimeout(timer);
+  }, [isPlaying, sequence, previewFrame, useFrameDurations, frames, fps]);
 
   useEffect(() => {
     if (previewFrame >= frames.length) {
@@ -85,7 +120,7 @@ export const Preview: React.FC<PreviewProps> = ({
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
     ctx.imageSmoothingEnabled = false;
@@ -130,19 +165,22 @@ export const Preview: React.FC<PreviewProps> = ({
     isPlaying,
   ]);
 
-  const currentFrameNumber = (isPlaying ? previewFrame : activeFrameIndex) + 1;
-  const canAnimate = frames.length > 1;
+  const shownIndex = isPlaying ? previewFrame : activeFrameIndex;
+  const currentFrameNumber = Math.min(frames.length, shownIndex + 1);
+  const canAnimate = sequence.length > 1 || frames.length > 1;
+  const shownDuration = getFrameDurationMs(frames[shownIndex]);
 
   return (
     <div className="flex h-full w-full flex-col bg-card select-none">
       <div
         className={cn(
-          'flex shrink-0 items-center justify-between border-b border-border bg-background/50 px-2.5',
-          isTouch ? 'h-12' : 'h-8'
+          "flex shrink-0 items-center justify-between border-b border-border bg-background/50 px-2.5",
+          isTouch ? "h-12" : "h-8"
         )}
       >
         <span className="font-mono text-[11px] font-medium text-muted-foreground tabular-nums">
-          Frame {currentFrameNumber}/{frames.length}
+          F{currentFrameNumber}/{frames.length}
+          <span className="ml-1.5 text-muted-foreground/75">{shownDuration}ms</span>
         </span>
 
         <Toolbar aria-label="Preview playback controls" className="gap-0.5">
@@ -153,7 +191,7 @@ export const Preview: React.FC<PreviewProps> = ({
                   <IconButton
                     type="button"
                     variant="ghost"
-                    size={isTouch ? 'touch' : 'xs'}
+                    size={isTouch ? "touch" : "xs"}
                     onClick={() => {
                       setIsPlaying(false);
                       setPreviewFrame((prev) => (prev - 1 + frames.length) % frames.length);
@@ -176,16 +214,20 @@ export const Preview: React.FC<PreviewProps> = ({
                   onPressedChange={setIsPlaying}
                   disabled={!canAnimate}
                   variant="tint"
-                  size={isTouch ? 'touch' : 'icon-sm'}
-                  aria-label={isPlaying ? 'Pause Animation' : 'Play Animation'}
-                  className={cn(!isTouch && 'h-6 w-6')}
+                  size={isTouch ? "touch" : "icon-sm"}
+                  aria-label={isPlaying ? "Pause Animation" : "Play Animation"}
+                  className={cn(!isTouch && "h-6 w-6")}
                 />
               }
             >
               {isPlaying ? <Pause size={isTouch ? 15 : 12} /> : <Play size={isTouch ? 15 : 12} />}
             </TooltipTrigger>
             <TooltipContent side="top">
-              {!canAnimate ? 'Add more frames to animate' : isPlaying ? 'Pause Animation' : 'Play Animation'}
+              {!canAnimate
+                ? "Add more frames to animate"
+                : isPlaying
+                  ? "Pause Animation"
+                  : "Play Animation"}
             </TooltipContent>
           </Tooltip>
 
@@ -196,7 +238,7 @@ export const Preview: React.FC<PreviewProps> = ({
                   <IconButton
                     type="button"
                     variant="ghost"
-                    size={isTouch ? 'touch' : 'xs'}
+                    size={isTouch ? "touch" : "xs"}
                     onClick={() => {
                       setIsPlaying(false);
                       setPreviewFrame((prev) => (prev + 1) % frames.length);
@@ -211,6 +253,30 @@ export const Preview: React.FC<PreviewProps> = ({
             </Tooltip>
           )}
 
+          {activeTag && (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Toggle
+                    pressed={loopActiveTag}
+                    onPressedChange={setLoopActiveTag}
+                    variant="tint"
+                    size={isTouch ? "touch" : "icon-sm"}
+                    aria-label={`Loop tag ${activeTag.name}`}
+                    className={cn(!isTouch && "h-6 w-6")}
+                  />
+                }
+              >
+                <RefreshCcw size={isTouch ? 14 : 11} />
+              </TooltipTrigger>
+              <TooltipContent side="top">
+                {loopActiveTag
+                  ? `Looping tag "${activeTag.name}" (${activeTag.direction})`
+                  : "Playing all frames"}
+              </TooltipContent>
+            </Tooltip>
+          )}
+
           {onClose && (
             <Tooltip>
               <TooltipTrigger
@@ -218,7 +284,7 @@ export const Preview: React.FC<PreviewProps> = ({
                   <IconButton
                     type="button"
                     variant="ghost"
-                    size={isTouch ? 'touch' : 'xs'}
+                    size={isTouch ? "touch" : "xs"}
                     onClick={onClose}
                     aria-label="Close Preview"
                     className="hover:bg-destructive/15 hover:text-destructive"
@@ -244,22 +310,54 @@ export const Preview: React.FC<PreviewProps> = ({
 
       <div
         className={cn(
-          'flex shrink-0 items-center gap-2 border-t border-border bg-card px-2.5',
-          isTouch ? 'h-12' : 'h-8'
+          "flex shrink-0 items-center gap-2 border-t border-border bg-card px-2.5",
+          isTouch ? "h-12" : "h-8"
         )}
       >
-        <span className="text-[11px] font-medium text-muted-foreground">FPS</span>
-        <CustomSlider
-          min={1}
-          max={60}
-          value={fps}
-          onValueChange={setFps}
-          aria-label="Preview framerate"
-          className="flex-1"
-        />
-        <span className="w-7 text-right font-mono text-[11px] text-foreground tabular-nums">
-          {fps}
-        </span>
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Toggle
+                pressed={useFrameDurations}
+                onPressedChange={setUseFrameDurations}
+                variant="tint"
+                size="xs"
+                aria-label="Use per-frame timeline durations"
+                className="h-5 px-1.5 text-[10px]"
+              />
+            }
+          >
+            <Clock size={10} />
+            <span>{useFrameDurations ? "Timing" : "FPS"}</span>
+          </TooltipTrigger>
+          <TooltipContent side="top">
+            {useFrameDurations
+              ? "Using per-frame timeline durations (click for fixed FPS override)"
+              : "Using fixed FPS override (click to use timeline durations)"}
+          </TooltipContent>
+        </Tooltip>
+
+        {useFrameDurations ? (
+          <span className="flex-1 truncate text-right font-mono text-[10px] text-muted-foreground tabular-nums">
+            {activeTag && loopActiveTag
+              ? `${activeTag.name} · ${activeTag.direction}`
+              : `${frames.length} frames · timeline ms`}
+          </span>
+        ) : (
+          <>
+            <CustomSlider
+              min={1}
+              max={60}
+              value={fps}
+              onValueChange={setFps}
+              aria-label="Preview framerate"
+              className="flex-1"
+            />
+            <span className="w-7 text-right font-mono text-[11px] text-foreground tabular-nums">
+              {fps}
+            </span>
+          </>
+        )}
       </div>
     </div>
   );

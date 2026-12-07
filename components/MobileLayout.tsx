@@ -1605,6 +1605,13 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
                     ...(layerId ? { activeLayerId: layerId, selectedLayerIds: [layerId] } : {}),
                   }));
                 }}
+                onSelectLayers={(ids, activeId) => {
+                  updateState((prev) => ({
+                    ...prev,
+                    selectedLayerIds: ids,
+                    activeLayerId: activeId,
+                  }));
+                }}
                 onAddFrame={projectActions.addFrame}
                 onDuplicateFrame={projectActions.duplicateFrame}
                 onDeleteFrame={projectActions.deleteFrame}
@@ -1613,6 +1620,7 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
                 onInsertFrame={projectActions.insertFrame}
                 onTweenFrames={projectActions.tweenFrames}
                 onSetFrameDuration={projectActions.setFrameDuration}
+                onSetFramesDuration={projectActions.setFramesDuration}
                 onAddTag={projectActions.addTag}
                 onSaveTag={projectActions.saveTag}
                 onDeleteTag={projectActions.deleteTag}
@@ -1643,8 +1651,29 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
                     ),
                   }))
                 }
+                onSoloLayer={projectActions.soloLayer}
+                onShowAllLayers={projectActions.showAllLayers}
+                onToggleAlphaLock={(id) => projectActions.toggleAlphaLock([id])}
+                onDuplicateLayer={projectActions.duplicateLayer}
+                onDeleteLayer={projectActions.deleteLayer}
+                onOpenLayerProperties={(id) => {
+                  const layer = state.layers.find((l) => l.id === id);
+                  if (layer) projectActions.openLayerPropertiesDialog?.(layer);
+                }}
                 onReorderLayers={projectActions.reorderLayers}
                 onReorderFrames={projectActions.reorderFrames}
+                onReorderFrameBlock={projectActions.reorderFrameBlock}
+                onReverseFrames={projectActions.reverseSelectedFrames}
+                onClearCels={projectActions.clearCels}
+                onTransferCels={projectActions.transferCels}
+                onDuplicateCelToNext={projectActions.duplicateCelToNextFrame}
+                onCopyCels={projectActions.copyCels}
+                onPasteCels={projectActions.pasteCels}
+                hasCelClipboard={projectActions.hasCelClipboard}
+                onionSkin={state.onionSkin}
+                onToggleOnionSkin={() =>
+                  updateState((prev) => ({ ...prev, onionSkin: !prev.onionSkin }))
+                }
                 onDropImageFiles={onAddImageLayers}
               />
             )}
@@ -1664,6 +1693,7 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
                 density="touch"
                 frames={state.frames}
                 layers={state.layers}
+                tags={state.tags}
                 palette={state.palette}
                 spriteWidth={state.width}
                 spriteHeight={state.height}

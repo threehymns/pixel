@@ -3,6 +3,7 @@ import { useLayoutEffect, useRef } from 'react';
 import { Command, ProjectState, ToolType, ColorMode, FrameTag, Layer } from '../types';
 import { MIN_BRUSH_SIZE, MAX_BRUSH_SIZE, MIN_ZOOM, MAX_ZOOM } from '../constants';
 import { SelectionMask } from '../utils';
+import { TIMELINE_PLAYBACK_TOGGLE_EVENT } from '../components/Timeline';
 
 interface UseAppCommandsProps {
     state: ProjectState;
@@ -31,6 +32,8 @@ interface UseAppCommandsProps {
         selectAdjacentLayer?: (direction: 'up' | 'down', extend?: boolean) => void;
         addFrame: () => void;
         duplicateFrame: () => void;
+        deleteSelectedFrames?: () => void;
+        reverseSelectedFrames?: () => void;
         tweenFrames: () => void;
         downloadImage: () => void;
         downloadSpriteSheet: () => void;
@@ -407,12 +410,57 @@ export function useAppCommands({
             perform: () => latestRef.current.projectActions.openLayerPropertiesDialog?.()
         },
         { 
-            id: 'frame.new', label: 'New Frame', category: 'Sprite', hotkey: 'Alt+N', keys: ['Alt+n'],
+            id: 'frame.new', label: 'New Empty Frame', category: 'Sprite', hotkey: 'Alt+N', keys: ['Alt+n'],
             perform: () => latestRef.current.projectActions.addFrame()
         },
         { 
             id: 'frame.duplicate', label: 'Duplicate Frame', category: 'Sprite', hotkey: 'Alt+D', keys: ['Alt+d'],
             perform: () => latestRef.current.projectActions.duplicateFrame()
+        },
+        {
+            id: 'frame.prev', label: 'Previous Frame', category: 'Sprite', hotkey: ',', keys: [','],
+            perform: () => {
+                const s = latestRef.current.state;
+                if (s.frames.length <= 1) return;
+                const nextIdx = (s.activeFrameIndex - 1 + s.frames.length) % s.frames.length;
+                latestRef.current.updateState({
+                    ...s,
+                    activeFrameIndex: nextIdx,
+                    selectedFrameIndices: [nextIdx],
+                });
+            },
+            disabled: state.frames.length <= 1,
+        },
+        {
+            id: 'frame.next', label: 'Next Frame', category: 'Sprite', hotkey: '.', keys: ['.'],
+            perform: () => {
+                const s = latestRef.current.state;
+                if (s.frames.length <= 1) return;
+                const nextIdx = (s.activeFrameIndex + 1) % s.frames.length;
+                latestRef.current.updateState({
+                    ...s,
+                    activeFrameIndex: nextIdx,
+                    selectedFrameIndices: [nextIdx],
+                });
+            },
+            disabled: state.frames.length <= 1,
+        },
+        {
+            id: 'frame.playToggle', label: 'Play / Pause Animation', category: 'Sprite', hotkey: 'Enter', keys: ['Enter'],
+            perform: () => {
+                window.dispatchEvent(new CustomEvent(TIMELINE_PLAYBACK_TOGGLE_EVENT));
+            },
+            disabled: state.frames.length <= 1,
+        },
+        {
+            id: 'frame.reverse', label: 'Reverse Frames', category: 'Sprite',
+            perform: () => latestRef.current.projectActions.reverseSelectedFrames?.(),
+            disabled: state.frames.length <= 1,
+        },
+        {
+            id: 'frame.delete', label: 'Delete Selected Frames', category: 'Sprite',
+            perform: () => latestRef.current.projectActions.deleteSelectedFrames?.(),
+            disabled: state.frames.length <= 1 || state.selectedFrameIndices.length >= state.frames.length,
         },
         { 
             id: 'sprite.tween', label: 'Interpolate (Tween)', category: 'Sprite', hotkey: 'Alt+I', keys: ['Alt+i'],
@@ -449,7 +497,7 @@ export function useAppCommands({
             perform: () => latestRef.current.projectActions.openSlicesDialog?.()
         },
         {
-            id: 'sprite.newTag', label: 'New Animation Tag...', category: 'Sprite',
+            id: 'sprite.newTag', label: 'New Animation Tag...', category: 'Sprite', hotkey: 'Alt+M', keys: ['Alt+m'],
             perform: () => latestRef.current.projectActions.openTagPropertiesDialog?.()
         },
         {
