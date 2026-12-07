@@ -39,6 +39,7 @@ interface UseAppCommandsProps {
         flipPixels: (axis: 'h' | 'v') => void;
         clearSelection: () => void;
         cropCanvas: () => void;
+        trimTransparentPixels?: () => void;
         centerContent: () => void;
         generateOutline: () => void;
         openOutlineDialog?: () => void;
@@ -322,9 +323,17 @@ export function useAppCommands({
             perform: () => latestRef.current.projectActions.openTagPropertiesDialog?.()
         },
         {
+            id: 'sprite.cropInteractive', label: 'Crop Canvas...', category: 'Sprite', hotkey: 'C',
+            perform: () => latestRef.current.updateState({ ...latestRef.current.state, tool: 'crop' })
+        },
+        {
             id: 'sprite.crop', label: 'Crop to Selection', category: 'Sprite',
             perform: () => latestRef.current.projectActions.cropCanvas(),
             disabled: !hasSelection
+        },
+        {
+            id: 'sprite.trim', label: 'Trim Transparent Pixels', category: 'Sprite',
+            perform: () => latestRef.current.projectActions.trimTransparentPixels?.()
         },
         { 
           id: 'tool.pencil', label: 'Pencil Tool', category: 'Tools', hotkey: 'B', keys: ['b'],
@@ -385,7 +394,7 @@ export function useAppCommands({
           perform: () => latestRef.current.updateState({ ...latestRef.current.state, tool: 'bucket' })
         },
         {
-          id: 'tool.color_replace', label: 'Color Replace Tool', category: 'Tools',
+          id: 'tool.color_replace', label: 'Color Replace Tool', category: 'Tools', hotkey: 'Shift+C', keys: ['Shift+c'],
           perform: () => latestRef.current.updateState({ ...latestRef.current.state, tool: 'color-replace' })
         },
         { 
@@ -395,6 +404,10 @@ export function useAppCommands({
         { 
           id: 'tool.move', label: 'Move Tool', category: 'Tools', hotkey: 'V', keys: ['v'],
           perform: () => latestRef.current.updateState({ ...latestRef.current.state, tool: 'move' })
+        },
+        {
+          id: 'tool.crop', label: 'Crop Tool', category: 'Tools', hotkey: 'C', keys: ['c'],
+          perform: () => latestRef.current.updateState({ ...latestRef.current.state, tool: 'crop' })
         },
         { 
           id: 'tool.select.rect', label: 'Rectangle Select', category: 'Select', hotkey: 'M', keys: ['m'],

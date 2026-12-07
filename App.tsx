@@ -24,6 +24,7 @@ import { MobileLayout } from './components/MobileLayout';
 // Hooks
 import { useProject, ProjectStateUpdater } from './hooks/useProject';
 import { useCanvasTools } from './hooks/useCanvasTools';
+import { useCropSession } from './hooks/useCropSession';
 import { useAppCommands } from './hooks/useAppCommands';
 import { useKeyboard } from './hooks/useKeyboard';
 import { useFileSystem } from './hooks/useFileSystem';
@@ -311,6 +312,11 @@ export default function App() {
   };
 
   const canvasTools = useCanvasTools(state, updateStateWithStatus);
+  const cropSession = useCropSession({
+    state,
+    updateState: updateStateWithStatus,
+    cropToRect: projectActions.cropToRect,
+  });
 
   useEffect(() => {
     const preventFileDropDefault = (e: DragEvent) => {
@@ -666,6 +672,9 @@ export default function App() {
     deleteSelectedLayers: projectActions.deleteSelectedLayers,
     deleteSelectedFrames: projectActions.deleteSelectedFrames,
     handleMovePixels: canvasTools.handleMovePixels,
+    applyCrop: cropSession.applyCrop,
+    cancelCrop: cropSession.cancelCrop,
+    nudgeCrop: cropSession.nudgeCrop,
   });
 
   const selBox = state.selection?.getBoundingBox() ?? null;
@@ -806,6 +815,7 @@ export default function App() {
           onRevertLayerPreview={handleRevertLayerPreview}
           onPreviewTag={handlePreviewTag}
           onRevertTagPreview={handleRevertTagPreview}
+          cropSession={cropSession}
         />
       ) : (
         <DesktopLayout
@@ -853,6 +863,7 @@ export default function App() {
           onRevertLayerPreview={handleRevertLayerPreview}
           onPreviewTag={handlePreviewTag}
           onRevertTagPreview={handleRevertTagPreview}
+          cropSession={cropSession}
         />
       )}
     </div>

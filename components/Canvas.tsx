@@ -10,6 +10,9 @@ import {
   Position,
   Modifiers,
   PixelGrid,
+  CropRect,
+  CropAspectPreset,
+  CropGuideMode,
 } from '../types';
 import { 
   getIndex,
@@ -30,8 +33,21 @@ import {
   PixelDirtyRect,
 } from '../utils/pixelBuffer';
 import { setLiveZoom } from '../hooks/useCursorStore';
-import { Layers } from './Icons';
+import { Check, Crop, Layers, RotateCcw, Scissors, X } from './Icons';
+import { Button } from './ui/button';
 import { isFileDragEvent, extractDroppedFiles } from '../utils/fileDrop';
+import {
+  CropHandle,
+  CropSnapGuide,
+  applyCropDrag,
+  buildCropSnapTargets,
+  clampCropRect,
+  getAspectRatioValue,
+  getCropHandleCursor,
+  hitTestCropHandle,
+  isFullCanvasCrop,
+  isSameCropRect,
+} from '../utils/crop';
 import {
   subscribeLiveStroke,
   getLiveStroke,
@@ -75,6 +91,17 @@ interface TransformDragState {
   scaleHandle: number;
   initialBox: { x: number; y: number; w: number; h: number };
   currentBox: { x: number; y: number; w: number; h: number };
+}
+
+interface CropDragState {
+  handle: CropHandle;
+  startFloatX: number;
+  startFloatY: number;
+  startPixelX: number;
+  startPixelY: number;
+  initialRect: CropRect;
+  currentRect: CropRect;
+  guides: CropSnapGuide[];
 }
 
 interface CachedSelectionPath {
@@ -320,6 +347,16 @@ interface CanvasProps {
   onMousePosUpdate?: (pos: Position | null) => void;
   fitTrigger?: number;
   onDropImageFiles?: (files: File[]) => void;
+  cropRect?: CropRect;
+  cropAspectPreset?: CropAspectPreset;
+  cropGuideMode?: CropGuideMode;
+  cropSnapEnabled?: boolean;
+  cropContentBounds?: CropRect | null;
+  onCropRectChange?: (rect: CropRect) => void;
+  onCropApply?: () => void;
+  onCropCancel?: () => void;
+  onCropFitContent?: () => void;
+  onCropReset?: () => void;
 }
 
 const TILE_OFFSETS = [
@@ -368,8 +405,23 @@ export const Canvas: React.FC<CanvasProps> = ({
   onMousePosUpdate,
   fitTrigger,
   onDropImageFiles,
+  cropRect,
+  cropAspectPreset = 'free' as CropAspectPreset,
+  cropGuideMode = 'thirds' as CropGuideMode,
+  cropSnapEnabled = true,
+  cropContentBounds = null,
+  onCropRectChange,
+  onCropApply,
+  onCropCancel,
+  onCropFitContent,
+  onCropReset,
 }) => {
   const [isFileDragOver, setIsFileDragOver] = useState(false);
+  const [cropHoverHandle, setCropHoverHandle] = useState<CropHandle | null>(null);
+  const [isCropDragging, setIsCropDragging] = useState(false);
+  const cropDragRef = useRef<CropDragState | null>(null);
+  const cropHoverHandleRef = useRef<CropHandle | null>(null);
+  const lastCropCommitRef = useRef<{ projectId: string; rect: CropRect; oldW: number; oldH: number } | null>(null);
 
   useEffect(() => {
     if (!isFileDragOver) return;
@@ -649,6 +701,76 @@ export const Canvas: React.FC<CanvasProps> = ({
       syncViewportDom();
     }
   }, [zoom, projectId, syncViewportDom]);
+
+  // Preserve visual sprite position on screen right after committing an interactive crop (from button, double-click, or Enter)
+  const prevCropSnapshotRef = useRef<{ projectId: string; tool: ToolType; rect: CropRect; w: number; h: number } | null>(null);
+  useLayoutEffect(() => {
+    const prev = prevCropSnapshotRef.current;
+    const pending =
+      lastCropCommitRef.current ??
+      (prev &&
+      prev.tool === 'crop' &&
+      prev.projectId === projectId &&
+      (width !== prev.w || height !== prev.h) &&
+      width === prev.rect.w &&
+      height === prev.rect.h
+        ? { projectId: prev.projectId, rect: prev.rect, oldW: prev.w, oldH: prev.h }
+        : null);
+
+    if (pending && pending.projectId === projectId && width === pending.rect.w && height === pending.rect.h) {
+      lastCropCommitRef.current = null;
+      const z = zoomRef.current;
+      const curPan = panRef.current;
+      const shiftedX = curPan.x + pending.rect.x * z;
+      const shiftedY = curPan.y + pending.rect.y * z;
+      const cw = containerSizeRef.current.width;
+      const ch = containerSizeRef.current.height;
+      const newW = width * z;
+      const newH = height * z;
+      const isVisible =
+        shiftedX + newW > 32 &&
+        shiftedX < cw - 32 &&
+        shiftedY + newH > 32 &&
+        shiftedY < ch - 32;
+      const nextPan = isVisible
+        ? { x: shiftedX, y: shiftedY }
+        : { x: (cw - newW) / 2, y: (ch - newH) / 2 };
+      panRef.current = nextPan;
+      setPan(nextPan);
+      syncViewportDom();
+      presentArtViewportRef.current();
+      renderUIRef.current();
+    } else if (lastCropCommitRef.current && (lastCropCommitRef.current.projectId !== projectId || width !== lastCropCommitRef.current.oldW || height !== lastCropCommitRef.current.oldH)) {
+      lastCropCommitRef.current = null;
+    }
+
+    prevCropSnapshotRef.current =
+      tool === 'crop' && cropRect
+        ? { projectId, tool, rect: { ...cropRect }, w: width, h: height }
+        : null;
+  }, [projectId, tool, cropRect, width, height, syncViewportDom]);
+
+  // Reset crop hover/drag state when leaving crop tool
+  useEffect(() => {
+    if (tool !== 'crop') {
+      cropDragRef.current = null;
+      cropHoverHandleRef.current = null;
+      setCropHoverHandle(null);
+      setIsCropDragging(false);
+    }
+  }, [tool]);
+
+  const handleApplyCropWithAnchor = useCallback(() => {
+    if (cropRect) {
+      lastCropCommitRef.current = {
+        projectId,
+        rect: { ...cropRect },
+        oldW: width,
+        oldH: height,
+      };
+    }
+    onCropApply?.();
+  }, [cropRect, projectId, width, height, onCropApply]);
 
   useEffect(() => {
     return () => {
@@ -949,6 +1071,21 @@ export const Canvas: React.FC<CanvasProps> = ({
     };
   };
 
+  const getScreenCoords = useCallback((clientX: number, clientY: number) => {
+    const el = containerRef.current;
+    if (!el) return null;
+    const rect = containerRectRef.current || el.getBoundingClientRect();
+    return {
+      sx: clientX - rect.left,
+      sy: clientY - rect.top,
+    };
+  }, []);
+
+  const cropSnapTargets = useMemo(
+    () => (cropSnapEnabled ? buildCropSnapTargets(width, height, cropContentBounds) : null),
+    [cropSnapEnabled, width, height, cropContentBounds]
+  );
+
   const handlePointerDown = (clientX: number, clientY: number, modifiers: Modifiers, button: number = 0) => {
     if (button !== 0 && button !== -1) return; // Support touch (-1 usually or treat as 0)
     refreshContainerRect();
@@ -956,6 +1093,42 @@ export const Canvas: React.FC<CanvasProps> = ({
     const coords = getPixelCoords(clientX, clientY);
     if (!coords) return;
     const { x, y } = coords;
+
+    // Interactive Crop Tool pointer handling
+    if (tool === 'crop' && cropRect) {
+      const screen = getScreenCoords(clientX, clientY);
+      if (!screen) return;
+      const curPan = panRef.current;
+      const curZoom = zoomRef.current;
+      const isTouch = button === -1;
+      const handle = hitTestCropHandle(
+        screen.sx,
+        screen.sy,
+        cropRect,
+        curPan.x,
+        curPan.y,
+        curZoom,
+        isTouch
+      );
+      const floatX = (screen.sx - curPan.x) / curZoom;
+      const floatY = (screen.sy - curPan.y) / curZoom;
+
+      cropDragRef.current = {
+        handle,
+        startFloatX: floatX,
+        startFloatY: floatY,
+        startPixelX: Math.round(floatX),
+        startPixelY: Math.round(floatY),
+        initialRect: { ...cropRect },
+        currentRect: handle === 'new' ? { x, y, w: 1, h: 1 } : { ...cropRect },
+        guides: [],
+      };
+      cropHoverHandleRef.current = handle;
+      setCropHoverHandle(handle);
+      setIsCropDragging(true);
+      scheduleRenderUI();
+      return;
+    }
 
     if (tool === 'move' && selectionMask && selectionBoundingBox) {
         const box = selectionBoundingBox;
@@ -1107,6 +1280,127 @@ export const Canvas: React.FC<CanvasProps> = ({
     if (!coords) return;
     const { x, y } = coords;
 
+    // Interactive Crop Tool drag & hover cursor
+    if (tool === 'crop' && cropRect) {
+      const screen = getScreenCoords(clientX, clientY);
+      const cDrag = cropDragRef.current;
+      if (cDrag && screen) {
+        const curPan = panRef.current;
+        const curZoom = zoomRef.current;
+        const floatX = (screen.sx - curPan.x) / curZoom;
+        const floatY = (screen.sy - curPan.y) / curZoom;
+        const presetRatio = getAspectRatioValue(cropAspectPreset, width, height);
+        const snapThresholdPx = cropSnapEnabled && !modifiers.ctrl && !modifiers.meta
+          ? Math.max(0.5, 7 / Math.max(0.25, curZoom))
+          : 0;
+
+        let nextRect: CropRect;
+        let guides: CropSnapGuide[] = [];
+
+        if (cDrag.handle === 'new') {
+          const sx = cDrag.startPixelX;
+          const sy = cDrag.startPixelY;
+          let ex = Math.round(floatX);
+          let ey = Math.round(floatY);
+
+          if (cropSnapTargets && snapThresholdPx > 0) {
+            for (const t of cropSnapTargets.x) {
+              if (Math.abs(ex - t.pos) <= snapThresholdPx) {
+                ex = t.pos;
+                guides.push({ axis: 'x', pos: t.pos, kind: t.kind });
+                break;
+              }
+            }
+            for (const t of cropSnapTargets.y) {
+              if (Math.abs(ey - t.pos) <= snapThresholdPx) {
+                ey = t.pos;
+                guides.push({ axis: 'y', pos: t.pos, kind: t.kind });
+                break;
+              }
+            }
+          }
+
+          let dxNew = ex - sx;
+          let dyNew = ey - sy;
+          const activeRatio = presetRatio ?? (modifiers.shift ? 1 : null);
+          if (activeRatio !== null && activeRatio > 0) {
+            const absW = Math.max(1, Math.abs(dxNew));
+            const absH = Math.max(1, Math.abs(dyNew));
+            if (absW / absH > activeRatio) {
+              dyNew = Math.round(absW / activeRatio) * (dyNew < 0 ? -1 : 1);
+            } else {
+              dxNew = Math.round(absH * activeRatio) * (dxNew < 0 ? -1 : 1);
+            }
+          }
+
+          if (modifiers.alt) {
+            const halfW = Math.max(1, Math.abs(dxNew));
+            const halfH = Math.max(1, Math.abs(dyNew));
+            nextRect = clampCropRect({
+              x: sx - halfW,
+              y: sy - halfH,
+              w: halfW * 2,
+              h: halfH * 2,
+            });
+          } else {
+            const rx = Math.min(sx, sx + dxNew);
+            const ry = Math.min(sy, sy + dyNew);
+            const rw = Math.max(1, Math.abs(dxNew));
+            const rh = Math.max(1, Math.abs(dyNew));
+            nextRect = clampCropRect({ x: rx, y: ry, w: rw, h: rh });
+          }
+        } else {
+          const dx = Math.round(floatX - cDrag.startFloatX);
+          const dy = Math.round(floatY - cDrag.startFloatY);
+          const lockedRatio =
+            presetRatio ??
+            (modifiers.shift && cDrag.handle !== 'move'
+              ? cDrag.initialRect.w / Math.max(1, cDrag.initialRect.h)
+              : null);
+
+          const res = applyCropDrag(cDrag.initialRect, {
+            handle: cDrag.handle,
+            dx,
+            dy,
+            aspectRatio: lockedRatio,
+            symmetric: modifiers.alt,
+            constrainAxis: modifiers.shift && cDrag.handle === 'move',
+            snapTargets: cropSnapTargets,
+            snapThreshold: snapThresholdPx,
+          });
+          nextRect = res.rect;
+          guides = res.guides;
+        }
+
+        const changed = !isSameCropRect(cDrag.currentRect, nextRect);
+        cDrag.currentRect = nextRect;
+        cDrag.guides = guides;
+        scheduleRenderUI();
+        if (changed) {
+          onCropRectChange?.(nextRect);
+        }
+        return;
+      }
+
+      if (screen) {
+        const nextHover = hitTestCropHandle(
+          screen.sx,
+          screen.sy,
+          cropRect,
+          panRef.current.x,
+          panRef.current.y,
+          zoomRef.current,
+          false
+        );
+        if (cropHoverHandleRef.current !== nextHover) {
+          cropHoverHandleRef.current = nextHover;
+          setCropHoverHandle(nextHover);
+          scheduleRenderUI();
+        }
+      }
+      return;
+    }
+
     // Zero-React-render transform drag (Move / Rotate / Scale) via ref + RAF viewport blit
     if (activeDrag) {
       if (activeDrag.mode === 'scale') {
@@ -1184,6 +1478,24 @@ export const Canvas: React.FC<CanvasProps> = ({
   };
 
   const handlePointerUp = () => {
+    const cDrag = cropDragRef.current;
+    if (cDrag) {
+      cropDragRef.current = null;
+      setIsCropDragging(false);
+      // If user single-clicked outside without dragging, keep initial rect instead of collapsing to 1x1
+      if (
+        cDrag.handle === 'new' &&
+        cDrag.currentRect.w <= 1 &&
+        cDrag.currentRect.h <= 1
+      ) {
+        onCropRectChange?.(cDrag.initialRect);
+      } else {
+        onCropRectChange?.(cDrag.currentRect);
+      }
+      scheduleRenderUI();
+      return;
+    }
+
     const activeDrag = transformDragRef.current;
     if (activeDrag && selectionMask) {
       if (transformRafIdRef.current !== null) {
@@ -1255,6 +1567,28 @@ export const Canvas: React.FC<CanvasProps> = ({
     pointerHandlersRef.current = { handlePointerDown, handlePointerMove, handlePointerUp, isDrawing };
   });
 
+  // Allow dragging crop handles smoothly even if pointer leaves the canvas container
+  useEffect(() => {
+    if (!isCropDragging) return;
+    const onWinMove = (e: MouseEvent) => {
+      pointerHandlersRef.current.handlePointerMove(e.clientX, e.clientY, {
+        shift: e.shiftKey,
+        ctrl: e.ctrlKey,
+        alt: e.altKey,
+        meta: e.metaKey,
+      });
+    };
+    const onWinUp = () => {
+      pointerHandlersRef.current.handlePointerUp();
+    };
+    window.addEventListener('mousemove', onWinMove);
+    window.addEventListener('mouseup', onWinUp);
+    return () => {
+      window.removeEventListener('mousemove', onWinMove);
+      window.removeEventListener('mouseup', onWinUp);
+    };
+  }, [isCropDragging]);
+
   const handleWheel = useCallback((e: WheelEvent) => {
     e.preventDefault();
     const container = containerRef.current;
@@ -1312,6 +1646,7 @@ export const Canvas: React.FC<CanvasProps> = ({
   }, [applyImperativeViewport]);
 
   const handleTouchStart = useCallback((e: TouchEvent) => {
+     if (e.target instanceof Element && e.target.closest('[data-canvas-ui]')) return;
      // Cancel any pending draw trigger
      if (touchTimeoutRef.current) {
          window.clearTimeout(touchTimeoutRef.current);
@@ -1347,6 +1682,7 @@ export const Canvas: React.FC<CanvasProps> = ({
   }, []);
 
   const handleTouchMove = useCallback((e: TouchEvent) => {
+      if (e.target instanceof Element && e.target.closest('[data-canvas-ui]')) return;
       if (e.touches.length >= 2) {
          e.preventDefault();
          
@@ -1393,7 +1729,8 @@ export const Canvas: React.FC<CanvasProps> = ({
       }
   }, [applyImperativeViewport]);
 
-  const handleTouchEnd = useCallback((e: TouchEvent) => { 
+  const handleTouchEnd = useCallback((e: TouchEvent) => {
+    if (e.target instanceof Element && e.target.closest('[data-canvas-ui]')) return;
     if (touchTimeoutRef.current) {
         window.clearTimeout(touchTimeoutRef.current);
         touchTimeoutRef.current = null;
@@ -3186,8 +3523,233 @@ export const Canvas: React.FC<CanvasProps> = ({
         ctx.restore();
     }
 
+    // 7. Interactive Crop Overlay (Darkened Scrim, Expansion Preview, Guides, Pro Handles & Live Readout)
+    if (tool === 'crop' && cropRect) {
+      const activeCrop = cropDragRef.current?.currentRect ?? cropRect;
+      const activeGuides = cropDragRef.current?.guides ?? [];
+      const activeHandle = cropDragRef.current?.handle ?? cropHoverHandleRef.current;
+      const isDraggingNow = cropDragRef.current !== null;
+      const vw = containerSize.width || canvas.width / dpr;
+      const vh = containerSize.height || canvas.height / dpr;
+
+      const rx = px + activeCrop.x * z;
+      const ry = py + activeCrop.y * z;
+      const rw = activeCrop.w * z;
+      const rh = activeCrop.h * z;
+
+      ctx.save();
+
+      // 7a. Darkened scrim outside crop rectangle using evenodd cutout
+      ctx.beginPath();
+      ctx.rect(0, 0, vw, vh);
+      ctx.rect(rx, ry, rw, rh);
+      ctx.fillStyle = isDraggingNow ? 'rgba(0, 0, 0, 0.68)' : 'rgba(0, 0, 0, 0.56)';
+      ctx.fill('evenodd');
+
+      // 7b. Highlight expanded transparent region outside original canvas bounds
+      const expandsCanvas =
+        activeCrop.x < 0 ||
+        activeCrop.y < 0 ||
+        activeCrop.x + activeCrop.w > width ||
+        activeCrop.y + activeCrop.h > height;
+      if (expandsCanvas) {
+        const origX = px;
+        const origY = py;
+        const origW = width * z;
+        const origH = height * z;
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(rx, ry, rw, rh);
+        ctx.clip();
+
+        // Subtle cool tint on expanded padding area outside original canvas
+        ctx.beginPath();
+        ctx.rect(rx, ry, rw, rh);
+        ctx.rect(origX, origY, origW, origH);
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.09)';
+        ctx.fill('evenodd');
+
+        // Crisp dashed border marking original canvas boundary
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.7)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 4]);
+        ctx.strokeRect(Math.round(origX) + 0.5, Math.round(origY) + 0.5, Math.round(origW), Math.round(origH));
+        ctx.restore();
+      }
+
+      // 7c. Composition Guides (Rule of Thirds / Center Crosshair)
+      if (cropGuideMode !== 'none' && rw >= 24 && rh >= 24) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(rx, ry, rw, rh);
+        ctx.clip();
+        ctx.strokeStyle = isDraggingNow ? 'rgba(255, 255, 255, 0.44)' : 'rgba(255, 255, 255, 0.22)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        if (cropGuideMode === 'thirds') {
+          const x1 = Math.round(rx + rw / 3) + 0.5;
+          const x2 = Math.round(rx + (rw * 2) / 3) + 0.5;
+          const y1 = Math.round(ry + rh / 3) + 0.5;
+          const y2 = Math.round(ry + (rh * 2) / 3) + 0.5;
+          ctx.moveTo(x1, ry); ctx.lineTo(x1, ry + rh);
+          ctx.moveTo(x2, ry); ctx.lineTo(x2, ry + rh);
+          ctx.moveTo(rx, y1); ctx.lineTo(rx + rw, y1);
+          ctx.moveTo(rx, y2); ctx.lineTo(rx + rw, y2);
+        } else if (cropGuideMode === 'center') {
+          const cxLine = Math.round(rx + rw / 2) + 0.5;
+          const cyLine = Math.round(ry + rh / 2) + 0.5;
+          ctx.moveTo(cxLine, ry); ctx.lineTo(cxLine, ry + rh);
+          ctx.moveTo(rx, cyLine); ctx.lineTo(rx + rw, cyLine);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // 7d. Snap Guides (visible during active drag when snapping to canvas or content edges)
+      if (isDraggingNow && activeGuides.length > 0) {
+        ctx.save();
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 3]);
+        for (const g of activeGuides) {
+          ctx.strokeStyle = g.kind === 'content' ? 'rgba(251, 191, 36, 0.9)' : 'rgba(56, 189, 248, 0.9)';
+          ctx.beginPath();
+          if (g.axis === 'x') {
+            const gx = Math.round(px + g.pos * z) + 0.5;
+            ctx.moveTo(gx, 0);
+            ctx.lineTo(gx, vh);
+          } else {
+            const gy = Math.round(py + g.pos * z) + 0.5;
+            ctx.moveTo(0, gy);
+            ctx.lineTo(vw, gy);
+          }
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      // 7e. Crisp High-Contrast Crop Border
+      const bx = Math.round(rx) + 0.5;
+      const by = Math.round(ry) + 0.5;
+      const bw = Math.max(1, Math.round(rw));
+      const bh = Math.max(1, Math.round(rh));
+
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)';
+      ctx.lineWidth = 3;
+      ctx.strokeRect(bx, by, bw, bh);
+
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(bx, by, bw, bh);
+
+      // 7f. Pro L-Bracket Corner Handles & Edge Bars
+      const armLen = Math.min(16, Math.max(8, Math.min(bw, bh) * 0.35));
+      const armThick = 3.5;
+
+      const drawCornerBracket = (
+        handleId: CropHandle,
+        cx: number,
+        cy: number,
+        dirX: 1 | -1,
+        dirY: 1 | -1
+      ) => {
+        const isHot = activeHandle === handleId;
+        const ox = cx - dirX * 1.5;
+        const oy = cy - dirY * 1.5;
+        ctx.beginPath();
+        ctx.moveTo(ox + dirX * armLen, oy);
+        ctx.lineTo(ox, oy);
+        ctx.lineTo(ox, oy + dirY * armLen);
+
+        ctx.lineCap = 'square';
+        ctx.lineJoin = 'miter';
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)';
+        ctx.lineWidth = armThick + 2.5;
+        ctx.stroke();
+
+        ctx.strokeStyle = isHot ? '#3b82f6' : '#ffffff';
+        ctx.lineWidth = armThick;
+        ctx.stroke();
+      };
+
+      drawCornerBracket('nw', rx, ry, 1, 1);
+      drawCornerBracket('ne', rx + rw, ry, -1, 1);
+      drawCornerBracket('se', rx + rw, ry + rh, -1, -1);
+      drawCornerBracket('sw', rx, ry + rh, 1, -1);
+
+      // Midpoint edge bars (only when side is wide enough so handles stay uncluttered)
+      const drawEdgeBar = (
+        handleId: CropHandle,
+        x1: number,
+        y1: number,
+        x2: number,
+        y2: number
+      ) => {
+        const isHot = activeHandle === handleId;
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.lineCap = 'round';
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)';
+        ctx.lineWidth = 5.5;
+        ctx.stroke();
+        ctx.strokeStyle = isHot ? '#3b82f6' : '#ffffff';
+        ctx.lineWidth = 3;
+        ctx.stroke();
+      };
+
+      const barHalf = 10;
+      if (bw >= 44) {
+        const mx = rx + rw / 2;
+        drawEdgeBar('n', mx - barHalf, ry - 1, mx + barHalf, ry - 1);
+        drawEdgeBar('s', mx - barHalf, ry + rh + 1, mx + barHalf, ry + rh + 1);
+      }
+      if (bh >= 44) {
+        const my = ry + rh / 2;
+        drawEdgeBar('w', rx - 1, my - barHalf, rx - 1, my + barHalf);
+        drawEdgeBar('e', rx + rw + 1, my - barHalf, rx + rw + 1, my + barHalf);
+      }
+
+      // 7g. Live Dimension Readout Pill anchored cleanly to crop frame
+      const posSuffix =
+        activeCrop.x !== 0 || activeCrop.y !== 0
+          ? `  ·  ${activeCrop.x}, ${activeCrop.y}`
+          : '';
+      const label = `${activeCrop.w} × ${activeCrop.h} px${posSuffix}`;
+      ctx.font = '600 11px "JetBrains Mono", ui-monospace, monospace';
+      const textMetrics = ctx.measureText(label);
+      const pillPadX = 8;
+      const pillW = Math.ceil(textMetrics.width + pillPadX * 2);
+      const pillH = 22;
+
+      let pillX = rx + rw / 2 - pillW / 2;
+      let pillY = ry - pillH - 10;
+      if (pillY < 10) {
+        pillY = ry + rh + 10;
+        if (pillY + pillH > vh - 64) {
+          pillY = Math.max(10, ry + 10);
+        }
+      }
+      pillX = Math.max(10, Math.min(vw - pillW - 10, pillX));
+
+      ctx.fillStyle = 'rgba(20, 20, 23, 0.92)';
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(pillX, pillY, pillW, pillH, 5);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#f4f4f5';
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'center';
+      ctx.fillText(label, pillX + pillW / 2, pillY + pillH / 2 + 0.5);
+
+      ctx.restore();
+    }
+
     ctx.restore();
-  }, [projectId, containerSize, showGrid, width, height, symmetryX, symmetryY, tool, brushSize, brushShape, selectionMask, selectionBorderSegments, selectionBoundingBox, startPos, polyPoints, isDrawing, activeTransformMode]);
+  }, [projectId, containerSize, showGrid, width, height, symmetryX, symmetryY, tool, brushSize, brushShape, selectionMask, selectionBorderSegments, selectionBoundingBox, startPos, polyPoints, isDrawing, activeTransformMode, cropRect, cropGuideMode, cropHoverHandle]);
 
   useLayoutEffect(() => {
     renderUIRef.current = renderUI;
@@ -3232,17 +3794,62 @@ export const Canvas: React.FC<CanvasProps> = ({
   const clipBottom = Math.min(containerSize.height, spriteBottom);
   const hasVisibleSprite = clipRight > clipLeft && clipBottom > clipTop;
 
+  const isCropTool = tool === 'crop' && Boolean(cropRect);
+  const effectiveCursor = isCropTool
+    ? getCropHandleCursor(cropHoverHandle)
+    : showCursor && useCustomCursor
+      ? 'none'
+      : 'crosshair';
+  const showPixelCrosshair = showCursor && useCustomCursor && !isCropTool;
+  const cropChanged = cropRect ? !isFullCanvasCrop(cropRect, width, height) : false;
+
   return (
     <div 
         ref={containerRef}
         className="w-full h-full flex-1 bg-canvas overflow-hidden relative shadow-inner border-l border-r border-background touch-none"
-        style={{ cursor: showCursor && useCustomCursor ? 'none' : 'crosshair' }}
+        style={{ cursor: effectiveCursor }}
         onMouseEnter={(e) => { refreshContainerRect(); mousePosRef.current = { x: e.clientX, y: e.clientY }; setShowCursor(true); }}
-        onMouseLeave={() => { setShowCursor(false); cursorPosRef.current = null; lastReportedCoordsRef.current = null; scheduleRenderUI(); if (onMousePosUpdate) onMousePosUpdate(null); handlePointerUp(); }}
-        onMouseDown={(e) => handlePointerDown(e.clientX, e.clientY, getModifiers(e), e.button)}
+        onMouseLeave={() => {
+          setShowCursor(false);
+          cursorPosRef.current = null;
+          lastReportedCoordsRef.current = null;
+          scheduleRenderUI();
+          if (onMousePosUpdate) onMousePosUpdate(null);
+          if (!cropDragRef.current) {
+            handlePointerUp();
+          }
+        }}
+        onMouseDown={(e) => {
+          if (e.target instanceof Element && e.target.closest('[data-canvas-ui]')) return;
+          handlePointerDown(e.clientX, e.clientY, getModifiers(e), e.button);
+        }}
         onMouseMove={(e) => handlePointerMove(e.clientX, e.clientY, getModifiers(e))}
         onMouseUp={handlePointerUp}
-        onDoubleClick={() => { if (tool === 'poly-lasso-select' && polyPoints.length > 2) { combineSelection(getPolygonSelection(polyPoints, width, height)); setPolyPoints([]); } }}
+        onDoubleClick={(e) => {
+          if (e.target instanceof Element && e.target.closest('[data-canvas-ui]')) return;
+          if (tool === 'poly-lasso-select' && polyPoints.length > 2) {
+            combineSelection(getPolygonSelection(polyPoints, width, height));
+            setPolyPoints([]);
+            return;
+          }
+          if (tool === 'crop' && cropRect) {
+            const screen = getScreenCoords(e.clientX, e.clientY);
+            if (screen) {
+              const hit = hitTestCropHandle(
+                screen.sx,
+                screen.sy,
+                cropRect,
+                panRef.current.x,
+                panRef.current.y,
+                zoomRef.current,
+                false
+              );
+              if (hit !== 'new') {
+                handleApplyCropWithAnchor();
+              }
+            }
+          }
+        }}
         onDragEnter={handleCanvasDragEnter}
         onDragOver={handleCanvasDragOver}
         onDragLeave={handleCanvasDragLeave}
@@ -3297,7 +3904,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         className="absolute inset-0 pointer-events-none"
       />
 
-      {showCursor && useCustomCursor && (
+      {showPixelCrosshair && (
         <div
           ref={(el) => {
             cursorRef.current = el;
@@ -3317,6 +3924,88 @@ export const Canvas: React.FC<CanvasProps> = ({
           }}
         />
       )}
+
+      {/* Floating On-Canvas Crop Action Bar */}
+      {isCropTool && cropRect && (
+        <div
+          data-canvas-ui="crop-bar"
+          onMouseDown={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+          className="pointer-events-auto absolute bottom-3 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1.5 rounded-lg border border-border-strong bg-card/95 px-2 py-1.5 shadow-2xl backdrop-blur-sm"
+        >
+          <div className="hidden sm:flex items-center gap-1.5 px-1.5 font-mono text-[11px] tabular-nums text-muted-foreground">
+            <Crop size={12} className="text-primary shrink-0" />
+            <span className="font-medium text-foreground">
+              {cropRect.w}×{cropRect.h}
+            </span>
+            {cropChanged && (
+              <span className="text-muted-foreground/80">
+                (from {width}×{height})
+              </span>
+            )}
+          </div>
+
+          <div className="hidden sm:block h-4 w-px bg-border" />
+
+          {onCropFitContent && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={onCropFitContent}
+              title="Fit crop tightly to non-transparent pixels"
+              className="whitespace-nowrap shrink-0 text-muted-foreground hover:text-foreground"
+            >
+              <Scissors size={12} />
+              <span>Trim</span>
+            </Button>
+          )}
+
+          {onCropReset && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              disabled={!cropChanged}
+              onClick={onCropReset}
+              title="Reset crop to full canvas"
+              className="whitespace-nowrap shrink-0 text-muted-foreground hover:text-foreground"
+            >
+              <RotateCcw size={12} />
+              <span className="hidden sm:inline">Reset</span>
+            </Button>
+          )}
+
+          <div className="h-4 w-px bg-border" />
+
+          {onCropCancel && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={onCropCancel}
+              className="whitespace-nowrap shrink-0"
+            >
+              <X size={12} />
+              <span>Cancel</span>
+            </Button>
+          )}
+
+          {onCropApply && (
+            <Button
+              type="button"
+              variant="primary"
+              size="xs"
+              onClick={handleApplyCropWithAnchor}
+              className="whitespace-nowrap shrink-0"
+            >
+              <Check size={12} />
+              <span>Apply</span>
+            </Button>
+          )}
+        </div>
+      )}
+
       {isFileDragOver && (
         <div className="pointer-events-none absolute inset-2 z-50 flex flex-col items-center justify-center gap-2 rounded-lg border-2 border-dashed border-primary bg-primary/10 backdrop-blur-[1px]">
           <div className="flex items-center gap-2 rounded-md border border-primary/40 bg-card/95 px-3.5 py-2 shadow-lg">

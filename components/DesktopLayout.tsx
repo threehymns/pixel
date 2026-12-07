@@ -4,6 +4,8 @@ import { ProjectState, SelectionMask, ToolType } from '../types';
 import { MAX_BRUSH_SIZE, SELECTION_TOOLS } from '../constants';
 import { DragZonePosition } from '../hooks/useLayout';
 import { ProjectStateUpdater } from '../hooks/useProject';
+import { CropSessionController } from '../hooks/useCropSession';
+import { CROP_ASPECT_PRESETS } from '../utils/crop';
 import { Canvas } from './Canvas';
 import { Palette } from './Palette';
 import { Timeline } from './Timeline';
@@ -36,15 +38,19 @@ import {
 import { Tooltip, TooltipContent, TooltipShortcut, TooltipTrigger } from './ui/tooltip';
 import { CustomSlider } from './ui/slider';
 import { CustomCheckbox } from './ui/checkbox';
+import { StudioNumberInput } from './ui/number-input';
+import { StudioSelect } from './ui/select';
 import { Button } from './ui/button';
 import { Toolbar } from './ui/toolbar';
 import {
   ArrowRightLeft,
   BoxSelect,
+  Check,
   ChevronDown,
   Circle,
   Clock,
   Command as CommandIcon,
+  Crop,
   Download,
   Droplets,
   Eraser,
@@ -68,6 +74,7 @@ import {
   Plus,
   Redo,
   Replace,
+  RotateCcw,
   Scissors,
   Square,
   Undo,
@@ -182,6 +189,7 @@ interface DesktopLayoutProps {
   onRevertLayerPreview?: (id: string, snapshot: any) => void;
   onPreviewTag?: (tag: any) => void;
   onRevertTagPreview?: (snapshotTag: any) => void;
+  cropSession?: CropSessionController;
 }
 
 interface TabMenuPayload {
@@ -438,7 +446,7 @@ const ToolRail: React.FC<ToolRailProps> = ({
           onClick={() => onSelectTool('color-replace')}
           icon={<Replace size={17} />}
           label="Color Replace"
-          shortcut="C"
+          shortcut="Shift+C"
         />
         <ToolButton
           active={tool === 'eyedropper'}
@@ -585,6 +593,14 @@ const ToolRail: React.FC<ToolRailProps> = ({
             ))}
           </PopoverContent>
         </Popover>
+
+        <ToolButton
+          active={tool === 'crop'}
+          onClick={() => onSelectTool('crop')}
+          icon={<Crop size={17} />}
+          label="Crop"
+          shortcut="C"
+        />
       </div>
 
       <div className="flex-1" />
@@ -683,6 +699,8 @@ interface ToolOptionsBarProps {
   onRedo: () => void;
   updateState: (s: ProjectStateUpdater, config?: any) => void;
   togglePaneVisibility: (paneId: string) => void;
+  hasSelection?: boolean;
+  cropSession?: CropSessionController;
 }
 
 const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
@@ -708,6 +726,8 @@ const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
   onRedo,
   updateState,
   togglePaneVisibility,
+  hasSelection = false,
+  cropSession,
 }) => {
   const removeShade = (index: number) => {
     updateState((prev) => {
@@ -749,7 +769,191 @@ const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
         />
       </div>
 
-      <div className="flex min-w-max flex-1 items-center gap-3 px-1">
+      <div className="flex min-w-max flex-1 items-center gap-2.5 px-1">
+        {tool === 'crop' && cropSession ? (
+          <>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <StudioNumberInput
+                prefix="X"
+                value={cropSession.cropRect.x}
+                min={-2048}
+                max={2048}
+                onValueChange={(val) => cropSession.updateField('x', val)}
+                aria-label="Crop X offset"
+                className="w-[74px]"
+                inputClassName="px-1 text-[11px]"
+              />
+              <StudioNumberInput
+                prefix="Y"
+                value={cropSession.cropRect.y}
+                min={-2048}
+                max={2048}
+                onValueChange={(val) => cropSession.updateField('y', val)}
+                aria-label="Crop Y offset"
+                className="w-[74px]"
+                inputClassName="px-1 text-[11px]"
+              />
+              <StudioNumberInput
+                prefix="W"
+                value={cropSession.cropRect.w}
+                min={1}
+                max={2048}
+                onValueChange={(val) => cropSession.updateField('w', val)}
+                aria-label="Crop width"
+                className="w-[78px]"
+                inputClassName="px-1 text-[11px]"
+              />
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <button
+                      type="button"
+                      onClick={cropSession.swapDimensions}
+                      aria-label="Swap Crop Width and Height"
+                      className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md border border-border bg-card text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    />
+                  }
+                >
+                  <ArrowRightLeft size={12} />
+                </TooltipTrigger>
+                <TooltipContent side="bottom">Swap Width &amp; Height</TooltipContent>
+              </Tooltip>
+              <StudioNumberInput
+                prefix="H"
+                value={cropSession.cropRect.h}
+                min={1}
+                max={2048}
+                onValueChange={(val) => cropSession.updateField('h', val)}
+                aria-label="Crop height"
+                className="w-[78px]"
+                inputClassName="px-1 text-[11px]"
+              />
+            </div>
+
+            <div className="h-4 w-px bg-border" />
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              <span className="text-[11px] font-medium whitespace-nowrap text-muted-foreground">
+                Ratio
+              </span>
+              <StudioSelect
+                value={cropSession.aspectPreset}
+                options={CROP_ASPECT_PRESETS}
+                onValueChange={cropSession.setAspectPreset}
+                aria-label="Crop aspect ratio"
+                className="h-7 w-[112px] px-2 text-[11px]"
+              />
+            </div>
+
+            <div className="h-4 w-px bg-border" />
+
+            <SegmentedControl
+              value={cropSession.guideMode}
+              onValueChange={(val) => {
+                if (val === 'thirds' || val === 'center' || val === 'none') {
+                  cropSession.setGuideMode(val);
+                }
+              }}
+              className="w-auto shrink-0"
+            >
+              <SegmentedControlIndicator />
+              <SegmentedControlItem value="thirds" className="px-2 py-0.5 text-[11px]">
+                Thirds
+              </SegmentedControlItem>
+              <SegmentedControlItem value="center" className="px-2 py-0.5 text-[11px]">
+                Center
+              </SegmentedControlItem>
+              <SegmentedControlItem value="none" className="px-2 py-0.5 text-[11px]">
+                Off
+              </SegmentedControlItem>
+            </SegmentedControl>
+
+            <label
+              htmlFor="cropSnap"
+              className="flex shrink-0 cursor-pointer items-center gap-1.5 text-[11px] whitespace-nowrap text-muted-foreground hover:text-foreground"
+            >
+              <CustomCheckbox
+                id="cropSnap"
+                checked={cropSession.snapEnabled}
+                onCheckedChange={(checked) => cropSession.setSnapEnabled(!!checked)}
+              />
+              <span>Snap</span>
+            </label>
+
+            <div className="h-4 w-px bg-border" />
+
+            <div className="flex shrink-0 items-center gap-1">
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      onClick={() => cropSession.fitToContent('all-frames')}
+                      className="shrink-0 whitespace-nowrap"
+                    />
+                  }
+                >
+                  <Scissors size={12} />
+                  <span>Trim</span>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">Fit to non-transparent content</TooltipContent>
+              </Tooltip>
+
+              {cropSession.hasSelection && (
+                <Button
+                  variant="outline"
+                  size="xs"
+                  onClick={cropSession.fitToSelection}
+                  className="shrink-0 whitespace-nowrap"
+                >
+                  <BoxSelect size={12} />
+                  <span>Selection</span>
+                </Button>
+              )}
+
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      disabled={!cropSession.isDirty}
+                      onClick={cropSession.resetToFullCanvas}
+                      className="shrink-0 whitespace-nowrap"
+                    />
+                  }
+                >
+                  <RotateCcw size={12} />
+                  <span>Reset</span>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">Reset crop box to full canvas</TooltipContent>
+              </Tooltip>
+            </div>
+
+            <div className="ml-auto flex shrink-0 items-center gap-1 pl-2">
+              <Button
+                variant="ghost"
+                size="xs"
+                onClick={cropSession.cancelCrop}
+                className="shrink-0 whitespace-nowrap"
+              >
+                <X size={12} />
+                <span>Cancel</span>
+              </Button>
+              <Button
+                variant="primary"
+                size="xs"
+                onClick={cropSession.applyCrop}
+                className="shrink-0 whitespace-nowrap"
+              >
+                <Check size={12} />
+                <span>Apply</span>
+              </Button>
+            </div>
+          </>
+        ) : (
+          <>
         <SegmentedControl
           value={inkType}
           onValueChange={(val) => {
@@ -1048,6 +1252,33 @@ const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
                 </SegmentedControlItem>
               </SegmentedControl>
             </div>
+          </>
+        )}
+
+        {hasSelection && (
+          <>
+            <div className="h-4 w-px bg-border" />
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    onClick={() => updateState((prev) => ({ ...prev, tool: 'crop' }))}
+                    className="shrink-0 whitespace-nowrap"
+                  />
+                }
+              >
+                <Crop size={12} />
+                <span>Crop</span>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">
+                <span>Crop to Selection</span>
+                <TooltipShortcut>C</TooltipShortcut>
+              </TooltipContent>
+            </Tooltip>
+          </>
+        )}
           </>
         )}
       </div>
@@ -1627,6 +1858,7 @@ interface DesktopWorkspaceProps {
   onRevertTagPreview?: (snapshotTag: any) => void;
   onAddImageLayers?: (files: File[]) => void;
   tabMenu: ReturnType<typeof createMenuController<TabMenuPayload>>;
+  cropSession?: CropSessionController;
 }
 
 const resolvePaneElement = (
@@ -1687,6 +1919,7 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
   onRevertTagPreview,
   onAddImageLayers,
   tabMenu,
+  cropSession,
 }) => {
   const isPreviewDocked = Object.values(slots).some(
     (s: any) => s.visible && s.groups.some((g: any) => g.panes.includes('preview'))
@@ -2128,6 +2361,16 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
       onMousePosUpdate={setMousePos}
       fitTrigger={fitTrigger}
       onDropImageFiles={onAddImageLayers}
+      cropRect={cropSession?.cropRect}
+      cropAspectPreset={cropSession?.aspectPreset}
+      cropGuideMode={cropSession?.guideMode}
+      cropSnapEnabled={cropSession?.snapEnabled}
+      cropContentBounds={cropSession?.contentBounds}
+      onCropRectChange={cropSession?.setCropRect}
+      onCropApply={cropSession?.applyCrop}
+      onCropCancel={cropSession?.cancelCrop}
+      onCropFitContent={cropSession ? () => cropSession.fitToContent('all-frames') : undefined}
+      onCropReset={cropSession?.resetToFullCanvas}
     />
   );
 
@@ -2156,6 +2399,8 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
         onRedo={projectActions.redo}
         updateState={updateState}
         togglePaneVisibility={layoutActions.togglePaneVisibility}
+        hasSelection={Boolean(state.selection && state.selection.size > 0)}
+        cropSession={cropSession}
       />
 
       {/* Main Workspace Grid */}
@@ -2350,6 +2595,7 @@ export const DesktopLayout: React.FC<DesktopLayoutProps> = ({
   onRevertLayerPreview,
   onPreviewTag,
   onRevertTagPreview,
+  cropSession,
 }) => {
   const [tabMenu] = useState(() => createMenuController<TabMenuPayload>());
 
@@ -2467,6 +2713,7 @@ export const DesktopLayout: React.FC<DesktopLayoutProps> = ({
           onRevertTagPreview={onRevertTagPreview}
           onAddImageLayers={onAddImageLayers}
           tabMenu={tabMenu}
+          cropSession={cropSession}
         />
       )}
 

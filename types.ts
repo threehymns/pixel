@@ -258,6 +258,17 @@ export interface SavedPalette {
   colors: string[];
 }
 
+export interface CropRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export type CropAspectPreset = 'free' | '1:1' | '4:3' | '3:4' | '16:9' | '9:16' | 'original';
+
+export type CropGuideMode = 'thirds' | 'center' | 'none';
+
 export type ToolType = 
   | 'pencil' 
   | 'eraser' 
@@ -270,6 +281,7 @@ export type ToolType =
   | 'bucket' 
   | 'eyedropper' 
   | 'move'
+  | 'crop'
   | 'rect-select' 
   | 'ellipse-select' 
   | 'lasso-select' 

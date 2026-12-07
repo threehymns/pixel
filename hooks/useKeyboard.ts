@@ -10,6 +10,9 @@ export function useKeyboard(
       deleteSelectedLayers: () => void;
       deleteSelectedFrames: () => void;
       handleMovePixels: (sel: SelectionMask, offset: Position) => void;
+      applyCrop?: () => void;
+      cancelCrop?: () => void;
+      nudgeCrop?: (dx: number, dy: number, resize?: boolean) => void;
   }
 ) {
   const commandsRef = useRef(commands);
@@ -30,6 +33,32 @@ export function useKeyboard(
       const curActions = projectActionsRef.current;
       const isInput = e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement;
       const key = e.key.toLowerCase();
+
+      // Interactive Crop Tool Keyboard Ergonomics (Enter apply, Escape cancel, Arrows nudge/resize)
+      if (curState.tool === 'crop' && !isInput) {
+        if (key === 'enter' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.preventDefault();
+          curActions.applyCrop?.();
+          return;
+        }
+        if (key === 'escape') {
+          e.preventDefault();
+          curActions.cancelCrop?.();
+          return;
+        }
+        if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(key)) {
+          e.preventDefault();
+          const amount = e.shiftKey ? 10 : 1;
+          let dx = 0;
+          let dy = 0;
+          if (key === 'arrowup') dy = -amount;
+          if (key === 'arrowdown') dy = amount;
+          if (key === 'arrowleft') dx = -amount;
+          if (key === 'arrowright') dx = amount;
+          curActions.nudgeCrop?.(dx, dy, e.altKey);
+          return;
+        }
+      }
       
       // Batch Delete Support
       if (key === 'delete' || key === 'backspace') {

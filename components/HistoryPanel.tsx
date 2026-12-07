@@ -8,6 +8,7 @@ import {
   Plus,
   Trash2,
   Copy,
+  Crop,
   FilePlus,
   Square,
   File,
@@ -67,12 +68,15 @@ const getHistoryIcon = (action: string, tool?: ToolType, isActive?: boolean) => 
         return <Scissors size={12} className={cls} />;
       case 'magic-wand':
         return <Wand2 size={12} className={cls} />;
+      case 'crop':
+        return <Crop size={12} className={cls} />;
       default:
         break;
     }
   }
 
   const lower = action.toLowerCase();
+  if (lower.includes('crop') || lower.includes('trim')) return <Crop size={12} className={cls} />;
   if (lower.includes('layer')) return <Layers size={12} className={cls} />;
   if (lower.includes('rename')) return <Edit2 size={12} className={cls} />;
   if (lower.includes('frame')) return <Plus size={12} className={cls} />;

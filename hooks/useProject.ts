@@ -1,6 +1,6 @@
 
 import { useState, useEffect, useLayoutEffect, useRef } from 'react';
-import { ProjectState, Frame, Layer, FrameTag, SavedPalette, PixelGrid, HistoryEntry, PixelHistoryPatch, PixelLayerPatch, ToolType, RecentProject, FileSystemFileHandle, ProjectInstance, ColorMode, PixelValue, Slice } from '../types';
+import { ProjectState, Frame, Layer, FrameTag, SavedPalette, PixelGrid, HistoryEntry, PixelHistoryPatch, PixelLayerPatch, ToolType, RecentProject, FileSystemFileHandle, ProjectInstance, ColorMode, PixelValue, Slice, CropRect } from '../types';
 import { INITIAL_STATE, DEFAULT_PALETTE, GAMEBOY_PALETTE, ENDESGA_64_PALETTE } from '../constants';
 import {
   EMPTY_PIXEL,
@@ -58,6 +58,7 @@ import { saveRecentProject, getRecentProjects, loadRecentProjectState, clearAllR
 import { DEFAULT_OUTLINE_MATRIX } from '../utils/outline';
 import { convertLayerColorMode } from '../utils/colorMode';
 import { decodeImageFileFittedToCanvas, isImageFile } from '../utils/fileDrop';
+import { clampCropRect, getProjectContentBounds } from '../utils/crop';
 import { toast } from '../components/ui/toast';
 
 interface PersistedDocSignature {
@@ -2719,14 +2720,24 @@ export function useProject() {
       );
   };
 
-  const cropCanvas = () => {
+  const cropToRect = (
+    rawRect: CropRect,
+    options?: { action?: string; nextTool?: ToolType }
+  ): boolean => {
       const { activeProjectId, state: rawState } = latestRef.current;
-      if (activeProjectId === 'home') return;
+      if (activeProjectId === 'home') return false;
       const state = ensureProjectHydrated(rawState);
-      const { frames, width, height, selection } = state;
-      if (!selection || selection.size === 0) return;
+      const { frames, width, height } = state;
+      const box = clampCropRect(rawRect);
 
-      const box = getSelectionBoundingBox(selection, width);
+      if (box.w <= 0 || box.h <= 0) return false;
+      if (box.x === 0 && box.y === 0 && box.w === width && box.h === height) {
+        if (options?.nextTool && state.tool !== options.nextTool) {
+          updateState({ ...state, tool: options.nextTool });
+        }
+        return false;
+      }
+
       const newFrames = frames.map(f => {
           const newLayerData: Record<string, PixelGrid> = {};
           Object.keys(f.layerData).forEach(lid => {
@@ -2747,10 +2758,80 @@ export function useProject() {
           return { ...f, layerData: newLayerData };
       });
 
+      // Keep slices & reference image aligned with cropped coordinate origin
+      const nextSlices = state.slices
+        ? state.slices.map(slice => ({
+            ...slice,
+            keys: slice.keys.map(k => ({
+              ...k,
+              x: k.x - box.x,
+              y: k.y - box.y,
+            })),
+          }))
+        : state.slices;
+
+      const nextReferenceImage = state.referenceImage
+        ? {
+            ...state.referenceImage,
+            x: state.referenceImage.x - box.x,
+            y: state.referenceImage.y - box.y,
+          }
+        : state.referenceImage;
+
+      const nextTool = options?.nextTool ?? state.tool;
+      const actionLabel = options?.action || `Crop Canvas (${box.w}×${box.h})`;
+
       updateState(
-          { ...state, width: box.w, height: box.h, frames: newFrames, selection: null },
-          { action: `Crop Canvas` }
+          {
+            ...state,
+            width: box.w,
+            height: box.h,
+            frames: newFrames,
+            slices: nextSlices,
+            referenceImage: nextReferenceImage,
+            selection: null,
+            tool: nextTool,
+          },
+          { action: actionLabel, tool: 'crop' }
       );
+      return true;
+  };
+
+  const cropCanvas = () => {
+      const { activeProjectId, state: rawState } = latestRef.current;
+      if (activeProjectId === 'home') return;
+      const state = ensureProjectHydrated(rawState);
+      const { width, selection } = state;
+      if (!selection || selection.size === 0) return;
+
+      const box = getSelectionBoundingBox(selection, width);
+      cropToRect(box, { action: `Crop to Selection (${box.w}×${box.h})` });
+  };
+
+  const trimTransparentPixels = (
+    scope: 'all-frames' | 'current-frame' = 'all-frames'
+  ): { status: 'trimmed' | 'empty' | 'already-trimmed'; rect?: CropRect } => {
+      const { activeProjectId, state: rawState } = latestRef.current;
+      if (activeProjectId === 'home') return { status: 'empty' };
+      const state = ensureProjectHydrated(rawState);
+      const bounds = getProjectContentBounds(state.frames, state.layers, state.width, state.height, {
+        scope,
+        activeFrameIndex: state.activeFrameIndex,
+      });
+
+      if (!bounds) {
+        toast.info('Canvas has no non-transparent pixels to trim.');
+        return { status: 'empty' };
+      }
+
+      if (bounds.x === 0 && bounds.y === 0 && bounds.w === state.width && bounds.h === state.height) {
+        toast.info('Canvas is already tightly cropped to its content.');
+        return { status: 'already-trimmed', rect: bounds };
+      }
+
+      cropToRect(bounds, { action: `Trim Canvas (${bounds.w}×${bounds.h})` });
+      toast.success(`Trimmed canvas to ${bounds.w}×${bounds.h} px`);
+      return { status: 'trimmed', rect: bounds };
   };
 
   const downloadImage = () => {
@@ -2939,6 +3020,8 @@ export function useProject() {
     flipPixels,
     clearSelection,
     cropCanvas,
+    cropToRect,
+    trimTransparentPixels,
     centerContent,
     generateOutline,
     strokeSelection,
@@ -3007,6 +3090,8 @@ export function useProject() {
     flipPixels,
     clearSelection,
     cropCanvas,
+    cropToRect,
+    trimTransparentPixels,
     centerContent,
     generateOutline,
     strokeSelection,

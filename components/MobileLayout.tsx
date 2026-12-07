@@ -9,6 +9,8 @@ import {
 } from 'motion/react';
 import { Command, Position, ProjectState, SelectionMask, ToolType } from '../types';
 import { MAX_BRUSH_SIZE, SELECTION_TOOLS } from '../constants';
+import { CropSessionController } from '../hooks/useCropSession';
+import { CROP_ASPECT_PRESETS } from '../utils/crop';
 import { Canvas } from './Canvas';
 import { Palette } from './Palette';
 import { LayersPanel } from './LayersPanel';
@@ -33,6 +35,7 @@ import {
   SegmentedControlItem,
 } from './ui/segmented-control';
 import { CustomSlider } from './ui/slider';
+import { StudioNumberInput } from './ui/number-input';
 import { Button, IconButton } from './ui/button';
 import { Toggle } from './ui/toggle';
 import { Switch } from './ui/switch';
@@ -74,6 +77,7 @@ import {
   Plus,
   Redo,
   Replace,
+  RotateCcw,
   Scissors,
   Settings,
   Sliders,
@@ -133,6 +137,7 @@ interface MobileLayoutProps {
   onRevertLayerPreview?: (id: string, snapshot: any) => void;
   onPreviewTag?: (tag: any) => void;
   onRevertTagPreview?: (snapshotTag: any) => void;
+  cropSession?: CropSessionController;
 }
 
 type MobilePanel =
@@ -162,6 +167,7 @@ const MOBILE_TOOLS: { id: ToolType; icon: React.ReactNode; label: string }[] = [
   { id: 'color-replace', icon: <Replace size={18} />, label: 'Color Replace' },
   { id: 'eyedropper', icon: <Pipette size={18} />, label: 'Picker' },
   { id: 'move', icon: <MousePointer2 size={18} />, label: 'Move' },
+  { id: 'crop', icon: <Crop size={18} />, label: 'Crop' },
   { id: 'rect', icon: <Square size={18} />, label: 'Rectangle' },
   { id: 'filled-rect', icon: <Square size={18} className="fill-current" />, label: 'Filled Rect' },
   { id: 'ellipse', icon: <Circle size={18} />, label: 'Ellipse' },
@@ -231,6 +237,7 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
   onPreviewTag,
   onRevertTagPreview,
   onAddImageLayers,
+  cropSession,
 }) => {
   const [activePanel, setActivePanel] = useState<MobilePanel>(null);
   const [isSettingsExpanded, setIsSettingsExpanded] = useState(false);
@@ -257,7 +264,11 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
   const handleTrayPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     const target = e.target as HTMLElement | null;
-    if (target?.closest('[data-slot="slider-control"], [role="slider"], input[type="range"]')) {
+    if (
+      target?.closest(
+        '[data-slot="slider-control"], [role="slider"], input, [data-slot="number-input-scrub-area"]'
+      )
+    ) {
       return;
     }
 
@@ -361,8 +372,9 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
   const isMagicWand = state.tool === 'magic-wand';
   const isSelectionTool = SELECTION_TOOLS.includes(state.tool);
   const isMoveTool = state.tool === 'move';
+  const isCropTool = state.tool === 'crop';
   const hasAnySettings =
-    isBrushTool || isFillTool || isMagicWand || isSelectionTool || isMoveTool;
+    isBrushTool || isFillTool || isMagicWand || isSelectionTool || isMoveTool || isCropTool;
 
   useEffect(() => {
     if (isSettingsExpanded && hasAnySettings) {
@@ -380,6 +392,7 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
     updateState((prev) => ({ ...prev, symmetry: { ...prev.symmetry, y: !prev.symmetry.y } }));
 
   const getSettingsSummary = () => {
+    if (isCropTool && cropSession) return `${cropSession.cropRect.w}×${cropSession.cropRect.h}`;
     if (isBrushTool) return `${state.brushSize}px`;
     if (isFillTool || isMagicWand) return state.fillContiguous ? 'Contig.' : 'Global';
     if (isSelectionTool) return state.selectionMode.slice(0, 3).toUpperCase();
@@ -554,50 +567,73 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
           onMousePosUpdate={setMousePos}
           fitTrigger={fitTrigger}
           onDropImageFiles={onAddImageLayers}
+          cropRect={cropSession?.cropRect}
+          cropAspectPreset={cropSession?.aspectPreset}
+          cropGuideMode={cropSession?.guideMode}
+          cropSnapEnabled={cropSession?.snapEnabled}
+          cropContentBounds={cropSession?.contentBounds}
+          onCropRectChange={cropSession?.setCropRect}
+          onCropApply={cropSession?.applyCrop}
+          onCropCancel={cropSession?.cancelCrop}
+          onCropFitContent={cropSession ? () => cropSession.fitToContent('all-frames') : undefined}
+          onCropReset={cropSession?.resetToFullCanvas}
         />
 
         {/* Contextual Selection Bar */}
         <AnimatePresence>
-          {!isSettingsExpanded && state.selection && state.selection.size > 0 && (
-            <motion.div
-              key="mobile-selection-bar"
-              initial={shouldReduceMotion ? { opacity: 0 } : { y: 'calc(100% + 16px)' }}
-              animate={shouldReduceMotion ? { opacity: 1 } : { y: 0 }}
-              exit={
-                shouldReduceMotion
-                  ? { opacity: 0, transition: { duration: 0.08 } }
-                  : {
-                      y: 'calc(100% + 16px)',
-                      transition: { duration: 0.18, ease: [0.32, 0.72, 0, 1] },
+          {!isSettingsExpanded &&
+            state.tool !== 'crop' &&
+            state.selection &&
+            state.selection.size > 0 && (
+              <motion.div
+                key="mobile-selection-bar"
+                initial={shouldReduceMotion ? { opacity: 0 } : { y: 'calc(100% + 16px)' }}
+                animate={shouldReduceMotion ? { opacity: 1 } : { y: 0 }}
+                exit={
+                  shouldReduceMotion
+                    ? { opacity: 0, transition: { duration: 0.08 } }
+                    : {
+                        y: 'calc(100% + 16px)',
+                        transition: { duration: 0.18, ease: [0.32, 0.72, 0, 1] },
+                      }
+                }
+                transition={
+                  shouldReduceMotion
+                    ? { duration: 0.08 }
+                    : { type: 'spring', stiffness: 460, damping: 34, mass: 0.8 }
+                }
+                className="pointer-events-auto absolute right-3 bottom-3 left-3 z-10 flex justify-center"
+              >
+                <div className="flex items-center gap-1.5 rounded-lg border border-border-strong bg-card p-1 shadow-xl">
+                  <Button
+                    variant="outline"
+                    size="touch"
+                    onClick={() => updateState((prev) => ({ ...prev, tool: 'crop' }))}
+                  >
+                    <Crop size={14} />
+                    <span>Crop</span>
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="touch"
+                    onClick={() => projectActions.openOutlineDialog?.()}
+                  >
+                    <Sparkles size={14} />
+                    <span>Outline</span>
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="touch"
+                    onClick={() =>
+                      updateState((prev) => ({ ...prev, selection: null }), { action: 'Deselect' })
                     }
-              }
-              transition={
-                shouldReduceMotion
-                  ? { duration: 0.08 }
-                  : { type: 'spring', stiffness: 460, damping: 34, mass: 0.8 }
-              }
-              className="pointer-events-auto absolute right-3 bottom-3 left-3 z-10 flex justify-center"
-            >
-              <div className="flex items-center gap-1.5 rounded-lg border border-border-strong bg-card p-1 shadow-xl">
-                <Button
-                  variant="primary"
-                  size="touch"
-                  onClick={() => projectActions.openOutlineDialog?.()}
-                >
-                  <Sparkles size={14} />
-                  <span>Outline</span>
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="touch"
-                  onClick={() => updateState((prev) => ({ ...prev, selection: null }), { action: 'Deselect' })}
-                >
-                  <X size={14} />
-                  <span>Deselect</span>
-                </Button>
-              </div>
-            </motion.div>
-          )}
+                  >
+                    <X size={14} />
+                    <span>Deselect</span>
+                  </Button>
+                </div>
+              </motion.div>
+            )}
         </AnimatePresence>
 
         {/* Expanded Tool Settings Tray */}
@@ -878,6 +914,133 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
                           <span>{m.label}</span>
                         </Toggle>
                       ))}
+                    </div>
+                  </div>
+                )}
+
+                {isCropTool && cropSession && (
+                  <div className="space-y-3">
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-medium text-muted-foreground">
+                          Bounds (px)
+                        </span>
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          onClick={cropSession.swapDimensions}
+                          className="h-7 px-2 text-[11px]"
+                        >
+                          <ArrowRightLeft size={12} />
+                          <span>Swap W/H</span>
+                        </Button>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <StudioNumberInput
+                          prefix="X"
+                          value={cropSession.cropRect.x}
+                          min={-2048}
+                          max={2048}
+                          onValueChange={(val) => cropSession.updateField('x', val)}
+                          aria-label="Crop X offset"
+                        />
+                        <StudioNumberInput
+                          prefix="Y"
+                          value={cropSession.cropRect.y}
+                          min={-2048}
+                          max={2048}
+                          onValueChange={(val) => cropSession.updateField('y', val)}
+                          aria-label="Crop Y offset"
+                        />
+                        <StudioNumberInput
+                          prefix="W"
+                          value={cropSession.cropRect.w}
+                          min={1}
+                          max={2048}
+                          onValueChange={(val) => cropSession.updateField('w', val)}
+                          aria-label="Crop width"
+                        />
+                        <StudioNumberInput
+                          prefix="H"
+                          value={cropSession.cropRect.h}
+                          min={1}
+                          max={2048}
+                          onValueChange={(val) => cropSession.updateField('h', val)}
+                          aria-label="Crop height"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <span className="text-[11px] font-medium text-muted-foreground">
+                        Aspect Ratio
+                      </span>
+                      <div className="flex gap-1.5 overflow-x-auto pb-0.5 no-scrollbar">
+                        {CROP_ASPECT_PRESETS.map((preset) => (
+                          <Toggle
+                            key={preset.value}
+                            variant="solid"
+                            size="touch"
+                            pressed={cropSession.aspectPreset === preset.value}
+                            onPressedChange={() => cropSession.setAspectPreset(preset.value)}
+                            className="h-9 shrink-0 border border-border px-2.5 text-xs whitespace-nowrap"
+                          >
+                            {preset.label}
+                          </Toggle>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2">
+                      <SegmentedControl
+                        value={cropSession.guideMode}
+                        onValueChange={(val) => {
+                          if (val === 'thirds' || val === 'center' || val === 'none') {
+                            cropSession.setGuideMode(val);
+                          }
+                        }}
+                        className="flex-1"
+                      >
+                        <SegmentedControlIndicator />
+                        <SegmentedControlItem value="thirds" className="h-10 text-xs">
+                          Thirds
+                        </SegmentedControlItem>
+                        <SegmentedControlItem value="center" className="h-10 text-xs">
+                          Center
+                        </SegmentedControlItem>
+                        <SegmentedControlItem value="none" className="h-10 text-xs">
+                          Off
+                        </SegmentedControlItem>
+                      </SegmentedControl>
+
+                      <div className="flex shrink-0 items-center gap-2 rounded-md border border-border bg-background px-2.5 py-2">
+                        <span className="text-xs font-medium text-foreground">Snap</span>
+                        <Switch
+                          checked={cropSession.snapEnabled}
+                          onCheckedChange={cropSession.setSnapEnabled}
+                          aria-label="Toggle edge snapping"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <Button
+                        variant="outline"
+                        size="touch"
+                        onClick={() => cropSession.fitToContent('all-frames')}
+                      >
+                        <Scissors size={14} />
+                        <span>Trim Content</span>
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="touch"
+                        disabled={!cropSession.isDirty}
+                        onClick={cropSession.resetToFullCanvas}
+                      >
+                        <RotateCcw size={14} />
+                        <span>Reset Frame</span>
+                      </Button>
                     </div>
                   </div>
                 )}
@@ -1552,6 +1715,30 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
                       <Button
                         variant="outline"
                         size="touch"
+                        className="justify-start"
+                        onClick={() => {
+                          updateState((prev) => ({ ...prev, tool: 'crop' }));
+                          closePanel();
+                        }}
+                      >
+                        <Crop size={16} className="text-primary" />
+                        <span>Crop Canvas</span>
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="touch"
+                        className="justify-start"
+                        onClick={() => {
+                          projectActions.trimTransparentPixels?.();
+                          closePanel();
+                        }}
+                      >
+                        <Scissors size={16} className="text-muted-foreground" />
+                        <span>Trim Transparent</span>
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="touch"
                         className="col-span-2 justify-start"
                         onClick={() => {
                           projectActions.openTagPropertiesDialog?.();
@@ -1644,6 +1831,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
   onRevertLayerPreview,
   onPreviewTag,
   onRevertTagPreview,
+  cropSession,
 }) => {
   const isHome = activeProjectId === 'home';
   const handleImportProject = () => {
@@ -1707,6 +1895,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
           onPreviewTag={onPreviewTag}
           onRevertTagPreview={onRevertTagPreview}
           onAddImageLayers={onAddImageLayers}
+          cropSession={cropSession}
         />
       )}
     </div>

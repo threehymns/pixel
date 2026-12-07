@@ -216,6 +216,25 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                   </span>
                 </>
               )}
+              {tool === 'crop' && (
+                <>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Drag</kbd> Resize or move frame
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Shift</kbd> Ratio
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Alt</kbd> From center
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Enter</kbd> Apply
+                  </span>
+                  <span className="shrink-0">
+                    <kbd className="font-mono text-foreground">Esc</kbd> Cancel
+                  </span>
+                </>
+              )}
               {tool === 'eyedropper' && (
                 <span className="shrink-0">
                   <kbd className="font-mono text-foreground">Alt</kbd> Set secondary
