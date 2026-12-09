@@ -1,44 +1,76 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useShortcut, useShortcutHint } from '@ui-sdk/react/shortcuts';
 import { ProjectState } from '../types';
 import {
+  ExportAreaMode,
+  ExportFormat,
+  ExportFrameScope,
+  ExportLayerScope,
+  ExportResamplingMode,
+  GifTimingMode,
+  SpriteSheetJsonFormat,
+  SpriteSheetLayoutMode,
+  buildExportFilename,
+  canvasToBlob,
   computeMaxSafeExportScale,
-  renderScaledFrameCanvas,
-  renderCustomSpriteSheetCanvas,
-  generateGifBlob,
+  computeSpriteSheetLayout,
+  copyCanvasPngToClipboard,
+  copyTextToClipboard,
   downloadBlob,
+  downloadTextFile,
+  generateGifBlob,
+  generateSpriteSheetJson,
+  renderCustomSpriteSheetCanvas,
+  renderExportFrameCanvas,
+  resolveExportBounds,
+  resolveExportFrameIndices,
+  resolveGifFrameDelayCs,
 } from '../utils/exportUtils';
-import { renderFrameToDownsampledCanvas } from '../utils';
 import { encodeAsepriteAsync } from '../utils/asepriteWorkerClient';
-import { ensureProjectHydrated } from '../utils/layerBitmapCache';
-import { ModalShell } from './ui/dialog';
-import { Input } from './ui/input';
-import { CustomSlider } from './ui/slider';
-import { StudioSelect } from './ui/select';
-import { Button, IconButton } from './ui/button';
-import { Field, FieldLabel } from './ui/field';
-import { Tabs, TabsList, TabsTab, TabsIndicator } from './ui/tabs';
-import { ColorSwatchField } from './ui/color-picker';
-import { toast } from './ui/toast';
+import { getFrameDurationMs } from '../utils/timelineUtils';
 import {
-  SegmentedControl,
-  SegmentedControlIndicator,
-  SegmentedControlItem,
-} from './ui/segmented-control';
-import {
+  AlertCircle,
+  Check,
+  Copy,
   Download,
-  Play,
-  Pause,
-  SkipBack,
-  SkipForward,
-  ImageIcon,
+  FileCode,
   Film,
   GridIcon,
+  ImageIcon,
   Loader2,
-  Layers,
+  X,
 } from './Icons';
-import { cn } from '../lib/utils';
+import { ExportPreviewPane } from './export/ExportPreviewPane';
+import { ExportSettingsPanel } from './export/ExportSettingsPanel';
+import {
+  BUILT_IN_EXPORT_PRESETS,
+  ExportPreset,
+  loadCustomExportPresets,
+  saveCustomExportPresets,
+} from './export/exportPresets';
+import { Button, IconButton } from './ui/button';
+import {
+  Dialog,
+  DialogBackdrop,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from './ui/dialog';
+import {
+  Progress,
+  ProgressIndicator,
+  ProgressLabel,
+  ProgressTrack,
+  ProgressValue,
+} from './ui/progress';
+import { ScrollArea } from './ui/scroll-area';
+import { Switch } from './ui/switch';
+import { Tabs, TabsIndicator, TabsList, TabsPanel, TabsTab } from './ui/tabs';
 
-export type ExportFormat = 'png' | 'gif' | 'spritesheet' | 'aseprite';
+export type { ExportFormat };
 
 interface ExportDialogProps {
   isOpen: boolean;
@@ -47,79 +79,187 @@ interface ExportDialogProps {
   initialFormat?: ExportFormat;
 }
 
+const FORMAT_TABS: readonly {
+  id: ExportFormat;
+  label: string;
+  icon: React.FC<{ className?: string }>;
+}[] = [
+  { id: 'png', label: 'PNG', icon: ImageIcon },
+  { id: 'webp', label: 'WebP', icon: ImageIcon },
+  { id: 'jpeg', label: 'JPEG', icon: ImageIcon },
+  { id: 'gif', label: 'GIF', icon: Film },
+  { id: 'spritesheet', label: 'Sprite Sheet', icon: GridIcon },
+  { id: 'aseprite', label: 'Aseprite', icon: FileCode },
+];
+
 export const ExportDialog: React.FC<ExportDialogProps> = ({
   isOpen,
   onClose,
   state,
   initialFormat,
 }) => {
+  const dialogContentRef = useRef<HTMLDivElement>(null);
+
   const resolvedDefaultFormat: ExportFormat =
-    initialFormat ?? (state.frames.length > 1 ? 'gif' : 'png');
+    initialFormat || (state.frames.length > 1 ? 'gif' : 'png');
 
   const [format, setFormat] = useState<ExportFormat>(resolvedDefaultFormat);
-  const [scale, setScale] = useState<number>(() =>
-    Math.max(state.width, state.height) >= 512 ? 1 : 8
+  const [filename, setFilename] = useState<string>(state.title || 'pixel_art');
+  const [scale, setScale] = useState<number>(
+    state.width <= 32 ? 8 : state.width <= 128 ? 4 : 1
   );
-  const [filename, setFilename] = useState<string>(state.title || 'pixel-art');
+  const [resampling, setResampling] = useState<ExportResamplingMode>('nearest');
+  const [layerScope, setLayerScope] = useState<ExportLayerScope>('visible');
+  const [areaMode, setAreaMode] = useState<ExportAreaMode>('canvas');
+  const [selectedSliceId, setSelectedSliceId] = useState<string>(state.slices?.[0]?.id ?? '');
+  const [frameScope, setFrameScope] = useState<ExportFrameScope>('all');
+  const [selectedTagId, setSelectedTagId] = useState<string>(state.tags?.[0]?.id ?? '');
+  const [singleFrameIndex, setSingleFrameIndex] = useState<number>(state.activeFrameIndex);
+  const [includeFrameNumber, setIncludeFrameNumber] = useState<boolean>(false);
 
-  const [bgType, setBgType] = useState<'transparent' | 'color'>('transparent');
-  const [bgColor, setBgColor] = useState<string>('#ffffff');
+  const [bgMode, setBgMode] = useState<'transparent' | 'solid'>('transparent');
+  const [bgColor, setBgColor] = useState<string>('#18181b');
+  const [quality, setQuality] = useState<number>(92);
 
-  const [pngFrameIndex, setPngFrameIndex] = useState<number>(state.activeFrameIndex);
+  const [gifTimingMode, setGifTimingMode] = useState<GifTimingMode>('timeline');
+  const [gifFps, setGifFps] = useState<number>(12);
+  const [gifSpeed, setGifSpeed] = useState<number>(1);
+  const [gifLoopMode, setGifLoopMode] = useState<'infinite' | 'once' | 'custom'>('infinite');
+  const [gifCustomLoopCount, setGifCustomLoopCount] = useState<number>(3);
+  const [isPlayingPreview, setIsPlayingPreview] = useState<boolean>(true);
 
-  const [fps, setFps] = useState<number>(10);
-  const [gifLoop] = useState<number>(0);
-  const [frameRange, setFrameRange] = useState<'all' | 'current' | 'selected'>('all');
+  const [sheetLayout, setSheetLayout] = useState<SpriteSheetLayoutMode>('horizontal');
+  const [sheetColumns, setSheetColumns] = useState<number>(4);
+  const [sheetRows, setSheetRows] = useState<number>(2);
+  const [sheetPadding, setSheetPadding] = useState<number>(0);
+  const [sheetSpacing, setSheetSpacing] = useState<number>(0);
+  const [sheetPowerOfTwo, setSheetPowerOfTwo] = useState<boolean>(false);
+  const [sheetIncludeJson, setSheetIncludeJson] = useState<boolean>(true);
+  const [sheetJsonFormat, setSheetJsonFormat] = useState<SpriteSheetJsonFormat>('hash');
 
-  const [columns, setColumns] = useState<number>(0);
-
-  const [isPlaying, setIsPlaying] = useState<boolean>(true);
-  const [previewFrame, setPreviewFrame] = useState<number>(0);
+  const [closeAfterExport, setCloseAfterExport] = useState<boolean>(false);
+  const [customPresets, setCustomPresets] = useState<ExportPreset[]>(() =>
+    loadCustomExportPresets()
+  );
+  const [activePresetId, setActivePresetId] = useState<string>('custom');
 
   const [isExporting, setIsExporting] = useState<boolean>(false);
   const [exportProgress, setExportProgress] = useState<number>(0);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [copiedPng, setCopiedPng] = useState<boolean>(false);
+  const [copiedJson, setCopiedJson] = useState<boolean>(false);
 
-  const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const wasOpenRef = useRef(false);
+  const allPresets = useMemo(
+    () => [...BUILT_IN_EXPORT_PRESETS, ...customPresets],
+    [customPresets]
+  );
 
   useEffect(() => {
-    const justOpened = isOpen && !wasOpenRef.current;
-    wasOpenRef.current = isOpen;
-    if (!justOpened) return;
-
+    if (!isOpen) return;
     const smartDefault: ExportFormat =
-      initialFormat ?? (state.frames.length > 1 ? 'gif' : 'png');
+      initialFormat || (state.frames.length > 1 ? 'gif' : 'png');
     setFormat(smartDefault);
-    setScale(Math.max(state.width, state.height) >= 512 ? 1 : 8);
-    setFilename(state.title || 'pixel-art');
-    setPngFrameIndex(state.activeFrameIndex);
-    setPreviewFrame(0);
-    setIsExporting(false);
+    setFilename(state.title || 'pixel_art');
+    setSingleFrameIndex(state.activeFrameIndex);
+    setSelectedSliceId((prev) =>
+      state.slices?.some((s) => s.id === prev) ? prev : (state.slices?.[0]?.id ?? '')
+    );
+    setSelectedTagId((prev) =>
+      state.tags?.some((t) => t.id === prev) ? prev : (state.tags?.[0]?.id ?? '')
+    );
+    if (areaMode === 'selection' && (!state.selection || state.selection.isEmpty)) {
+      setAreaMode('canvas');
+    }
+    if (areaMode === 'slice' && (!state.slices || state.slices.length === 0)) {
+      setAreaMode('canvas');
+    }
+    if (layerScope === 'selected' && state.selectedLayerIds.length <= 1) {
+      setLayerScope('visible');
+    }
+    if (frameScope === 'selected' && state.selectedFrameIndices.length <= 1) {
+      setFrameScope('all');
+    }
+    if (frameScope === 'tag' && (!state.tags || state.tags.length === 0)) {
+      setFrameScope('all');
+    }
+    const maxEdge = Math.max(state.width, state.height);
+    const defaultScale = maxEdge <= 32 ? 8 : maxEdge <= 64 ? 4 : maxEdge <= 256 ? 2 : 1;
+    setScale(Math.min(defaultScale, computeMaxSafeExportScale(state.width, state.height)));
     setExportProgress(0);
-  }, [isOpen, initialFormat, state.title, state.activeFrameIndex, state.frames.length, state.width, state.height]);
+    setIsExporting(false);
+    setStatusMessage(null);
+    setErrorMessage(null);
+  }, [isOpen, initialFormat, state.id, state.title, state.activeFrameIndex, state.frames.length, state.width, state.height]);
 
   const targetFrames = useMemo(() => {
-    if (frameRange === 'current') {
-      return [state.activeFrameIndex];
+    if (format === 'png' || format === 'webp' || format === 'jpeg') {
+      return [Math.max(0, Math.min(state.frames.length - 1, singleFrameIndex))];
     }
-    if (
-      frameRange === 'selected' &&
-      state.selectedFrameIndices &&
-      state.selectedFrameIndices.length > 0
-    ) {
-      return state.selectedFrameIndices;
-    }
-    return state.frames.map((_, i) => i);
-  }, [frameRange, state.activeFrameIndex, state.selectedFrameIndices, state.frames]);
+    return resolveExportFrameIndices({
+      frameCount: state.frames.length,
+      scope: frameScope,
+      activeFrameIndex: state.activeFrameIndex,
+      selectedFrameIndices: state.selectedFrameIndices,
+      tags: state.tags,
+      tagId: selectedTagId,
+      applyTagDirection: format === 'gif',
+    });
+  }, [
+    format,
+    state.frames.length,
+    singleFrameIndex,
+    frameScope,
+    state.activeFrameIndex,
+    state.selectedFrameIndices,
+    state.tags,
+    selectedTagId,
+  ]);
+
+  const bounds = useMemo(
+    () =>
+      resolveExportBounds(state, {
+        areaMode,
+        frameIndices: targetFrames,
+        layerScope,
+        sliceId: selectedSliceId,
+      }),
+    [state, areaMode, targetFrames, layerScope, selectedSliceId]
+  );
+
+  const previewSheetGridCounts = useMemo(() => {
+    if (format !== 'spritesheet') return { cols: 1, rows: 1 };
+    const probe = computeSpriteSheetLayout({
+      frameIndices: targetFrames,
+      cellWidth: bounds.w,
+      cellHeight: bounds.h,
+      layout: sheetLayout,
+      columns: sheetColumns,
+      rows: sheetRows,
+      borderPadding: 0,
+      cellSpacing: 0,
+      powerOfTwo: false,
+    });
+    return { cols: probe.cols, rows: probe.rows };
+  }, [format, targetFrames, bounds.w, bounds.h, sheetLayout, sheetColumns, sheetRows]);
 
   const maxSafeScale = useMemo(() => {
+    if (format === 'aseprite') return 1;
     if (format === 'spritesheet') {
-      const cols = Math.max(1, columns > 0 ? columns : targetFrames.length);
-      const rows = Math.max(1, Math.ceil(targetFrames.length / cols));
-      return computeMaxSafeExportScale(state.width, state.height, cols, rows, 32);
+      return computeMaxSafeExportScale(
+        bounds.w,
+        bounds.h,
+        previewSheetGridCounts.cols,
+        previewSheetGridCounts.rows,
+        32,
+        sheetPadding,
+        sheetSpacing
+      );
     }
-    return computeMaxSafeExportScale(state.width, state.height, 1, 1, 32);
-  }, [format, columns, targetFrames.length, state.width, state.height]);
+    return computeMaxSafeExportScale(bounds.w, bounds.h, 1, 1, 32);
+  }, [format, bounds.w, bounds.h, previewSheetGridCounts, sheetPadding, sheetSpacing]);
+
+  const effectiveScale = Math.max(1, Math.min(scale, maxSafeScale));
 
   useEffect(() => {
     if (scale > maxSafeScale) {
@@ -127,551 +267,713 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
     }
   }, [scale, maxSafeScale]);
 
-  useEffect(() => {
-    if (!isOpen || format !== 'gif' || !isPlaying || targetFrames.length <= 1) return;
-
-    const intervalMs = 1000 / Math.max(1, fps);
-    const timer = setInterval(() => {
-      setPreviewFrame((prev) => (prev + 1) % targetFrames.length);
-    }, intervalMs);
-
-    return () => clearInterval(timer);
-  }, [isOpen, format, isPlaying, fps, targetFrames.length]);
-
-  useEffect(() => {
-    if (previewFrame >= targetFrames.length) {
-      setPreviewFrame(0);
-    }
-  }, [previewFrame, targetFrames.length]);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    const canvas = previewCanvasRef.current;
-    if (!canvas) return;
-
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const currentBg = format === 'aseprite' || bgType === 'transparent' ? null : bgColor;
-    const MAX_EXPORT_PREVIEW_DIM = 384;
-
-    const drawDownsampledSingle = (frameIdx: number, bg: string | null) => {
-      const rendered = renderFrameToDownsampledCanvas(state, frameIdx, MAX_EXPORT_PREVIEW_DIM);
-      canvas.width = rendered.width;
-      canvas.height = rendered.height;
-      ctx.imageSmoothingEnabled = false;
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      if (bg && bg !== 'transparent') {
-        ctx.fillStyle = bg;
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-      }
-      ctx.drawImage(rendered, 0, 0);
-    };
-
-    if (format === 'png') {
-      drawDownsampledSingle(pngFrameIndex, currentBg);
-    } else if (format === 'gif') {
-      const activeIdx = targetFrames[previewFrame] ?? state.activeFrameIndex;
-      drawDownsampledSingle(activeIdx, currentBg);
-    } else if (format === 'spritesheet') {
-      const cols = Math.max(1, columns > 0 ? columns : targetFrames.length);
-      const rows = Math.max(1, Math.ceil(targetFrames.length / cols));
-      const maxTileDim = Math.max(16, Math.floor(MAX_EXPORT_PREVIEW_DIM / Math.max(cols, rows)));
-      const sampleScale = Math.min(1, maxTileDim / Math.max(1, state.width, state.height));
-      const tileW = Math.max(1, Math.round(state.width * sampleScale));
-      const tileH = Math.max(1, Math.round(state.height * sampleScale));
-
-      canvas.width = cols * tileW;
-      canvas.height = rows * tileH;
-      ctx.imageSmoothingEnabled = false;
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      if (currentBg && currentBg !== 'transparent') {
-        ctx.fillStyle = currentBg;
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-      }
-      for (let i = 0; i < targetFrames.length; i++) {
-        const tileCanvas = renderFrameToDownsampledCanvas(state, targetFrames[i], maxTileDim);
-        const col = i % cols;
-        const row = Math.floor(i / cols);
-        ctx.drawImage(tileCanvas, 0, 0, tileCanvas.width, tileCanvas.height, col * tileW, row * tileH, tileW, tileH);
-      }
-    } else if (format === 'aseprite') {
-      drawDownsampledSingle(state.activeFrameIndex, null);
-    }
-  }, [
-    isOpen,
-    format,
-    scale,
-    bgType,
-    bgColor,
-    pngFrameIndex,
-    previewFrame,
-    targetFrames,
-    columns,
-    state,
-  ]);
-
-  const frameSelectOptions = useMemo(
+  const sheetLayoutMetrics = useMemo(
     () =>
-      state.frames.map((_, i) => ({
-        value: String(i),
-        label: `Frame ${i + 1}${i === state.activeFrameIndex ? ' (Active)' : ''}`,
-      })),
-    [state.frames, state.activeFrameIndex]
+      computeSpriteSheetLayout({
+        frameIndices: targetFrames,
+        frameDurationsMs: targetFrames.map((idx) => getFrameDurationMs(state.frames[idx])),
+        cellWidth: bounds.w * effectiveScale,
+        cellHeight: bounds.h * effectiveScale,
+        layout: sheetLayout,
+        columns: sheetColumns,
+        rows: sheetRows,
+        borderPadding: sheetPadding,
+        cellSpacing: sheetSpacing,
+        powerOfTwo: sheetPowerOfTwo,
+      }),
+    [
+      targetFrames,
+      state.frames,
+      bounds.w,
+      bounds.h,
+      effectiveScale,
+      sheetLayout,
+      sheetColumns,
+      sheetRows,
+      sheetPadding,
+      sheetSpacing,
+      sheetPowerOfTwo,
+    ]
   );
 
-  const getDimensionsText = (): string => {
-    if (format === 'aseprite') {
-      return `${state.width} × ${state.height} px · 1× native`;
-    }
-    const w = state.width * scale;
-    const h = state.height * scale;
-    if (format === 'spritesheet') {
-      const cols = columns > 0 ? columns : targetFrames.length;
-      const rows = Math.ceil(targetFrames.length / Math.max(1, cols));
-      return `${cols * w} × ${rows * h} px (${targetFrames.length}f)`;
-    }
-    return `${w} × ${h} px`;
+  const activeTag = useMemo(
+    () =>
+      frameScope === 'tag' ? state.tags?.find((t) => t.id === selectedTagId) ?? null : null,
+    [frameScope, state.tags, selectedTagId]
+  );
+
+  const activeSlice = useMemo(
+    () =>
+      areaMode === 'slice' ? state.slices?.find((s) => s.id === selectedSliceId) ?? null : null,
+    [areaMode, state.slices, selectedSliceId]
+  );
+
+  const resolvedFilename = useMemo(
+    () =>
+      buildExportFilename({
+        baseName: filename,
+        format,
+        frameCount: state.frames.length,
+        frameIndex: singleFrameIndex,
+        tagName: activeTag?.name ?? null,
+        sliceName: activeSlice?.name ?? null,
+        includeFrameNumber,
+      }),
+    [
+      filename,
+      format,
+      state.frames.length,
+      singleFrameIndex,
+      activeTag?.name,
+      activeSlice?.name,
+      includeFrameNumber,
+    ]
+  );
+
+  const sheetJsonContent = useMemo(() => {
+    if (format !== 'spritesheet') return '';
+    return generateSpriteSheetJson({
+      imageFilename: resolvedFilename,
+      layout: sheetLayoutMetrics,
+      scale: effectiveScale,
+      sourceBounds: bounds,
+      canvasWidth: state.width,
+      canvasHeight: state.height,
+      jsonFormat: sheetJsonFormat,
+      tags: state.tags,
+      layers: state.layers,
+      slices: state.slices,
+      baseName: filename,
+    });
+  }, [
+    format,
+    resolvedFilename,
+    sheetLayoutMetrics,
+    effectiveScale,
+    bounds,
+    state.width,
+    state.height,
+    sheetJsonFormat,
+    state.tags,
+    state.layers,
+    state.slices,
+    filename,
+  ]);
+
+  const sheetJsonBytes = useMemo(
+    () => (sheetJsonContent ? new Blob([sheetJsonContent]).size : 0),
+    [sheetJsonContent]
+  );
+
+  const effectiveBgColor =
+    format === 'jpeg' ? bgColor : bgMode === 'solid' ? bgColor : null;
+
+  const outputWidth =
+    format === 'aseprite'
+      ? state.width
+      : format === 'spritesheet'
+        ? sheetLayoutMetrics.sheetWidth
+        : bounds.w * effectiveScale;
+
+  const outputHeight =
+    format === 'aseprite'
+      ? state.height
+      : format === 'spritesheet'
+        ? sheetLayoutMetrics.sheetHeight
+        : bounds.h * effectiveScale;
+
+  const totalGifDurationMs = useMemo(
+    () =>
+      targetFrames.reduce(
+        (sum, idx) =>
+          sum +
+          resolveGifFrameDelayCs({
+            frameDurationMs: state.frames[idx]?.duration,
+            timingMode: gifTimingMode,
+            fps: gifFps,
+            speedMultiplier: gifSpeed,
+          }) *
+            10,
+        0
+      ),
+    [targetFrames, state.frames, gifTimingMode, gifFps, gifSpeed]
+  );
+
+  const handleApplyPreset = (presetId: string) => {
+    setActivePresetId(presetId);
+    const found = allPresets.find((p) => p.id === presetId);
+    if (!found) return;
+    const c = found.config;
+    if (c.format) setFormat(c.format);
+    if (c.scale !== undefined) setScale(c.scale);
+    if (c.resampling) setResampling(c.resampling);
+    if (c.areaMode) setAreaMode(c.areaMode);
+    if (c.layerScope) setLayerScope(c.layerScope);
+    if (c.bgMode) setBgMode(c.bgMode);
+    if (c.bgColor) setBgColor(c.bgColor);
+    if (c.quality !== undefined) setQuality(c.quality);
+    if (c.gifTimingMode) setGifTimingMode(c.gifTimingMode);
+    if (c.gifFps !== undefined) setGifFps(c.gifFps);
+    if (c.gifSpeed !== undefined) setGifSpeed(c.gifSpeed);
+    if (c.gifLoopMode) setGifLoopMode(c.gifLoopMode);
+    if (c.gifCustomLoopCount !== undefined) setGifCustomLoopCount(c.gifCustomLoopCount);
+    if (c.sheetLayout) setSheetLayout(c.sheetLayout);
+    if (c.sheetColumns !== undefined) setSheetColumns(c.sheetColumns);
+    if (c.sheetRows !== undefined) setSheetRows(c.sheetRows);
+    if (c.sheetPadding !== undefined) setSheetPadding(c.sheetPadding);
+    if (c.sheetSpacing !== undefined) setSheetSpacing(c.sheetSpacing);
+    if (c.sheetPowerOfTwo !== undefined) setSheetPowerOfTwo(c.sheetPowerOfTwo);
+    if (c.sheetIncludeJson !== undefined) setSheetIncludeJson(c.sheetIncludeJson);
+    if (c.sheetJsonFormat) setSheetJsonFormat(c.sheetJsonFormat);
   };
 
-  const handleExport = async () => {
-    setIsExporting(true);
-    setExportProgress(0);
+  const handleSaveCustomPreset = (name: string) => {
+    const id = `custom-${Date.now()}`;
+    const nextPreset: ExportPreset = {
+      id,
+      name,
+      config: {
+        format,
+        scale: effectiveScale,
+        resampling,
+        areaMode,
+        layerScope,
+        bgMode,
+        bgColor,
+        quality,
+        gifTimingMode,
+        gifFps,
+        gifSpeed,
+        gifLoopMode,
+        gifCustomLoopCount,
+        sheetLayout,
+        sheetColumns,
+        sheetRows,
+        sheetPadding,
+        sheetSpacing,
+        sheetPowerOfTwo,
+        sheetIncludeJson,
+        sheetJsonFormat,
+      },
+    };
+    const nextList = [...customPresets, nextPreset];
+    setCustomPresets(nextList);
+    saveCustomExportPresets(nextList);
+    setActivePresetId(id);
+    setStatusMessage(`Saved preset "${name}"`);
+  };
 
-    const currentBg = bgType === 'transparent' ? null : bgColor;
-    const cleanFilename = filename.trim().replace(/\.[^/.]+$/, '') || 'pixel-art';
-    const cols = columns > 0 ? columns : targetFrames.length;
-    const isTransparent = bgType === 'transparent';
+  const handleDeleteCustomPreset = (presetId: string) => {
+    const nextList = customPresets.filter((p) => p.id !== presetId);
+    setCustomPresets(nextList);
+    saveCustomExportPresets(nextList);
+    setActivePresetId('custom');
+    setStatusMessage('Deleted custom preset');
+  };
+
+  const handleCopyPng = useCallback(async () => {
+    if (format === 'aseprite' || format === 'gif') return;
+    setErrorMessage(null);
+    let canvas: HTMLCanvasElement | null = null;
+    try {
+      canvas =
+        format === 'spritesheet'
+          ? renderCustomSpriteSheetCanvas({
+              state,
+              scale: effectiveScale,
+              layout: sheetLayout,
+              columns: sheetColumns,
+              rows: sheetRows,
+              borderPadding: sheetPadding,
+              cellSpacing: sheetSpacing,
+              powerOfTwo: sheetPowerOfTwo,
+              frameIndices: targetFrames,
+              bounds,
+              layerScope,
+              resampling,
+              backgroundColor: effectiveBgColor,
+            })
+          : renderExportFrameCanvas({
+              state,
+              frameIndex: singleFrameIndex,
+              scale: effectiveScale,
+              bounds,
+              layerScope,
+              resampling,
+              backgroundColor: effectiveBgColor,
+            });
+      await copyCanvasPngToClipboard(canvas);
+      setCopiedPng(true);
+      setStatusMessage('Copied PNG to clipboard');
+      window.setTimeout(() => setCopiedPng(false), 1600);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to copy PNG to clipboard.');
+    } finally {
+      if (canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+    }
+  }, [
+    format,
+    state,
+    effectiveScale,
+    sheetLayout,
+    sheetColumns,
+    sheetRows,
+    sheetPadding,
+    sheetSpacing,
+    sheetPowerOfTwo,
+    targetFrames,
+    bounds,
+    layerScope,
+    resampling,
+    effectiveBgColor,
+    singleFrameIndex,
+  ]);
+
+  const handleCopyJson = useCallback(async () => {
+    if (!sheetJsonContent) return;
+    setErrorMessage(null);
+    try {
+      await copyTextToClipboard(sheetJsonContent);
+      setCopiedJson(true);
+      setStatusMessage('Copied sprite sheet JSON to clipboard');
+      window.setTimeout(() => setCopiedJson(false), 1600);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to copy JSON to clipboard.');
+    }
+  }, [sheetJsonContent]);
+
+  const handleExport = useCallback(async () => {
+    if (isExporting) return;
+    setIsExporting(true);
+    setExportProgress(10);
+    setErrorMessage(null);
+    setStatusMessage(null);
 
     try {
-      if (format === 'png') {
-        const rendered = renderScaledFrameCanvas(state, pngFrameIndex, scale, currentBg);
-        rendered.toBlob((blob) => {
-          if (blob) {
-            const outName = `${cleanFilename}_frame${pngFrameIndex + 1}.png`;
-            downloadBlob(blob, outName);
-            toast.success('Exported PNG', { description: outName });
-          }
-          setIsExporting(false);
-          onClose();
-        }, 'image/png');
-      } else if (format === 'spritesheet') {
-        const sheetCanvas = renderCustomSpriteSheetCanvas({
+      if (format === 'png' || format === 'webp' || format === 'jpeg') {
+        const rendered = renderExportFrameCanvas({
           state,
-          scale,
-          columns: cols,
-          frameIndices: targetFrames,
-          backgroundColor: currentBg,
+          frameIndex: singleFrameIndex,
+          scale: effectiveScale,
+          bounds,
+          layerScope,
+          resampling,
+          backgroundColor: effectiveBgColor,
         });
-        sheetCanvas.toBlob((blob) => {
-          if (blob) {
-            const outName = `${cleanFilename}_spritesheet.png`;
-            downloadBlob(blob, outName);
-            toast.success('Exported Sprite Sheet', { description: outName });
+        try {
+          setExportProgress(60);
+          const mime: 'image/png' | 'image/webp' | 'image/jpeg' =
+            format === 'webp' ? 'image/webp' : format === 'jpeg' ? 'image/jpeg' : 'image/png';
+          const blob = await canvasToBlob(rendered, mime, quality / 100);
+          setExportProgress(100);
+          downloadBlob(blob, resolvedFilename);
+          setStatusMessage(`Exported ${resolvedFilename}`);
+        } finally {
+          rendered.width = 0;
+          rendered.height = 0;
+        }
+      } else if (format === 'spritesheet') {
+        const rendered = renderCustomSpriteSheetCanvas({
+          state,
+          scale: effectiveScale,
+          layout: sheetLayout,
+          columns: sheetColumns,
+          rows: sheetRows,
+          borderPadding: sheetPadding,
+          cellSpacing: sheetSpacing,
+          powerOfTwo: sheetPowerOfTwo,
+          frameIndices: targetFrames,
+          bounds,
+          layerScope,
+          resampling,
+          backgroundColor: effectiveBgColor,
+        });
+        try {
+          setExportProgress(65);
+          const blob = await canvasToBlob(rendered, 'image/png');
+          downloadBlob(blob, resolvedFilename);
+          if (sheetIncludeJson && sheetJsonContent) {
+            const jsonFilename = resolvedFilename.replace(/\.png$/i, '.json');
+            downloadTextFile(sheetJsonContent, jsonFilename);
+            setStatusMessage(`Exported ${resolvedFilename} + ${jsonFilename}`);
+          } else {
+            setStatusMessage(`Exported ${resolvedFilename}`);
           }
-          setIsExporting(false);
-          onClose();
-        }, 'image/png');
+          setExportProgress(100);
+        } finally {
+          rendered.width = 0;
+          rendered.height = 0;
+        }
       } else if (format === 'gif') {
+        const resolvedLoop =
+          gifLoopMode === 'infinite'
+            ? 0
+            : gifLoopMode === 'once'
+              ? 1
+              : Math.max(1, gifCustomLoopCount);
         const blob = await generateGifBlob({
           state,
-          scale,
-          fps,
-          loop: gifLoop,
+          scale: effectiveScale,
+          fps: gifFps,
+          timingMode: gifTimingMode,
+          speedMultiplier: gifSpeed,
+          loop: resolvedLoop,
           frameIndices: targetFrames,
-          backgroundColor: currentBg,
-          transparent: isTransparent,
+          bounds,
+          layerScope,
+          resampling,
+          backgroundColor: effectiveBgColor,
+          transparent: bgMode === 'transparent',
           onProgress: (pct) => setExportProgress(pct),
         });
-        const outName = `${cleanFilename}.gif`;
-        downloadBlob(blob, outName);
-        toast.success('Exported Animated GIF', { description: outName });
-        setIsExporting(false);
-        onClose();
+        setExportProgress(100);
+        downloadBlob(blob, resolvedFilename);
+        setStatusMessage(`Exported ${resolvedFilename}`);
       } else if (format === 'aseprite') {
-        const hydrated = ensureProjectHydrated(state);
-        const aseBytes = await encodeAsepriteAsync(hydrated);
-        const blob = new Blob([aseBytes.buffer as ArrayBuffer], { type: 'image/x-aseprite' });
-        const outName = `${cleanFilename}.aseprite`;
-        downloadBlob(blob, outName);
-        toast.success('Exported Aseprite File', { description: outName });
-        setIsExporting(false);
+        setExportProgress(35);
+        const bytes = await encodeAsepriteAsync(state);
+        setExportProgress(100);
+        const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'application/octet-stream' });
+        downloadBlob(blob, resolvedFilename);
+        setStatusMessage(`Exported ${resolvedFilename}`);
+      }
+
+      if (closeAfterExport) {
         onClose();
       }
     } catch (err) {
-      console.error('Export error:', err);
-      toast.error('Export failed', {
-        description: err instanceof Error ? err.message : 'Unable to encode file.',
-      });
+      setErrorMessage(err instanceof Error ? err.message : 'Export failed unexpectedly.');
+    } finally {
       setIsExporting(false);
     }
+  }, [
+    isExporting,
+    format,
+    state,
+    singleFrameIndex,
+    effectiveScale,
+    bounds,
+    layerScope,
+    resampling,
+    effectiveBgColor,
+    quality,
+    resolvedFilename,
+    sheetLayout,
+    sheetColumns,
+    sheetRows,
+    sheetPadding,
+    sheetSpacing,
+    sheetPowerOfTwo,
+    targetFrames,
+    sheetIncludeJson,
+    sheetJsonContent,
+    gifLoopMode,
+    gifCustomLoopCount,
+    gifFps,
+    gifTimingMode,
+    gifSpeed,
+    bgMode,
+    closeAfterExport,
+    onClose,
+  ]);
+
+  const exportShortcutHint = useShortcutHint('mod+enter');
+
+  useShortcut(isOpen ? 'mod+enter' : null, handleExport, {
+    layer: dialogContentRef,
+    when: () => isOpen && !isExporting,
+    description: 'Run export',
+  });
+
+  useShortcut(isOpen && format === 'gif' ? 'space' : null, () => setIsPlayingPreview((p) => !p), {
+    layer: dialogContentRef,
+    when: () => isOpen && format === 'gif' && targetFrames.length > 1,
+    description: 'Toggle GIF preview playback',
+  });
+
+  const canCopyPng = format === 'png' || format === 'webp' || format === 'jpeg' || format === 'spritesheet';
+
+  const markCustom = <T,>(setter: (val: T) => void) => (val: T) => {
+    setActivePresetId('custom');
+    setter(val);
   };
-
-  const getExtension = () => {
-    if (format === 'gif') return '.gif';
-    if (format === 'aseprite') return '.aseprite';
-    return '.png';
-  };
-
-  const formatOptions: {
-    id: ExportFormat;
-    label: string;
-    icon: React.ReactNode;
-  }[] = [
-    { id: 'png', label: 'PNG Frame', icon: <ImageIcon size={13} /> },
-    { id: 'gif', label: 'Animated GIF', icon: <Film size={13} /> },
-    { id: 'spritesheet', label: 'Sprite Sheet', icon: <GridIcon size={13} /> },
-    { id: 'aseprite', label: 'Aseprite (.ase)', icon: <Layers size={13} /> },
-  ];
-
-  const isRasterExport = format !== 'aseprite';
 
   return (
-    <ModalShell
+    <Dialog
       open={isOpen}
-      onClose={() => {
-        if (!isExporting) onClose();
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen && !isExporting) onClose();
       }}
-      title="Export Project"
-      subtitle="PNG, Animated GIF, Sprite Sheet, or Aseprite"
-      maxWidthClassName="max-w-2xl"
-      bodyClassName="flex flex-col gap-4"
-      footer={
-        <>
-          <Button type="button" variant="ghost" size="sm" onClick={onClose} disabled={isExporting}>
-            Cancel
-          </Button>
-          <Button
-            type="button"
-            variant="primary"
-            size="sm"
-            onClick={handleExport}
-            loading={isExporting}
-          >
-            {!isExporting && <Download size={13} />}
-            <span>{isExporting ? 'Exporting...' : `Download ${format.toUpperCase()}`}</span>
-          </Button>
-        </>
-      }
     >
-      <Tabs
-        value={format}
-        onValueChange={(next) => next && setFormat(next as ExportFormat)}
+      <DialogBackdrop />
+      <DialogContent
+        ref={dialogContentRef}
+        className="max-w-4xl h-[min(88dvh,760px)]"
       >
-        <TabsList aria-label="Export format" className="grid w-full grid-cols-2 sm:grid-cols-4">
-          {formatOptions.map((opt) => (
-            <TabsTab key={opt.id} value={opt.id} className="h-9 gap-1.5">
-              {opt.icon}
-              <span>{opt.label}</span>
-            </TabsTab>
-          ))}
-          <TabsIndicator className="h-0.5" />
-        </TabsList>
-      </Tabs>
+        <DialogHeader className="h-auto py-2.5">
+          <div className="min-w-0 pr-3">
+            <DialogTitle className="truncate">Export Studio</DialogTitle>
+            <DialogDescription className="truncate mt-0.5">
+              {state.title} — {state.width}×{state.height} px • {state.frames.length}{' '}
+              {state.frames.length === 1 ? 'frame' : 'frames'} • {state.layers.length}{' '}
+              {state.layers.length === 1 ? 'layer' : 'layers'}
+            </DialogDescription>
+          </div>
+          <DialogClose
+            render={
+              <IconButton
+                variant="ghost"
+                size="xs"
+                aria-label="Close Export Studio"
+                disabled={isExporting}
+              />
+            }
+          >
+            <X className="h-3.5 w-3.5" />
+          </DialogClose>
+        </DialogHeader>
 
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-12">
-        {/* Settings Column */}
-        <div className="flex flex-col gap-3 md:col-span-7">
-          {isRasterExport ? (
-            <>
-              <div className="flex flex-col gap-2 rounded-lg border border-border bg-background/50 p-3">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-foreground">Export Scale</span>
-                  <span className="font-mono text-[11px] font-medium text-primary tabular-nums">
-                    {scale}× ({state.width * scale}×{state.height * scale} px)
-                  </span>
-                </div>
-                <div className="grid grid-cols-6 gap-1">
-                  {[1, 2, 4, 8, 16, 32].map((s) => {
-                    const isDisabled = s > maxSafeScale;
-                    return (
-                      <button
-                        key={s}
-                        type="button"
-                        disabled={isDisabled}
-                        onClick={() => setScale(s)}
-                        className={cn(
-                          'h-7 rounded-md border font-mono text-[11px] font-medium transition-colors tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                          isDisabled
-                            ? 'cursor-not-allowed border-border/50 bg-card/40 text-muted-foreground/40'
-                            : scale === s
-                              ? 'cursor-pointer border-primary bg-primary text-primary-foreground'
-                              : 'cursor-pointer border-border bg-card text-muted-foreground hover:border-border-strong hover:text-foreground'
-                        )}
+        <Tabs
+          value={format}
+          onValueChange={(next) => {
+            if (next) {
+              setActivePresetId('custom');
+              setFormat(next as ExportFormat);
+            }
+          }}
+          className="flex min-h-0 flex-1 flex-col overflow-hidden"
+        >
+          <div className="shrink-0 border-b border-border bg-muted/20 px-4">
+            <TabsList aria-label="Export format" className="border-b-0 overflow-x-auto">
+              {FORMAT_TABS.map((tab) => {
+                const Icon = tab.icon;
+                return (
+                  <TabsTab key={tab.id} value={tab.id} className="py-2 shrink-0">
+                    <Icon className="h-3.5 w-3.5" />
+                    <span>{tab.label}</span>
+                  </TabsTab>
+                );
+              })}
+              <TabsIndicator />
+            </TabsList>
+          </div>
+
+          {FORMAT_TABS.map((tab) => (
+            <TabsPanel
+              key={tab.id}
+              value={tab.id}
+              className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-hidden p-4 md:grid-cols-[minmax(0,1.05fr)_minmax(0,1fr)] data-[hidden]:hidden"
+            >
+              {tab.id === format && (
+                <>
+                  <div className="flex min-h-0 flex-col gap-3">
+                    <ExportPreviewPane
+                      state={state}
+                      format={format}
+                      scale={effectiveScale}
+                      bounds={bounds}
+                      layerScope={layerScope}
+                      resampling={resampling}
+                      effectiveBgColor={effectiveBgColor}
+                      quality={quality}
+                      singleFrameIndex={singleFrameIndex}
+                      targetFrames={targetFrames}
+                      gifTimingMode={gifTimingMode}
+                      gifFps={gifFps}
+                      gifSpeed={gifSpeed}
+                      isPlaying={isPlayingPreview}
+                      onTogglePlaying={() => setIsPlayingPreview((p) => !p)}
+                      sheetLayout={sheetLayoutMetrics}
+                      sheetPadding={sheetPadding}
+                      sheetSpacing={sheetSpacing}
+                      sheetPowerOfTwo={sheetPowerOfTwo}
+                      sheetIncludeJson={sheetIncludeJson}
+                      sheetJsonBytes={sheetJsonBytes}
+                      outputWidth={outputWidth}
+                      outputHeight={outputHeight}
+                    />
+
+                    {isExporting && (
+                      <div className="rounded-md border border-border bg-muted/30 p-3">
+                        <Progress value={exportProgress} min={0} max={100}>
+                          <div className="flex items-center justify-between">
+                            <ProgressLabel>
+                              {format === 'gif'
+                                ? 'Encoding GIF frames…'
+                                : `Exporting ${format.toUpperCase()}…`}
+                            </ProgressLabel>
+                            <ProgressValue />
+                          </div>
+                          <ProgressTrack>
+                            <ProgressIndicator />
+                          </ProgressTrack>
+                        </Progress>
+                      </div>
+                    )}
+
+                    {errorMessage && (
+                      <div
+                        role="alert"
+                        className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
                       >
-                        {s}×
-                      </button>
-                    );
-                  })}
-                </div>
-                <CustomSlider
-                  min={1}
-                  max={Math.max(1, maxSafeScale)}
-                  step={1}
-                  value={Math.min(scale, maxSafeScale)}
-                  disabled={maxSafeScale <= 1}
-                  onValueChange={(val) => setScale(Math.min(val, maxSafeScale))}
-                  aria-label="Export scale"
-                />
-              </div>
+                        <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        <span>{errorMessage}</span>
+                      </div>
+                    )}
 
-              <div className="flex flex-col gap-2 rounded-lg border border-border bg-background/50 p-3">
-                <span className="text-xs font-medium text-foreground">Background</span>
-                <SegmentedControl<'transparent' | 'color'>
-                  value={bgType}
-                  onValueChange={(next) => next && setBgType(next as 'transparent' | 'color')}
-                  aria-label="Export background"
-                >
-                  <SegmentedControlIndicator />
-                  <SegmentedControlItem value="transparent">
-                    <span className="checkerboard-alpha h-3 w-3 rounded-xs border border-border-strong" />
-                    <span>Transparent</span>
-                  </SegmentedControlItem>
-                  <SegmentedControlItem value="color">
-                    <span
-                      className="h-3 w-3 rounded-xs border border-border-strong"
-                      style={{ backgroundColor: bgColor }}
-                    />
-                    <span>Solid Color</span>
-                  </SegmentedControlItem>
-                </SegmentedControl>
-
-                {bgType === 'color' && (
-                  <div className="flex items-center justify-between gap-2 pt-1">
-                    <div className="flex items-center gap-1.5">
-                      {['#ffffff', '#000000', '#1e293b', '#10b981', '#3b82f6'].map((color) => (
-                        <button
-                          key={color}
-                          type="button"
-                          aria-label={`Background color ${color}`}
-                          onClick={() => setBgColor(color)}
-                          className={cn(
-                            'h-5 w-5 rounded-md border transition-transform active:scale-95 cursor-pointer',
-                            bgColor.toLowerCase() === color.toLowerCase()
-                              ? 'scale-105 border-foreground ring-2 ring-primary ring-offset-1 ring-offset-background'
-                              : 'border-border-strong'
-                          )}
-                          style={{ backgroundColor: color }}
-                        />
-                      ))}
-                    </div>
-                    <ColorSwatchField
-                      value={bgColor}
-                      onChange={setBgColor}
-                      label="Custom background color"
-                      className="h-7 px-2 text-[11px]"
-                    />
+                    {statusMessage && !errorMessage && !isExporting && (
+                      <div
+                        role="status"
+                        className="flex items-center gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-xs text-emerald-300"
+                      >
+                        <Check className="h-3.5 w-3.5 shrink-0" />
+                        <span className="truncate">{statusMessage}</span>
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
-            </>
-          ) : (
-            <div className="flex flex-col gap-2 rounded-lg border border-border bg-background/50 p-3.5">
-              <div className="flex items-center gap-2 text-xs font-medium text-foreground">
-                <Layers size={14} className="text-primary" />
-                <span>Native Aseprite Source Archive</span>
-              </div>
-              <p className="text-[11px] leading-relaxed text-muted-foreground">
-                Exports lossless 1:1 pixel data preserving all layers, blend modes, opacity,
-                frames, animation tags, slices, and palette metadata.
-              </p>
-              <div className="mt-1 grid grid-cols-3 gap-2 border-t border-border pt-2.5 text-[11px] font-mono tabular-nums text-muted-foreground">
-                <div>{state.layers.length} layers</div>
-                <div>{state.frames.length} frames</div>
-                <div>{state.tags?.length ?? 0} tags</div>
-              </div>
-            </div>
-          )}
 
-          {format === 'gif' && (
-            <div className="flex flex-col gap-2 rounded-lg border border-border bg-background/50 p-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-foreground">Frame Rate</span>
-                <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                  {fps} FPS ({Math.round(1000 / fps)}ms)
-                </span>
-              </div>
-              <div className="grid grid-cols-5 gap-1">
-                {[1, 6, 10, 12, 24].map((f) => (
-                  <button
-                    key={f}
-                    type="button"
-                    onClick={() => setFps(f)}
-                    className={cn(
-                      'h-7 rounded-md border font-mono text-[11px] font-medium transition-colors tabular-nums cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                      fps === f
-                        ? 'border-primary bg-primary text-primary-foreground'
-                        : 'border-border bg-card text-muted-foreground hover:border-border-strong hover:text-foreground'
-                    )}
-                  >
-                    {f} FPS
-                  </button>
-                ))}
-              </div>
-              <CustomSlider
-                min={1}
-                max={30}
-                step={1}
-                value={fps}
-                onValueChange={setFps}
-                aria-label="GIF frame rate"
-              />
+                  <ScrollArea className="min-h-0 h-full pr-1">
+                    <ExportSettingsPanel
+                      state={state}
+                      format={format}
+                      filename={filename}
+                      onFilenameChange={setFilename}
+                      resolvedFilename={resolvedFilename}
+                      presets={allPresets}
+                      activePresetId={activePresetId}
+                      onApplyPreset={handleApplyPreset}
+                      onSaveCustomPreset={handleSaveCustomPreset}
+                      onDeleteCustomPreset={handleDeleteCustomPreset}
+                      scale={effectiveScale}
+                      maxSafeScale={maxSafeScale}
+                      onScaleChange={markCustom(setScale)}
+                      resampling={resampling}
+                      onResamplingChange={markCustom(setResampling)}
+                      layerScope={layerScope}
+                      onLayerScopeChange={markCustom(setLayerScope)}
+                      areaMode={areaMode}
+                      onAreaModeChange={markCustom(setAreaMode)}
+                      selectedSliceId={selectedSliceId}
+                      onSelectedSliceIdChange={setSelectedSliceId}
+                      frameScope={frameScope}
+                      onFrameScopeChange={setFrameScope}
+                      selectedTagId={selectedTagId}
+                      onSelectedTagIdChange={setSelectedTagId}
+                      singleFrameIndex={singleFrameIndex}
+                      onSingleFrameIndexChange={setSingleFrameIndex}
+                      includeFrameNumber={includeFrameNumber}
+                      onIncludeFrameNumberChange={setIncludeFrameNumber}
+                      bgMode={bgMode}
+                      onBgModeChange={markCustom(setBgMode)}
+                      bgColor={bgColor}
+                      onBgColorChange={markCustom(setBgColor)}
+                      quality={quality}
+                      onQualityChange={markCustom(setQuality)}
+                      gifTimingMode={gifTimingMode}
+                      onGifTimingModeChange={markCustom(setGifTimingMode)}
+                      gifFps={gifFps}
+                      onGifFpsChange={markCustom(setGifFps)}
+                      gifSpeed={gifSpeed}
+                      onGifSpeedChange={markCustom(setGifSpeed)}
+                      gifLoopMode={gifLoopMode}
+                      onGifLoopModeChange={markCustom(setGifLoopMode)}
+                      gifCustomLoopCount={gifCustomLoopCount}
+                      onGifCustomLoopCountChange={markCustom(setGifCustomLoopCount)}
+                      sheetLayout={sheetLayout}
+                      onSheetLayoutChange={markCustom(setSheetLayout)}
+                      sheetColumns={sheetColumns}
+                      onSheetColumnsChange={markCustom(setSheetColumns)}
+                      sheetRows={sheetRows}
+                      onSheetRowsChange={markCustom(setSheetRows)}
+                      sheetPadding={sheetPadding}
+                      onSheetPaddingChange={markCustom(setSheetPadding)}
+                      sheetSpacing={sheetSpacing}
+                      onSheetSpacingChange={markCustom(setSheetSpacing)}
+                      sheetPowerOfTwo={sheetPowerOfTwo}
+                      onSheetPowerOfTwoChange={markCustom(setSheetPowerOfTwo)}
+                      sheetIncludeJson={sheetIncludeJson}
+                      onSheetIncludeJsonChange={markCustom(setSheetIncludeJson)}
+                      sheetJsonFormat={sheetJsonFormat}
+                      onSheetJsonFormatChange={markCustom(setSheetJsonFormat)}
+                      sheetJsonBytes={sheetJsonBytes}
+                      onCopySheetJson={handleCopyJson}
+                      copiedJson={copiedJson}
+                      bounds={bounds}
+                      sheetLayoutMetrics={sheetLayoutMetrics}
+                      targetFrames={targetFrames}
+                      totalGifDurationMs={totalGifDurationMs}
+                    />
+                  </ScrollArea>
+                </>
+              )}
+            </TabsPanel>
+          ))}
+        </Tabs>
 
-              <div className="flex flex-col gap-1.5 border-t border-border pt-2">
-                <FieldLabel>Frame Range</FieldLabel>
-                <SegmentedControl<'all' | 'current'>
-                  value={frameRange === 'current' ? 'current' : 'all'}
-                  onValueChange={(next) => next && setFrameRange(next as 'all' | 'current')}
-                  aria-label="GIF frame range"
-                >
-                  <SegmentedControlIndicator />
-                  <SegmentedControlItem value="all">
-                    All ({state.frames.length})
-                  </SegmentedControlItem>
-                  <SegmentedControlItem value="current">
-                    Active (#{state.activeFrameIndex + 1})
-                  </SegmentedControlItem>
-                </SegmentedControl>
-              </div>
-            </div>
-          )}
-
-          {format === 'png' && (
-            <div className="flex flex-col gap-1.5 rounded-lg border border-border bg-background/50 p-3">
-              <FieldLabel>Frame Selection</FieldLabel>
-              <StudioSelect
-                value={String(pngFrameIndex)}
-                options={frameSelectOptions}
-                onValueChange={(val) => setPngFrameIndex(Number(val))}
-                aria-label="Select frame to export"
-              />
-            </div>
-          )}
-
-          {format === 'spritesheet' && (
-            <div className="flex flex-col gap-2 rounded-lg border border-border bg-background/50 p-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-foreground">Layout Columns</span>
-                <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                  {columns === 0 ? 'Horizontal Strip' : `${columns} Cols`}
-                </span>
-              </div>
-              <div className="grid grid-cols-4 gap-1">
-                {[0, 2, 4, 8].map((c) => (
-                  <button
-                    key={c}
-                    type="button"
-                    onClick={() => setColumns(c)}
-                    className={cn(
-                      'h-7 rounded-md border font-mono text-[11px] font-medium transition-colors tabular-nums cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                      columns === c
-                        ? 'border-primary bg-primary text-primary-foreground'
-                        : 'border-border bg-card text-muted-foreground hover:border-border-strong hover:text-foreground'
-                    )}
-                  >
-                    {c === 0 ? 'Strip' : `${c} Cols`}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
-          <Field>
-            <FieldLabel htmlFor="export-filename-input">File Name</FieldLabel>
-            <div className="flex h-8 items-center rounded-md border border-input bg-background px-2.5 focus-within:border-primary focus-within:ring-2 focus-within:ring-ring/40">
-              <Input
-                id="export-filename-input"
-                type="text"
-                value={filename}
-                onChange={(e) => setFilename(e.target.value)}
-                placeholder="pixel-art"
-                className="h-full border-0 bg-transparent px-0 focus-visible:ring-0"
-              />
-              <span className="ml-1.5 font-mono text-[11px] font-medium text-muted-foreground">
-                {getExtension()}
-              </span>
-            </div>
-          </Field>
-        </div>
-
-        {/* Live Preview Column */}
-        <div className="relative flex min-h-[220px] flex-col rounded-lg border border-border bg-background/50 p-3 md:col-span-5">
-          <div className="mb-2 flex items-center justify-between gap-2">
-            <span className="text-[11px] font-medium text-muted-foreground">Live Preview</span>
-            <span className="truncate font-mono text-[11px] text-primary tabular-nums">
-              {getDimensionsText()}
-            </span>
-          </div>
-
-          <div className="checkerboard-alpha relative flex min-h-[160px] flex-1 items-center justify-center overflow-hidden rounded-md border border-border p-3">
-            <canvas
-              ref={previewCanvasRef}
-              className="pixelated max-h-[170px] max-w-full object-contain shadow-md"
+        <DialogFooter className="h-auto flex-wrap justify-between gap-2 py-2.5">
+          <div className="flex items-center gap-2">
+            <Switch
+              aria-label="Close Export Studio after export"
+              checked={closeAfterExport}
+              onCheckedChange={setCloseAfterExport}
             />
-
-            {isExporting && (
-              <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-background/90 p-3">
-                <Loader2 size={22} className="animate-spin text-primary" />
-                <span className="text-xs font-medium text-foreground">
-                  Generating {format.toUpperCase()}...
-                </span>
-                {format === 'gif' && (
-                  <div className="h-1.5 w-3/4 overflow-hidden rounded-full border border-border bg-muted">
-                    <div
-                      className="h-full bg-primary transition-all duration-100"
-                      style={{ width: `${exportProgress}%` }}
-                    />
-                  </div>
-                )}
-                <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                  {exportProgress}%
-                </span>
-              </div>
-            )}
+            <span className="text-xs text-muted-foreground select-none">Close after export</span>
           </div>
 
-          {format === 'gif' && targetFrames.length > 1 && (
-            <div className="mt-2 flex items-center justify-between border-t border-border pt-2">
-              <div className="flex items-center gap-1">
-                <IconButton
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  onClick={() =>
-                    setPreviewFrame(
-                      (prev) => (prev - 1 + targetFrames.length) % targetFrames.length
-                    )
-                  }
-                  aria-label="Previous frame"
-                >
-                  <SkipBack size={13} />
-                </IconButton>
-                <IconButton
-                  type="button"
-                  variant="primary"
-                  size="xs"
-                  onClick={() => setIsPlaying(!isPlaying)}
-                  aria-label={isPlaying ? 'Pause preview' : 'Play preview'}
-                >
-                  {isPlaying ? <Pause size={13} /> : <Play size={13} />}
-                </IconButton>
-                <IconButton
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  onClick={() => setPreviewFrame((prev) => (prev + 1) % targetFrames.length)}
-                  aria-label="Next frame"
-                >
-                  <SkipForward size={13} />
-                </IconButton>
-              </div>
-              <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                {previewFrame + 1} / {targetFrames.length}
+          <div className="flex items-center gap-2">
+            {canCopyPng && (
+              <Button
+                variant="outline"
+                size="md"
+                onClick={handleCopyPng}
+                disabled={isExporting}
+                aria-label="Copy exported PNG to clipboard"
+              >
+                {copiedPng ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-400" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                <span>{copiedPng ? 'Copied PNG' : 'Copy PNG'}</span>
+              </Button>
+            )}
+            <Button variant="ghost" size="md" onClick={onClose} disabled={isExporting}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              size="md"
+              onClick={handleExport}
+              disabled={isExporting}
+              aria-keyshortcuts={exportShortcutHint.ariaKeyshortcuts}
+            >
+              {isExporting ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              <span>
+                {isExporting
+                  ? 'Exporting…'
+                  : format === 'spritesheet' && sheetIncludeJson
+                    ? 'Export Sheet + JSON'
+                    : `Export ${format === 'spritesheet' ? 'Sheet' : format.toUpperCase()}`}
               </span>
-            </div>
-          )}
-        </div>
-      </div>
-    </ModalShell>
+              {!isExporting && (
+                <kbd
+                  aria-hidden="true"
+                  className="ml-1 rounded bg-primary-foreground/15 px-1 py-0.5 font-mono text-[10px] leading-none"
+                >
+                  {exportShortcutHint.text}
+                </kbd>
+              )}
+            </Button>
+          </div>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 };
