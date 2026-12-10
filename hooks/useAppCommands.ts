@@ -13,6 +13,10 @@ interface UseAppCommandsProps {
         redo: () => void;
         canUndo: boolean;
         canRedo: boolean;
+        createSnapshot?: (options?: { name?: string; note?: string }) => void;
+        jumpToLastSaved?: () => void;
+        purgeFutureHistory?: () => void;
+        clearHistory?: () => void;
         addLayer: () => void;
         addGroupLayer?: () => void;
         duplicateLayer?: (id: string) => void;
@@ -202,6 +206,22 @@ export function useAppCommands({
         { 
             id: 'edit.redo', label: 'Redo', category: 'Edit', hotkey: 'Ctrl+Y', keys: ['Control+y', 'Meta+y', 'Control+Shift+z', 'Meta+Shift+z'],
             perform: () => latestRef.current.projectActions.redo(), disabled: !canRedo
+        },
+        {
+            id: 'history.snapshot', label: 'Create History Snapshot', category: 'Edit',
+            perform: () => latestRef.current.projectActions.createSnapshot?.()
+        },
+        {
+            id: 'history.jumpSaved', label: 'Jump to Last Saved State', category: 'Edit',
+            perform: () => latestRef.current.projectActions.jumpToLastSaved?.()
+        },
+        {
+            id: 'history.purgeFuture', label: 'Purge Undone History Steps', category: 'Edit',
+            perform: () => latestRef.current.projectActions.purgeFutureHistory?.(), disabled: !canRedo
+        },
+        {
+            id: 'history.clear', label: 'Clear History Stack', category: 'Edit',
+            perform: () => latestRef.current.projectActions.clearHistory?.(), disabled: !canUndo && !canRedo
         },
         {
             id: 'edit.cut', label: 'Cut', category: 'Edit', hotkey: 'Ctrl+X', keys: ['Control+x', 'Meta+x'],

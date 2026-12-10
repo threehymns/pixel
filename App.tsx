@@ -295,6 +295,11 @@ export default function App() {
     recentProjects,
     history,
     historyIndex,
+    lastSavedHistoryIndex,
+    snapshots,
+    comparingSnapshotId,
+    historyBytes,
+    historySettings,
     canUndo,
     canRedo,
   } = project;
@@ -629,6 +634,46 @@ export default function App() {
     }
   };
 
+  const handleCreateSnapshotWithStatus = (options?: {
+    name?: string;
+    note?: string;
+    fromHistoryIndex?: number;
+  }) => {
+    const created = projectActions.createSnapshot(options);
+    if (created) {
+      setStatusMessage({ text: `Saved snapshot "${created.name}"`, type: 'success' });
+      toast.success(`Snapshot "${created.name}" saved`);
+    }
+  };
+
+  const handleRestoreSnapshotWithStatus = (snapshotId: string) => {
+    const snap = snapshots.find((s) => s.id === snapshotId);
+    projectActions.restoreSnapshot(snapshotId);
+    if (snap) {
+      setStatusMessage({ text: `Restored snapshot "${snap.name}"`, type: 'info' });
+    }
+  };
+
+  const handleSwitchHistoryBranchWithStatus = (forkIndex: number, branchId: string) => {
+    projectActions.switchHistoryBranch(forkIndex, branchId);
+    setStatusMessage({ text: `Switched alternate future at Step #${forkIndex + 1}`, type: 'info' });
+  };
+
+  const handlePurgeFutureHistoryWithStatus = (afterIndex?: number) => {
+    projectActions.purgeFutureHistory(afterIndex);
+    setStatusMessage({ text: 'Purged undone history steps', type: 'info' });
+  };
+
+  const handleClearHistoryWithStatus = () => {
+    projectActions.clearHistory();
+    setStatusMessage({ text: 'Cleared history stack', type: 'info' });
+  };
+
+  const handleJumpToLastSavedWithStatus = () => {
+    projectActions.jumpToLastSaved();
+    setStatusMessage({ text: 'Jumped to last saved state', type: 'info' });
+  };
+
   const handleSetColorModeWithStatus = (mode: ColorMode) => {
     projectActions.setColorMode(mode);
     setStatusMessage({ text: `Changed to ${mode.toUpperCase()} mode`, type: 'info' });
@@ -643,6 +688,10 @@ export default function App() {
       canRedo,
       undo: handleUndoWithStatus,
       redo: handleRedoWithStatus,
+      createSnapshot: handleCreateSnapshotWithStatus,
+      jumpToLastSaved: handleJumpToLastSavedWithStatus,
+      purgeFutureHistory: handlePurgeFutureHistoryWithStatus,
+      clearHistory: handleClearHistoryWithStatus,
       setColorMode: handleSetColorModeWithStatus,
       createProject: openNewProjectDialog,
       openResizeDialog,
@@ -686,6 +735,12 @@ export default function App() {
     ...projectActions,
     undo: handleUndoWithStatus,
     redo: handleRedoWithStatus,
+    createSnapshot: handleCreateSnapshotWithStatus,
+    restoreSnapshot: handleRestoreSnapshotWithStatus,
+    switchHistoryBranch: handleSwitchHistoryBranchWithStatus,
+    purgeFutureHistory: handlePurgeFutureHistoryWithStatus,
+    clearHistory: handleClearHistoryWithStatus,
+    jumpToLastSaved: handleJumpToLastSavedWithStatus,
     createProject: openNewProjectDialog,
     openSpritePropertiesDialog,
     openSlicesDialog,
@@ -791,6 +846,11 @@ export default function App() {
           recentProjects={recentProjects}
           history={history}
           historyIndex={historyIndex}
+          lastSavedHistoryIndex={lastSavedHistoryIndex}
+          snapshots={snapshots}
+          comparingSnapshotId={comparingSnapshotId}
+          historyBytes={historyBytes}
+          historySettings={historySettings}
           canUndo={canUndo}
           canRedo={canRedo}
           activeTagPopover={CLOSED_TAG_PROPS}
@@ -830,6 +890,11 @@ export default function App() {
           recentProjects={recentProjects}
           history={history}
           historyIndex={historyIndex}
+          lastSavedHistoryIndex={lastSavedHistoryIndex}
+          snapshots={snapshots}
+          comparingSnapshotId={comparingSnapshotId}
+          historyBytes={historyBytes}
+          historySettings={historySettings}
           canUndo={canUndo}
           canRedo={canRedo}
           onOpenCommandPalette={openCmdPalette}

@@ -247,13 +247,44 @@ export interface PixelHistoryPatch {
   selectionAfter?: SelectionMask | null;
 }
 
+export interface HistoryBranch {
+  id: string;
+  createdAt: number;
+  entries: HistoryEntry[];
+  lastSavedOffset?: number | null;
+  tipAction: string;
+  stepCount: number;
+}
+
 export interface HistoryEntry {
+  id?: string;
   kind: 'snapshot' | 'pixel-patch';
   state?: ProjectState;
   patch?: PixelHistoryPatch;
   action: string;
   tool?: ToolType;
   timestamp: number;
+  branches?: HistoryBranch[];
+}
+
+export interface HistorySnapshot {
+  id: string;
+  name: string;
+  note?: string;
+  createdAt: number;
+  width: number;
+  height: number;
+  layerCount: number;
+  frameCount: number;
+  sourceAction: string;
+  sourceStepIndex?: number;
+  thumbnailDataUrl?: string;
+  state: ProjectState;
+}
+
+export interface HistorySettings {
+  maxEntries: number;
+  branchingEnabled: boolean;
 }
 
 export interface ProjectInstance {
@@ -261,6 +292,7 @@ export interface ProjectInstance {
   history: HistoryEntry[];
   historyIndex: number;
   lastSavedHistoryIndex: number;
+  snapshots: HistorySnapshot[];
 }
 
 export interface SavedPalette {

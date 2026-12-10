@@ -165,6 +165,11 @@ interface DesktopLayoutProps {
   recentProjects: any[];
   history: any[];
   historyIndex: number;
+  lastSavedHistoryIndex?: number;
+  snapshots?: any[];
+  comparingSnapshotId?: string | null;
+  historyBytes?: number;
+  historySettings?: any;
   canUndo?: boolean;
   canRedo?: boolean;
   onOpenCommandPalette?: () => void;
@@ -2242,6 +2247,11 @@ interface DesktopWorkspaceProps {
   projectActions: any;
   history: any[];
   historyIndex: number;
+  lastSavedHistoryIndex?: number;
+  snapshots?: any[];
+  comparingSnapshotId?: string | null;
+  historyBytes?: number;
+  historySettings?: any;
   canUndo: boolean;
   canRedo: boolean;
   canvasTools: any;
@@ -2303,6 +2313,11 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
   projectActions,
   history,
   historyIndex,
+  lastSavedHistoryIndex,
+  snapshots,
+  comparingSnapshotId,
+  historyBytes,
+  historySettings,
   canUndo,
   canRedo,
   canvasTools,
@@ -2585,7 +2600,23 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
     <HistoryPanel
       history={history}
       historyIndex={historyIndex}
+      lastSavedHistoryIndex={lastSavedHistoryIndex}
+      snapshots={snapshots}
+      comparingSnapshotId={comparingSnapshotId}
+      historyBytes={historyBytes}
+      historySettings={historySettings}
       onJumpToHistory={projectActions.jumpToHistory}
+      onCreateSnapshot={projectActions.createSnapshot}
+      onRestoreSnapshot={projectActions.restoreSnapshot}
+      onPreviewSnapshot={projectActions.previewSnapshot}
+      onRenameSnapshot={projectActions.renameSnapshot}
+      onDeleteSnapshot={projectActions.deleteSnapshot}
+      onSwitchHistoryBranch={projectActions.switchHistoryBranch}
+      onDeleteHistoryBranch={projectActions.deleteHistoryBranch}
+      onPurgeFutureHistory={projectActions.purgeFutureHistory}
+      onClearHistory={projectActions.clearHistory}
+      onJumpToLastSaved={projectActions.jumpToLastSaved}
+      onUpdateHistorySettings={projectActions.updateHistorySettings}
       className="h-full w-full flex-1"
     />
   );
@@ -3070,6 +3101,11 @@ export const DesktopLayout: React.FC<DesktopLayoutProps> = ({
   recentProjects,
   history,
   historyIndex,
+  lastSavedHistoryIndex,
+  snapshots,
+  comparingSnapshotId,
+  historyBytes,
+  historySettings,
   canUndo = false,
   canRedo = false,
   onOpenCommandPalette,
@@ -3198,6 +3234,11 @@ export const DesktopLayout: React.FC<DesktopLayoutProps> = ({
           projectActions={projectActions}
           history={history}
           historyIndex={historyIndex}
+          lastSavedHistoryIndex={lastSavedHistoryIndex}
+          snapshots={snapshots}
+          comparingSnapshotId={comparingSnapshotId}
+          historyBytes={historyBytes}
+          historySettings={historySettings}
           canUndo={canUndo}
           canRedo={canRedo}
           canvasTools={canvasTools}

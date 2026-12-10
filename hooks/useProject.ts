@@ -1,6 +1,6 @@
 
 import { useState, useEffect, useLayoutEffect, useRef } from 'react';
-import { ProjectState, Frame, Layer, FrameTag, SavedPalette, PixelGrid, HistoryEntry, PixelHistoryPatch, PixelLayerPatch, ToolType, RecentProject, FileSystemFileHandle, ProjectInstance, ColorMode, PixelValue, Slice, CropRect, SelectionMode } from '../types';
+import { ProjectState, Frame, Layer, FrameTag, SavedPalette, PixelGrid, HistoryEntry, HistorySettings, HistorySnapshot, PixelHistoryPatch, PixelLayerPatch, ToolType, RecentProject, FileSystemFileHandle, ProjectInstance, ColorMode, PixelValue, Slice, CropRect, SelectionMode } from '../types';
 import { INITIAL_STATE, DEFAULT_PALETTE, GAMEBOY_PALETTE, ENDESGA_64_PALETTE } from '../constants';
 import {
   EMPTY_PIXEL,
@@ -51,6 +51,20 @@ import {
   getNextBlendMode,
   QuickOpacityBuffer,
 } from '../components/layers/layerUtils';
+import {
+  archiveFutureAsBranch,
+  captureSnapshotThumbnail,
+  createHistoryId,
+  deleteHistoryBranchEntry,
+  findSavedStateInBranches,
+  loadHistorySettings,
+  MAX_HISTORY_BYTES,
+  nextDefaultSnapshotName,
+  normalizeHistorySettings,
+  purgeFutureEntries,
+  saveHistorySettings,
+  switchHistoryBranchEntries,
+} from '../components/history/historyUtils';
 import {
   buildLayerPatchFromRect,
   createAliasedPixelGridView,
@@ -394,9 +408,6 @@ async function loadAndNormalizeProjectFile(
 
 // --- Patch-Based History Helpers ---
 
-const MAX_HISTORY_ENTRIES = 50;
-const MAX_HISTORY_BYTES = 512 * 1024 * 1024; // 512 MB cap to prevent OOM on 4K images
-
 function applyPixelHistoryPatch(
   baseState: ProjectState,
   patch: PixelHistoryPatch,
@@ -474,11 +485,13 @@ function materializeHistoryState(history: HistoryEntry[], targetIndex: number): 
   return curState;
 }
 
-function estimateHistoryBytes(history: HistoryEntry[]): number {
-  const seenGrids = new Set<PixelGrid>();
+function estimateHistoryEntryBytes(
+  entries: HistoryEntry[],
+  seenGrids: Set<PixelGrid>
+): number {
   let bytes = 0;
-  for (let i = 0; i < history.length; i++) {
-    const entry = history[i];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
     if (entry.kind === 'pixel-patch' && entry.patch) {
       for (let j = 0; j < entry.patch.layers.length; j++) {
         const lp = entry.patch.layers[j];
@@ -489,6 +502,37 @@ function estimateHistoryBytes(history: HistoryEntry[]): number {
     } else if (entry.kind === 'snapshot' && entry.state) {
       if (entry.state.selection) bytes += entry.state.selection.byteLength;
       const frames = entry.state.frames;
+      for (let f = 0; f < frames.length; f++) {
+        const ld = frames[f].layerData;
+        for (const lid in ld) {
+          const grid = ld[lid];
+          if (grid && !seenGrids.has(grid)) {
+            seenGrids.add(grid);
+            bytes += grid.byteLength;
+          }
+        }
+      }
+    }
+    if (entry.branches && entry.branches.length > 0) {
+      for (let b = 0; b < entry.branches.length; b++) {
+        bytes += estimateHistoryEntryBytes(entry.branches[b].entries, seenGrids);
+      }
+    }
+  }
+  return bytes;
+}
+
+function estimateHistoryBytes(
+  history: HistoryEntry[],
+  snapshots?: HistorySnapshot[]
+): number {
+  const seenGrids = new Set<PixelGrid>();
+  let bytes = estimateHistoryEntryBytes(history, seenGrids);
+  if (snapshots && snapshots.length > 0) {
+    for (let i = 0; i < snapshots.length; i++) {
+      const snapState = snapshots[i].state;
+      if (snapState.selection) bytes += snapState.selection.byteLength;
+      const frames = snapState.frames;
       for (let f = 0; f < frames.length; f++) {
         const ld = frames[f].layerData;
         for (const lid in ld) {
@@ -512,11 +556,13 @@ function shiftHistoryBase(history: HistoryEntry[]): void {
     const materialized = applyPixelHistoryPatch(oldBase.state, newBase.patch, 'after', false);
     markFramesBuffersShared(materialized.frames);
     history[0] = {
+      id: newBase.id,
       kind: 'snapshot',
       state: materialized,
       action: newBase.action,
       tool: newBase.tool,
       timestamp: newBase.timestamp,
+      branches: newBase.branches,
     };
   }
 }
@@ -554,11 +600,13 @@ function mergeUIState(snapshot: ProjectState, current: ProjectState): ProjectSta
 }
 
 const EMPTY_HISTORY: HistoryEntry[] = [];
+const EMPTY_SNAPSHOTS: HistorySnapshot[] = [];
 const FALLBACK_INSTANCE: ProjectInstance = {
   data: INITIAL_STATE,
   history: EMPTY_HISTORY,
   historyIndex: 0,
   lastSavedHistoryIndex: 0,
+  snapshots: EMPTY_SNAPSHOTS,
 };
 
 export function useProject() {
@@ -715,9 +763,10 @@ export function useProject() {
         }
         return [...prev, {
           data: newProjectState,
-          history: [{ kind: 'snapshot', state: newProjectState, action: 'Open Recent', timestamp: Date.now() }],
+          history: [{ id: createHistoryId('step'), kind: 'snapshot', state: newProjectState, action: 'Open Recent', timestamp: Date.now() }],
           historyIndex: 0,
-          lastSavedHistoryIndex: 0
+          lastSavedHistoryIndex: 0,
+          snapshots: [],
         }];
       });
       setActiveProjectId(newProjectState.id);
@@ -746,6 +795,10 @@ export function useProject() {
     pixels: PixelGrid | null;
   }> | null>(null);
   const [hasCelClipboard, setHasCelClipboard] = useState(false);
+  const [historySettings, setHistorySettings] = useState<HistorySettings>(() => loadHistorySettings());
+  const [comparingSnapshotId, setComparingSnapshotId] = useState<string | null>(null);
+  const historySettingsRef = useRef<HistorySettings>(historySettings);
+  const comparingSnapshotRef = useRef<string | null>(comparingSnapshotId);
   const latestRef = useRef({
     state,
     activeProjectId,
@@ -759,6 +812,8 @@ export function useProject() {
     state.id !== 'default';
   useLayoutEffect(() => {
     activeProjectRef.current = isSaveableProject ? state : null;
+    historySettingsRef.current = historySettings;
+    comparingSnapshotRef.current = comparingSnapshotId;
     latestRef.current = {
       state,
       activeProjectId,
@@ -766,6 +821,12 @@ export function useProject() {
       activeInstance,
     };
   });
+
+  useEffect(() => {
+    if (comparingSnapshotRef.current !== null) {
+      setComparingSnapshotId(null);
+    }
+  }, [activeProjectId]);
 
   // Auto-save active project changes to IndexedDB (adaptive debounce) only when actual document
   // content or metadata differs from the last persisted snapshot.
@@ -892,6 +953,7 @@ export function useProject() {
     };
     
     const initialEntry: HistoryEntry = {
+        id: createHistoryId('step'),
         kind: 'snapshot',
         state: newProject,
         action: 'New Project',
@@ -902,7 +964,8 @@ export function useProject() {
       data: newProject,
       history: [initialEntry],
       historyIndex: 0,
-      lastSavedHistoryIndex: 0
+      lastSavedHistoryIndex: 0,
+      snapshots: [],
     }]);
     setActiveProjectId(id);
     addToRecents(newProject);
@@ -921,9 +984,10 @@ export function useProject() {
 
       setProjects(prev => [...prev, {
         data: newState,
-        history: [{ kind: 'snapshot', state: newState, action: 'Import File', timestamp: Date.now() }],
+        history: [{ id: createHistoryId('step'), kind: 'snapshot', state: newState, action: 'Import File', timestamp: Date.now() }],
         historyIndex: 0,
-        lastSavedHistoryIndex: 0
+        lastSavedHistoryIndex: 0,
+        snapshots: [],
       }]);
       setActiveProjectId(newState.id);
 
@@ -1014,9 +1078,33 @@ export function useProject() {
       let newLastSavedIndex = p.lastSavedHistoryIndex;
 
       if (historyConfig) {
-        newHistory = p.history.slice(0, p.historyIndex + 1);
+        if (comparingSnapshotRef.current !== null) {
+          setComparingSnapshotId(null);
+        }
+        const { maxEntries, branchingEnabled } = historySettingsRef.current;
+
+        if (p.historyIndex < p.history.length - 1) {
+          if (branchingEnabled) {
+            const archived = archiveFutureAsBranch(
+              p.history,
+              p.historyIndex,
+              p.lastSavedHistoryIndex
+            );
+            newHistory = archived.history;
+            newLastSavedIndex = archived.lastSavedHistoryIndex;
+          } else {
+            newHistory = p.history.slice(0, p.historyIndex + 1);
+            if (newLastSavedIndex > p.historyIndex) {
+              newLastSavedIndex = -1;
+            }
+          }
+        } else {
+          newHistory = p.history.slice(0, p.historyIndex + 1);
+        }
+
         if (historyConfig.patch && historyConfig.patch.layers.length > 0 && newHistory.length > 0) {
           newHistory.push({
+            id: createHistoryId('step'),
             kind: 'pixel-patch',
             patch: historyConfig.patch,
             action: historyConfig.action,
@@ -1026,6 +1114,7 @@ export function useProject() {
         } else {
           markFramesBuffersShared(sanitizedState.frames);
           newHistory.push({
+            id: createHistoryId('step'),
             kind: 'snapshot',
             state: sanitizedState,
             action: historyConfig.action,
@@ -1035,8 +1124,8 @@ export function useProject() {
         }
 
         while (
-          newHistory.length > MAX_HISTORY_ENTRIES ||
-          (newHistory.length > 2 && estimateHistoryBytes(newHistory) > MAX_HISTORY_BYTES)
+          newHistory.length > maxEntries ||
+          (newHistory.length > 2 && estimateHistoryBytes(newHistory, p.snapshots) > MAX_HISTORY_BYTES)
         ) {
           shiftHistoryBase(newHistory);
           if (newLastSavedIndex >= 0) {
@@ -1050,7 +1139,8 @@ export function useProject() {
         data: sanitizedState,
         history: newHistory,
         historyIndex: newIndex,
-        lastSavedHistoryIndex: newLastSavedIndex
+        lastSavedHistoryIndex: newLastSavedIndex,
+        snapshots: p.snapshots,
       };
     }));
   };
@@ -1253,6 +1343,9 @@ export function useProject() {
   const undo = () => {
     const curActiveId = latestRef.current.activeProjectId;
     if (curActiveId === 'home') return;
+    if (comparingSnapshotRef.current !== null) {
+      setComparingSnapshotId(null);
+    }
     setProjects(prev => prev.map(p => {
         if (p.data.id !== curActiveId) return p;
         if (p.historyIndex > 0) {
@@ -1309,6 +1402,9 @@ export function useProject() {
   const redo = () => {
      const curActiveId = latestRef.current.activeProjectId;
      if (curActiveId === 'home') return;
+     if (comparingSnapshotRef.current !== null) {
+       setComparingSnapshotId(null);
+     }
      setProjects(prev => prev.map(p => {
         if (p.data.id !== curActiveId) return p;
         if (p.historyIndex < p.history.length - 1) {
@@ -1342,16 +1438,20 @@ export function useProject() {
   const jumpToHistory = (index: number) => {
     const curActiveId = latestRef.current.activeProjectId;
     if (curActiveId === 'home') return;
+    if (comparingSnapshotRef.current !== null) {
+      setComparingSnapshotId(null);
+    }
     setProjects(prev => prev.map(p => {
       if (p.data.id !== curActiveId) return p;
       if (index >= 0 && index < p.history.length) {
-        if (index === p.historyIndex) return p;
+        if (index === p.historyIndex && comparingSnapshotRef.current === null) return p;
 
         let nextData: ProjectState | null = null;
         const targetEntry = p.history[index];
         if (targetEntry.kind === 'snapshot' && targetEntry.state) {
-          markFramesBuffersShared(targetEntry.state.frames);
-          nextData = mergeUIState(targetEntry.state, p.data);
+          const hydrated = ensureProjectHydrated(targetEntry.state);
+          markFramesBuffersShared(hydrated.frames);
+          nextData = mergeUIState(hydrated, p.data);
         } else if (index === p.historyIndex - 1 && p.history[p.historyIndex].kind === 'pixel-patch' && p.history[p.historyIndex].patch) {
           nextData = applyPixelHistoryPatch(p.data, p.history[p.historyIndex].patch!, 'before', true);
         } else if (index === p.historyIndex + 1 && targetEntry.kind === 'pixel-patch' && targetEntry.patch) {
@@ -1377,6 +1477,9 @@ export function useProject() {
   const restoreCurrentHistoryState = () => {
     const curActiveId = latestRef.current.activeProjectId;
     if (curActiveId === 'home') return;
+    if (comparingSnapshotRef.current !== null) {
+      setComparingSnapshotId(null);
+    }
     setProjects(prev => prev.map(p => {
       if (p.data.id !== curActiveId) return p;
       const materialized = materializeHistoryState(p.history, p.historyIndex);
@@ -1384,6 +1487,306 @@ export function useProject() {
       return {
         ...p,
         data: mergeUIState(materialized, p.data),
+      };
+    }));
+  };
+
+  const createSnapshot = (options?: { name?: string; note?: string; fromHistoryIndex?: number }): HistorySnapshot | null => {
+    const { activeProjectId: curActiveId, activeInstance: inst } = latestRef.current;
+    if (curActiveId === 'home') return null;
+
+    const targetIndex =
+      typeof options?.fromHistoryIndex === 'number'
+        ? Math.max(0, Math.min(options.fromHistoryIndex, inst.history.length - 1))
+        : inst.historyIndex;
+
+    const rawTarget =
+      targetIndex === inst.historyIndex && comparingSnapshotRef.current === null
+        ? inst.data
+        : materializeHistoryState(inst.history, targetIndex);
+    if (!rawTarget) return null;
+
+    const hydrated = ensureProjectHydrated(rawTarget);
+    markFramesBuffersShared(hydrated.frames);
+    const sourceEntry = inst.history[targetIndex];
+    const sourceAction = sourceEntry?.action ?? 'Current State';
+    const trimmedName = options?.name?.trim();
+    const snapshot: HistorySnapshot = {
+      id: createHistoryId('snap'),
+      name: trimmedName || nextDefaultSnapshotName(inst.snapshots, sourceAction),
+      note: options?.note?.trim() || undefined,
+      createdAt: Date.now(),
+      width: hydrated.width,
+      height: hydrated.height,
+      layerCount: hydrated.layers.length,
+      frameCount: hydrated.frames.length,
+      sourceAction,
+      sourceStepIndex: targetIndex,
+      thumbnailDataUrl: captureSnapshotThumbnail(hydrated, 96),
+      state: hydrated,
+    };
+
+    setProjects(prev => prev.map(p => {
+      if (p.data.id !== curActiveId) return p;
+      return {
+        ...p,
+        snapshots: [...p.snapshots, snapshot],
+      };
+    }));
+    return snapshot;
+  };
+
+  const restoreSnapshot = (snapshotId: string) => {
+    const curActiveId = latestRef.current.activeProjectId;
+    if (curActiveId === 'home') return;
+    if (comparingSnapshotRef.current !== null) {
+      setComparingSnapshotId(null);
+    }
+    setProjects(prev => prev.map(p => {
+      if (p.data.id !== curActiveId) return p;
+      const snap = p.snapshots.find(s => s.id === snapshotId);
+      if (!snap) return p;
+      const hydrated = ensureProjectHydrated(snap.state);
+      markFramesBuffersShared(hydrated.frames);
+      const nextData = mergeUIState(hydrated, p.data);
+      const { maxEntries, branchingEnabled } = historySettingsRef.current;
+
+      let newHistory = p.history;
+      let newLastSavedIndex = p.lastSavedHistoryIndex;
+      if (p.historyIndex < p.history.length - 1) {
+        if (branchingEnabled) {
+          const archived = archiveFutureAsBranch(p.history, p.historyIndex, p.lastSavedHistoryIndex);
+          newHistory = archived.history;
+          newLastSavedIndex = archived.lastSavedHistoryIndex;
+        } else {
+          newHistory = p.history.slice(0, p.historyIndex + 1);
+          if (newLastSavedIndex > p.historyIndex) newLastSavedIndex = -1;
+        }
+      } else {
+        newHistory = p.history.slice(0, p.historyIndex + 1);
+      }
+
+      newHistory.push({
+        id: createHistoryId('step'),
+        kind: 'snapshot',
+        state: hydrated,
+        action: `Restore Snapshot: ${snap.name}`,
+        timestamp: Date.now(),
+      });
+
+      while (
+        newHistory.length > maxEntries ||
+        (newHistory.length > 2 && estimateHistoryBytes(newHistory, p.snapshots) > MAX_HISTORY_BYTES)
+      ) {
+        shiftHistoryBase(newHistory);
+        if (newLastSavedIndex >= 0) newLastSavedIndex--;
+      }
+
+      return {
+        ...p,
+        data: nextData,
+        history: newHistory,
+        historyIndex: newHistory.length - 1,
+        lastSavedHistoryIndex: newLastSavedIndex,
+      };
+    }));
+  };
+
+  const previewSnapshot = (snapshotId: string | null) => {
+    const curActiveId = latestRef.current.activeProjectId;
+    if (curActiveId === 'home') return;
+    if (snapshotId === null) {
+      restoreCurrentHistoryState();
+      return;
+    }
+    setComparingSnapshotId(snapshotId);
+    setProjects(prev => prev.map(p => {
+      if (p.data.id !== curActiveId) return p;
+      const snap = p.snapshots.find(s => s.id === snapshotId);
+      if (!snap) return p;
+      const hydrated = ensureProjectHydrated(snap.state);
+      markFramesBuffersShared(hydrated.frames);
+      return {
+        ...p,
+        data: mergeUIState(hydrated, p.data),
+      };
+    }));
+  };
+
+  const renameSnapshot = (snapshotId: string, name: string, note?: string) => {
+    const curActiveId = latestRef.current.activeProjectId;
+    const trimmed = name.trim();
+    if (curActiveId === 'home' || !trimmed) return;
+    setProjects(prev => prev.map(p => {
+      if (p.data.id !== curActiveId) return p;
+      return {
+        ...p,
+        snapshots: p.snapshots.map(s =>
+          s.id === snapshotId
+            ? { ...s, name: trimmed, note: note !== undefined ? (note.trim() || undefined) : s.note }
+            : s
+        ),
+      };
+    }));
+  };
+
+  const deleteSnapshot = (snapshotId: string) => {
+    const curActiveId = latestRef.current.activeProjectId;
+    if (curActiveId === 'home') return;
+    const wasComparing = comparingSnapshotRef.current === snapshotId;
+    if (wasComparing) {
+      setComparingSnapshotId(null);
+    }
+    setProjects(prev => prev.map(p => {
+      if (p.data.id !== curActiveId) return p;
+      const nextSnapshots = p.snapshots.filter(s => s.id !== snapshotId);
+      if (wasComparing) {
+        const materialized = materializeHistoryState(p.history, p.historyIndex);
+        return {
+          ...p,
+          data: materialized ? mergeUIState(materialized, p.data) : p.data,
+          snapshots: nextSnapshots,
+        };
+      }
+      return { ...p, snapshots: nextSnapshots };
+    }));
+  };
+
+  const switchHistoryBranch = (forkIndex: number, branchId: string, jumpOffset?: number) => {
+    const curActiveId = latestRef.current.activeProjectId;
+    if (curActiveId === 'home') return;
+    if (comparingSnapshotRef.current !== null) {
+      setComparingSnapshotId(null);
+    }
+    setProjects(prev => prev.map(p => {
+      if (p.data.id !== curActiveId) return p;
+      const switched = switchHistoryBranchEntries(
+        p.history,
+        forkIndex,
+        branchId,
+        p.lastSavedHistoryIndex
+      );
+      if (!switched) return p;
+      const desiredIndex =
+        typeof jumpOffset === 'number'
+          ? Math.max(forkIndex + 1, Math.min(forkIndex + 1 + jumpOffset, switched.history.length - 1))
+          : switched.targetIndex;
+      const materialized = materializeHistoryState(switched.history, desiredIndex);
+      if (!materialized) return p;
+      markFramesBuffersShared(materialized.frames);
+      return {
+        ...p,
+        data: mergeUIState(materialized, p.data),
+        history: switched.history,
+        historyIndex: desiredIndex,
+        lastSavedHistoryIndex: switched.lastSavedHistoryIndex,
+      };
+    }));
+  };
+
+  const deleteHistoryBranch = (forkIndex: number, branchId: string) => {
+    const curActiveId = latestRef.current.activeProjectId;
+    if (curActiveId === 'home') return;
+    setProjects(prev => prev.map(p => {
+      if (p.data.id !== curActiveId) return p;
+      const nextHistory = deleteHistoryBranchEntry(p.history, forkIndex, branchId);
+      if (nextHistory === p.history) return p;
+      return { ...p, history: nextHistory };
+    }));
+  };
+
+  const purgeFutureHistory = (afterIndex?: number) => {
+    const curActiveId = latestRef.current.activeProjectId;
+    if (curActiveId === 'home') return;
+    if (comparingSnapshotRef.current !== null) {
+      setComparingSnapshotId(null);
+    }
+    setProjects(prev => prev.map(p => {
+      if (p.data.id !== curActiveId) return p;
+      const cutAt = typeof afterIndex === 'number' ? afterIndex : p.historyIndex;
+      if (cutAt >= p.history.length - 1) return p;
+      const purged = purgeFutureEntries(p.history, cutAt, p.lastSavedHistoryIndex);
+      const nextIndex = Math.min(p.historyIndex, purged.history.length - 1);
+      const nextData =
+        nextIndex !== p.historyIndex
+          ? (() => {
+              const mat = materializeHistoryState(purged.history, nextIndex);
+              return mat ? mergeUIState(mat, p.data) : p.data;
+            })()
+          : p.data;
+      return {
+        ...p,
+        data: nextData,
+        history: purged.history,
+        historyIndex: nextIndex,
+        lastSavedHistoryIndex: purged.lastSavedHistoryIndex,
+      };
+    }));
+  };
+
+  const clearHistory = () => {
+    const curActiveId = latestRef.current.activeProjectId;
+    if (curActiveId === 'home') return;
+    if (comparingSnapshotRef.current !== null) {
+      setComparingSnapshotId(null);
+    }
+    setProjects(prev => prev.map(p => {
+      if (p.data.id !== curActiveId) return p;
+      const materialized = materializeHistoryState(p.history, p.historyIndex) ?? p.data;
+      const hydrated = ensureProjectHydrated(materialized);
+      markFramesBuffersShared(hydrated.frames);
+      const isClean = p.historyIndex === p.lastSavedHistoryIndex;
+      const baseEntry: HistoryEntry = {
+        id: createHistoryId('step'),
+        kind: 'snapshot',
+        state: hydrated,
+        action: 'History Base',
+        timestamp: Date.now(),
+      };
+      return {
+        ...p,
+        data: mergeUIState(hydrated, p.data),
+        history: [baseEntry],
+        historyIndex: 0,
+        lastSavedHistoryIndex: isClean ? 0 : -1,
+      };
+    }));
+  };
+
+  const jumpToLastSaved = () => {
+    const { activeProjectId: curActiveId, activeInstance: inst } = latestRef.current;
+    if (curActiveId === 'home') return;
+    if (inst.lastSavedHistoryIndex >= 0 && inst.lastSavedHistoryIndex < inst.history.length) {
+      jumpToHistory(inst.lastSavedHistoryIndex);
+      return;
+    }
+    const inBranch = findSavedStateInBranches(inst.history);
+    if (inBranch) {
+      switchHistoryBranch(inBranch.forkIndex, inBranch.branchId, inBranch.savedOffset);
+    }
+  };
+
+  const updateHistorySettings = (patch: Partial<HistorySettings>) => {
+    const next = normalizeHistorySettings({ ...historySettingsRef.current, ...patch });
+    historySettingsRef.current = next;
+    saveHistorySettings(next);
+    setHistorySettings(next);
+
+    setProjects(prev => prev.map(p => {
+      if (p.history.length <= next.maxEntries) return p;
+      const trimmed = p.history.slice();
+      let nextIndex = p.historyIndex;
+      let nextSaved = p.lastSavedHistoryIndex;
+      while (trimmed.length > next.maxEntries && nextIndex > 0) {
+        shiftHistoryBase(trimmed);
+        nextIndex--;
+        if (nextSaved >= 0) nextSaved--;
+      }
+      return {
+        ...p,
+        history: trimmed,
+        historyIndex: nextIndex,
+        lastSavedHistoryIndex: nextSaved,
       };
     }));
   };
@@ -5239,6 +5642,17 @@ export function useProject() {
     redo,
     jumpToHistory,
     restoreCurrentHistoryState,
+    createSnapshot,
+    restoreSnapshot,
+    previewSnapshot,
+    renameSnapshot,
+    deleteSnapshot,
+    switchHistoryBranch,
+    deleteHistoryBranch,
+    purgeFutureHistory,
+    clearHistory,
+    jumpToLastSaved,
+    updateHistorySettings,
     setColorMode,
     getActiveState,
     getActiveHistoryInfo,
@@ -5354,9 +5768,25 @@ export function useProject() {
     redo,
     jumpToHistory,
     restoreCurrentHistoryState,
+    createSnapshot,
+    restoreSnapshot,
+    previewSnapshot,
+    renameSnapshot,
+    deleteSnapshot,
+    switchHistoryBranch,
+    deleteHistoryBranch,
+    purgeFutureHistory,
+    clearHistory,
+    jumpToLastSaved,
+    updateHistorySettings,
     setColorMode,
-    history: activeInstance.history, 
-    historyIndex: activeInstance.historyIndex, 
+    history: activeInstance.history,
+    historyIndex: activeInstance.historyIndex,
+    lastSavedHistoryIndex: activeInstance.lastSavedHistoryIndex,
+    snapshots: activeInstance.snapshots,
+    comparingSnapshotId,
+    historyBytes: estimateHistoryBytes(activeInstance.history, activeInstance.snapshots),
+    historySettings,
     getActiveState,
     getActiveHistoryInfo,
     addFrame,

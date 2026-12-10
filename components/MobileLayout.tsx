@@ -110,6 +110,11 @@ interface MobileLayoutProps {
   recentProjects: any[];
   history: any[];
   historyIndex: number;
+  lastSavedHistoryIndex?: number;
+  snapshots?: any[];
+  comparingSnapshotId?: string | null;
+  historyBytes?: number;
+  historySettings?: any;
   canUndo: boolean;
   canRedo: boolean;
   canvasTools: any;
@@ -217,6 +222,11 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
   recentProjects,
   history,
   historyIndex,
+  lastSavedHistoryIndex,
+  snapshots,
+  comparingSnapshotId,
+  historyBytes,
+  historySettings,
   canUndo,
   canRedo,
   canvasTools,
@@ -1685,7 +1695,23 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
                 density="touch"
                 history={history}
                 historyIndex={historyIndex}
+                lastSavedHistoryIndex={lastSavedHistoryIndex}
+                snapshots={snapshots}
+                comparingSnapshotId={comparingSnapshotId}
+                historyBytes={historyBytes}
+                historySettings={historySettings}
                 onJumpToHistory={projectActions.jumpToHistory}
+                onCreateSnapshot={projectActions.createSnapshot}
+                onRestoreSnapshot={projectActions.restoreSnapshot}
+                onPreviewSnapshot={projectActions.previewSnapshot}
+                onRenameSnapshot={projectActions.renameSnapshot}
+                onDeleteSnapshot={projectActions.deleteSnapshot}
+                onSwitchHistoryBranch={projectActions.switchHistoryBranch}
+                onDeleteHistoryBranch={projectActions.deleteHistoryBranch}
+                onPurgeFutureHistory={projectActions.purgeFutureHistory}
+                onClearHistory={projectActions.clearHistory}
+                onJumpToLastSaved={projectActions.jumpToLastSaved}
+                onUpdateHistorySettings={projectActions.updateHistorySettings}
                 className="h-full w-full flex-1"
               />
             )}
@@ -2134,6 +2160,11 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
   recentProjects,
   history,
   historyIndex,
+  lastSavedHistoryIndex,
+  snapshots,
+  comparingSnapshotId,
+  historyBytes,
+  historySettings,
   canUndo,
   canRedo,
   canvasTools,
@@ -2201,6 +2232,11 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
           recentProjects={recentProjects}
           history={history}
           historyIndex={historyIndex}
+          lastSavedHistoryIndex={lastSavedHistoryIndex}
+          snapshots={snapshots}
+          comparingSnapshotId={comparingSnapshotId}
+          historyBytes={historyBytes}
+          historySettings={historySettings}
           canUndo={canUndo}
           canRedo={canRedo}
           canvasTools={canvasTools}
