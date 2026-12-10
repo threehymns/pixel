@@ -14,6 +14,7 @@ export function useKeyboard(
       applyCrop?: () => void;
       cancelCrop?: () => void;
       nudgeCrop?: (dx: number, dy: number, resize?: boolean) => void;
+      setQuickOpacity?: (digit: string) => void;
   }
 ) {
   const commandsRef = useRef(commands);
@@ -98,6 +99,24 @@ export function useKeyboard(
               });
               return;
           }
+      }
+
+      // Quick numeric layer opacity (1-9 = 10%-90%, 0 = 100%, two rapid digits = exact %) on Move tool
+      if (
+        curState.tool === 'move' &&
+        !isInput &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        /^[0-9]$/.test(e.key)
+      ) {
+        const targetEl = e.target instanceof HTMLElement ? e.target : null;
+        if (!targetEl?.closest('[contenteditable="true"], [role="slider"], [role="spinbutton"], [role="textbox"]')) {
+          e.preventDefault();
+          curActions.setQuickOpacity?.(e.key);
+          return;
+        }
       }
 
       // Escape when idle clears active selection (active drags/poly-lasso call preventDefault first)

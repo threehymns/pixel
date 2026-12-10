@@ -15,14 +15,16 @@ import {
 import { ModalShell } from './ui/dialog';
 import { CustomCheckbox } from './ui/checkbox';
 import { CustomSlider } from './ui/slider';
-import { StudioSelect } from './ui/select';
 import { Input } from './ui/input';
 import { Textarea } from './ui/textarea';
 import { Button, IconButton } from './ui/button';
 import { Field, FieldLabel } from './ui/field';
 import { StudioNumberInput } from './ui/number-input';
 import { ColorSwatchField } from './ui/color-picker';
+import { Toggle } from './ui/toggle';
+import { Toolbar } from './ui/toolbar';
 import { AlphaLockIcon } from './layers/AlphaLockIcon';
+import { BlendModePicker } from './layers/BlendModePicker';
 import { cn } from '../lib/utils';
 
 export interface LayerPropertiesDialogProps {
@@ -34,28 +36,6 @@ export interface LayerPropertiesDialogProps {
   onRevertPreview?: (id: string, snapshot: Partial<Layer>) => void;
   isEmbedded?: boolean;
 }
-
-const BLEND_MODES: { value: LayerBlendMode; label: string }[] = [
-  { value: 'normal', label: 'Normal' },
-  { value: 'multiply', label: 'Multiply' },
-  { value: 'screen', label: 'Screen' },
-  { value: 'overlay', label: 'Overlay' },
-  { value: 'darken', label: 'Darken' },
-  { value: 'lighten', label: 'Lighten' },
-  { value: 'color-dodge', label: 'Color Dodge' },
-  { value: 'color-burn', label: 'Color Burn' },
-  { value: 'hard-light', label: 'Hard Light' },
-  { value: 'soft-light', label: 'Soft Light' },
-  { value: 'difference', label: 'Difference' },
-  { value: 'exclusion', label: 'Exclusion' },
-  { value: 'hue', label: 'Hue' },
-  { value: 'saturation', label: 'Saturation' },
-  { value: 'color', label: 'Color' },
-  { value: 'luminosity', label: 'Luminosity' },
-  { value: 'addition', label: 'Addition' },
-  { value: 'subtract', label: 'Subtract' },
-  { value: 'divide', label: 'Divide' },
-];
 
 const rgbToHex = (c?: { r: number; g: number; b: number }) =>
   c
@@ -260,15 +240,17 @@ export const LayerPropertiesDialogContent: React.FC<{
         <div className="grid grid-cols-3 items-center gap-2">
           <FieldLabel>Blend Mode</FieldLabel>
           <div className="col-span-2">
-            <StudioSelect<LayerBlendMode>
+            <BlendModePicker
               value={blendMode}
-              options={BLEND_MODES}
-              onValueChange={(next) => {
+              onPreview={(mode) => {
+                emitPreview({ blendMode: mode ?? blendMode });
+              }}
+              onChange={(next) => {
                 setBlendMode(next);
                 emitPreview({ blendMode: next });
               }}
-              className="h-7"
-              aria-label="Layer blend mode"
+              ariaLabel="Layer properties blend mode"
+              className="h-7 w-full"
             />
           </div>
         </div>
@@ -307,44 +289,49 @@ export const LayerPropertiesDialogContent: React.FC<{
 
         <div className="grid grid-cols-3 items-center gap-2">
           <FieldLabel>Color Tag</FieldLabel>
-          <div className="col-span-2 flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => {
+          <Toolbar
+            aria-label="Layer color tag"
+            className="col-span-2 flex-wrap items-center gap-1.5"
+          >
+            <Toggle
+              pressed={!colorTag}
+              onPressedChange={() => {
                 setColorTag(undefined);
                 emitPreview({ colorTag: undefined });
               }}
-              className={cn(
-                'rounded-sm border px-1.5 py-0.5 text-[11px] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                !colorTag
-                  ? 'border-primary bg-primary/15 font-medium text-foreground'
-                  : 'border-border text-muted-foreground hover:text-foreground'
-              )}
+              variant="tint"
+              size="xs"
+              aria-label="No color tag"
+              className="h-5 px-1.5 text-[11px]"
             >
               None
-            </button>
-            {ENTITY_COLOR_TAGS.map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                aria-label={t.label}
-                aria-pressed={colorTag === t.id}
-                onClick={() => {
-                  setColorTag(t.id);
-                  emitPreview({ colorTag: t.id });
-                }}
-                className={cn(
-                  'relative flex h-4 w-4 items-center justify-center rounded-full border transition-transform cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                  colorTag === t.id
-                    ? 'scale-110 border-foreground ring-2 ring-primary ring-offset-1 ring-offset-popover'
-                    : 'border-border-strong hover:scale-105'
-                )}
-                style={{ backgroundColor: t.hex }}
-              >
-                {colorTag === t.id && <Check size={10} className="text-white" />}
-              </button>
-            ))}
-          </div>
+            </Toggle>
+            {ENTITY_COLOR_TAGS.map((t) => {
+              const isSelected = colorTag === t.id || colorTag === t.hex;
+              return (
+                <Toggle
+                  key={t.id}
+                  pressed={isSelected}
+                  onPressedChange={() => {
+                    setColorTag(t.id);
+                    emitPreview({ colorTag: t.id });
+                  }}
+                  variant="tint"
+                  size="xs"
+                  aria-label={`Color tag ${t.label}`}
+                  className={cn(
+                    'relative h-4 w-4 p-0 rounded-full border transition-transform',
+                    isSelected
+                      ? 'scale-110 border-foreground ring-2 ring-primary ring-offset-1 ring-offset-popover'
+                      : 'border-border-strong hover:scale-105'
+                  )}
+                  style={{ backgroundColor: t.hex }}
+                >
+                  {isSelected && <Check size={10} className="text-white" aria-hidden="true" />}
+                </Toggle>
+              );
+            })}
+          </Toolbar>
         </div>
 
         <div className="flex flex-col gap-1.5 border-t border-border pt-2.5">

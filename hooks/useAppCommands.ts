@@ -21,7 +21,10 @@ interface UseAppCommandsProps {
         ungroupSelectedLayers?: () => void;
         toggleCollapseAllGroups?: () => void;
         toggleAlphaLock?: (ids?: string[]) => void;
+        restoreSolo?: () => void;
+        soloTargetId?: string | null;
         showAllLayers?: () => void;
+        cycleBlendMode?: (delta: 1 | -1) => void;
         mergeDown?: (layerId?: string) => void;
         mergeSelectedLayers?: () => void;
         mergeVisibleLayers?: () => void;
@@ -396,6 +399,27 @@ export function useAppCommands({
         {
             id: 'layer.selectBelow', label: 'Select Layer Below', category: 'Layer', hotkey: 'Alt+[', keys: ['Alt+['],
             perform: () => latestRef.current.projectActions.selectAdjacentLayer?.('down', false)
+        },
+        {
+            id: 'layer.extendSelectAbove', label: 'Extend Layer Selection Above', category: 'Layer', hotkey: 'Alt+Shift+]', keys: ['Alt+Shift+}', 'Alt+Shift+]'],
+            perform: () => latestRef.current.projectActions.selectAdjacentLayer?.('up', true)
+        },
+        {
+            id: 'layer.extendSelectBelow', label: 'Extend Layer Selection Below', category: 'Layer', hotkey: 'Alt+Shift+[', keys: ['Alt+Shift+{', 'Alt+Shift+['],
+            perform: () => latestRef.current.projectActions.selectAdjacentLayer?.('down', true)
+        },
+        {
+            id: 'layer.nextBlendMode', label: 'Next Layer Blend Mode', category: 'Layer', hotkey: 'Shift++', keys: ['Shift++', 'Shift+='],
+            perform: () => latestRef.current.projectActions.cycleBlendMode?.(1)
+        },
+        {
+            id: 'layer.prevBlendMode', label: 'Previous Layer Blend Mode', category: 'Layer', hotkey: 'Shift+-', keys: ['Shift+_', 'Shift+-'],
+            perform: () => latestRef.current.projectActions.cycleBlendMode?.(-1)
+        },
+        {
+            id: 'layer.restoreSolo', label: 'Restore Visibility (Unsolo)', category: 'Layer',
+            perform: () => latestRef.current.projectActions.restoreSolo?.(),
+            disabled: !projectActions.soloTargetId
         },
         {
             id: 'layer.clear', label: 'Clear Active Layer', category: 'Layer',

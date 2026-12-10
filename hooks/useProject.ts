@@ -44,6 +44,14 @@ import {
   applyOutlineEffectAsync,
 } from '../utils/asepriteWorkerClient';
 import {
+  computeAdjacentLayerSelection,
+  computeQuickOpacity,
+  computeStackMoveTarget,
+  getBlendModeLabel,
+  getNextBlendMode,
+  QuickOpacityBuffer,
+} from '../components/layers/layerUtils';
+import {
   buildLayerPatchFromRect,
   createAliasedPixelGridView,
   extractRectPatch,
@@ -563,8 +571,29 @@ export function useProject() {
 
   const setProjects = (updater: (prev: ProjectInstance[]) => ProjectInstance[]) => {
     setProjectStore(prevStore => {
-      const nextProjects = updater(prevStore.projects);
-      if (nextProjects === prevStore.projects) return prevStore;
+      const rawNext = updater(prevStore.projects);
+      if (rawNext === prevStore.projects) return prevStore;
+      let nextProjects = rawNext;
+      if (rawNext.length > 1) {
+        const seen = new Set<string>();
+        let hasDup = false;
+        for (let i = 0; i < rawNext.length; i++) {
+          const id = rawNext[i].data.id;
+          if (seen.has(id)) {
+            hasDup = true;
+            break;
+          }
+          seen.add(id);
+        }
+        if (hasDup) {
+          seen.clear();
+          nextProjects = rawNext.filter(p => {
+            if (seen.has(p.data.id)) return false;
+            seen.add(p.data.id);
+            return true;
+          });
+        }
+      }
       return {
         projects: nextProjects,
         tabs: deriveProjectTabs(nextProjects, prevStore.tabs),
@@ -591,7 +620,13 @@ export function useProject() {
     getRecentProjects()
       .then(recents => {
         if (isMounted) {
-          setRecentProjects(recents);
+          const seen = new Set<string>();
+          const uniqueRecents = recents.filter(r => {
+            if (seen.has(r.id)) return false;
+            seen.add(r.id);
+            return true;
+          });
+          setRecentProjects(uniqueRecents);
         }
       })
       .catch(e => {
@@ -638,6 +673,8 @@ export function useProject() {
       });
   };
 
+  const pendingRecentLoadsRef = useRef<Set<string>>(new Set());
+
   const loadRecentProject = async (recent: RecentProject) => {
     // Check if already open by ID
     const existing = latestRef.current.projects.find(p => p.data.id === recent.id);
@@ -645,6 +682,11 @@ export function useProject() {
       setActiveProjectId(existing.data.id);
       return;
     }
+
+    if (pendingRecentLoadsRef.current.has(recent.id)) {
+      return;
+    }
+    pendingRecentLoadsRef.current.add(recent.id);
 
     const initialData: ProjectState | null = recent.data || null;
     try {
@@ -667,15 +709,22 @@ export function useProject() {
       persistedDocsRef.current.set(newProjectState.id, makeDocSignature(newProjectState));
       markFramesBuffersShared(newProjectState.frames);
       
-      setProjects(prev => [...prev, {
-        data: newProjectState,
-        history: [{ kind: 'snapshot', state: newProjectState, action: 'Open Recent', timestamp: Date.now() }],
-        historyIndex: 0,
-        lastSavedHistoryIndex: 0
-      }]);
+      setProjects(prev => {
+        if (prev.some(p => p.data.id === newProjectState.id)) {
+          return prev;
+        }
+        return [...prev, {
+          data: newProjectState,
+          history: [{ kind: 'snapshot', state: newProjectState, action: 'Open Recent', timestamp: Date.now() }],
+          historyIndex: 0,
+          lastSavedHistoryIndex: 0
+        }];
+      });
       setActiveProjectId(newProjectState.id);
     } catch (e) {
       console.error("Failed to load recent project", e);
+    } finally {
+      pendingRecentLoadsRef.current.delete(recent.id);
     }
   };
 
@@ -809,6 +858,10 @@ export function useProject() {
   const soloSnapshotRef = useRef<
     Map<string, { targetId: string; prevVisibility: Record<string, boolean> }>
   >(new Map());
+  const [, setSoloSnapshotVersion] = useState(0);
+  const bumpSoloVersion = () => setSoloSnapshotVersion((v) => v + 1);
+  const layerSelectionAnchorRef = useRef<Map<string, string>>(new Map());
+  const quickOpacityBufferRef = useRef<QuickOpacityBuffer | null>(null);
 
   const createProject = (config?: { width: number, height: number, colorMode: ColorMode, title?: string, paletteId?: string }) => {
     const w = config?.width ?? INITIAL_STATE.width;
@@ -819,7 +872,7 @@ export function useProject() {
       ? INITIAL_STATE.paletteLibrary.find(p => p.id === config.paletteId)
       : undefined;
     
-    const id = `project-${Date.now()}`;
+    const id = `project-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const newProject: ProjectState = {
       ...INITIAL_STATE,
       id,
@@ -2188,7 +2241,7 @@ export function useProject() {
       return;
     }
     if ('visible' in updates) {
-      soloSnapshotRef.current.delete(activeProjectId);
+      if (soloSnapshotRef.current.delete(activeProjectId)) bumpSoloVersion();
     }
     updateState(
       { ...state, layers: newLayers },
@@ -2208,7 +2261,7 @@ export function useProject() {
     });
     if (!anyChanged) return;
     if ('visible' in updates) {
-      soloSnapshotRef.current.delete(activeProjectId);
+      if (soloSnapshotRef.current.delete(activeProjectId)) bumpSoloVersion();
     }
     updateState(
       { ...state, layers: newLayers },
@@ -2245,7 +2298,6 @@ export function useProject() {
 
     const parentMap = getLayerParentMap(state.layers);
     const keepVisible = new Set<string>([id]);
-    // Ensure all ancestors are visible so a soloed child inside a group is actually visible
     let curr: Layer | undefined = target;
     const visited = new Set<string>();
     while (curr) {
@@ -2259,7 +2311,6 @@ export function useProject() {
         break;
       }
     }
-    // If soloing a group, keep its descendants visible too
     if (target.type === 'group') {
       getGroupChildren(id, state.layers).forEach(d => keepVisible.add(d.id));
     }
@@ -2275,22 +2326,28 @@ export function useProject() {
         visible: saved.prevVisibility[l.id] ?? true,
       }));
       soloSnapshotRef.current.delete(activeProjectId);
+      bumpSoloVersion();
       updateState({ ...state, layers: restoredLayers }, { action: 'Restore Layer Visibility' });
       return;
     }
 
     if (isCurrentlySoloed && !saved) {
-      // Already isolated without a saved snapshot: show all layers cleanly
       const allVisible = state.layers.map(l => ({ ...l, visible: true }));
       updateState({ ...state, layers: allVisible }, { action: 'Show All Layers' });
       return;
     }
 
-    const prevVisibility: Record<string, boolean> = {};
-    state.layers.forEach(l => {
-      prevVisibility[l.id] = l.visible;
-    });
+    // Preserve original pre-solo visibility if switching solo directly from another soloed layer.
+    const prevVisibility: Record<string, boolean> = saved
+      ? { ...saved.prevVisibility }
+      : {};
+    if (!saved) {
+      state.layers.forEach(l => {
+        prevVisibility[l.id] = l.visible;
+      });
+    }
     soloSnapshotRef.current.set(activeProjectId, { targetId: id, prevVisibility });
+    bumpSoloVersion();
 
     const soloedLayers = state.layers.map(l => ({
       ...l,
@@ -2299,13 +2356,50 @@ export function useProject() {
     updateState({ ...state, layers: soloedLayers }, { action: `Solo Layer: ${target.name}` });
   };
 
+  const restoreSolo = () => {
+    const { activeProjectId, state } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    const saved = soloSnapshotRef.current.get(activeProjectId);
+    if (!saved) {
+      showAllLayers();
+      return;
+    }
+    const restoredLayers = state.layers.map(l => ({
+      ...l,
+      visible: saved.prevVisibility[l.id] ?? true,
+    }));
+    soloSnapshotRef.current.delete(activeProjectId);
+    bumpSoloVersion();
+    updateState({ ...state, layers: restoredLayers }, { action: 'Restore Layer Visibility' });
+  };
+
   const showAllLayers = () => {
     const { activeProjectId, state } = latestRef.current;
     if (activeProjectId === 'home') return;
     if (state.layers.every(l => l.visible)) return;
-    soloSnapshotRef.current.delete(activeProjectId);
+    if (soloSnapshotRef.current.delete(activeProjectId)) bumpSoloVersion();
     const newLayers = state.layers.map(l => (l.visible ? l : { ...l, visible: true }));
     updateState({ ...state, layers: newLayers }, { action: 'Show All Layers' });
+  };
+
+  const cycleBlendMode = (delta: 1 | -1) => {
+    const { activeProjectId, state } = latestRef.current;
+    if (activeProjectId === 'home' || state.layers.length === 0) return;
+    const ids = state.selectedLayerIds.length > 0 ? state.selectedLayerIds : [state.activeLayerId];
+    const active = state.layers.find((l) => l.id === state.activeLayerId);
+    const currentMode = active?.blendMode ?? 'normal';
+    const nextMode = getNextBlendMode(currentMode, delta);
+    updateLayers(ids, { blendMode: nextMode }, `Blend Mode: ${getBlendModeLabel(nextMode)}`);
+  };
+
+  const setQuickOpacity = (digit: string) => {
+    const { activeProjectId, state } = latestRef.current;
+    if (activeProjectId === 'home' || state.layers.length === 0) return;
+    const res = computeQuickOpacity(digit, quickOpacityBufferRef.current, Date.now());
+    if (!res) return;
+    quickOpacityBufferRef.current = res.nextBuffer;
+    const ids = state.selectedLayerIds.length > 0 ? state.selectedLayerIds : [state.activeLayerId];
+    updateLayers(ids, { opacity: res.opacity }, `Opacity ${res.opacity}%`);
   };
 
   const groupSelectedLayers = () => {
@@ -2510,12 +2604,32 @@ export function useProject() {
   const reorderLayers = (
     draggedInput: string | string[],
     tId: string,
-    pos: 'before' | 'after' | 'inside' | 'outside' | 'root-bottom'
+    pos: 'before' | 'after' | 'inside' | 'outside' | 'root-bottom',
+    options?: { duplicate?: boolean }
   ) => {
-    const { activeProjectId, state } = latestRef.current;
+    const { activeProjectId, state: rawState } = latestRef.current;
     if (activeProjectId === 'home') return;
 
-    const rawDraggedIds = Array.isArray(draggedInput) ? draggedInput : [draggedInput];
+    const isDuplicate = Boolean(options?.duplicate);
+    let workingState = rawState;
+    let effectiveDraggedInput = Array.isArray(draggedInput) ? draggedInput : [draggedInput];
+
+    if (isDuplicate) {
+      const hydrated = ensureProjectHydrated(rawState);
+      const dup = duplicateLayerSubtrees(hydrated, effectiveDraggedInput);
+      if (!dup) return;
+      workingState = {
+        ...hydrated,
+        layers: dup.newLayers,
+        frames: dup.newFrames,
+        activeLayerId: dup.newRootIds[dup.newRootIds.length - 1],
+        selectedLayerIds: dup.newRootIds,
+      };
+      effectiveDraggedInput = dup.newRootIds;
+    }
+
+    const state = workingState;
+    const rawDraggedIds = effectiveDraggedInput;
     const draggedRootIds = rawDraggedIds.filter(
       id =>
         state.layers.some(l => l.id === id) &&
@@ -2644,10 +2758,11 @@ export function useProject() {
       }
     }
 
+    const verb = isDuplicate ? 'Duplicate & Move' : 'Reorder';
     const label =
       draggedRootIds.length === 1
-        ? `Reorder ${state.layers.find(l => l.id === draggedRootIds[0])?.name ?? 'Layer'}`
-        : `Reorder ${draggedRootIds.length} Layers`;
+        ? `${verb} ${state.layers.find(l => l.id === draggedRootIds[0])?.name ?? 'Layer'}`
+        : `${verb} ${draggedRootIds.length} Layers`;
 
     updateState({ ...state, layers: newLayers }, { action: label });
   };
@@ -2658,15 +2773,70 @@ export function useProject() {
     const state = ensureProjectHydrated(rawState);
     const targetId = layerId ?? state.activeLayerId;
     const topIdx = state.layers.findIndex(l => l.id === targetId);
-    if (topIdx <= 0) {
-      toast.info('No layer below to merge down into');
-      return;
-    }
+    if (topIdx === -1) return;
 
     const parentMap = getLayerParentMap(state.layers);
     const topLayer = state.layers[topIdx];
     if (topLayer.type === 'group') {
-      toast.info('Use Merge Selected to rasterize a group');
+      const descendants = getGroupChildren(topLayer.id, state.layers);
+      const groupMembers = [topLayer, ...descendants];
+      if (groupMembers.some(l => isLayerEffectivelyLocked(l, state.layers, parentMap))) {
+        toast.info('Unlock the group and its layers before merging');
+        return;
+      }
+      const memberIds = new Set(groupMembers.map(l => l.id));
+      const pixelMembers = descendants.filter(l => l.type !== 'group');
+      const newId = `layer-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const mergedGroupLayer: Layer = {
+        id: newId,
+        name: topLayer.name,
+        visible: topLayer.visible,
+        locked: false,
+        opacity: topLayer.opacity,
+        blendMode: topLayer.blendMode,
+        parentId: topLayer.parentId ?? null,
+        childLevel: topLayer.childLevel ?? 0,
+        colorTag: topLayer.colorTag,
+      };
+      const newFrames = state.frames.map(frame => {
+        const mergedGrid = compositeLayersToPixelGrid(
+          pixelMembers,
+          state.layers,
+          frame.layerData,
+          state.width,
+          state.height,
+          state.colorMode,
+          state.palette,
+          true
+        );
+        const nextLayerData = { ...frame.layerData };
+        memberIds.forEach(id => delete nextLayerData[id]);
+        nextLayerData[newId] = mergedGrid;
+        return { ...frame, layerData: nextLayerData };
+      });
+      const remaining = state.layers.filter(l => !memberIds.has(l.id));
+      const nextAfter = state.layers.slice(topIdx + 1).find(l => !memberIds.has(l.id));
+      const insertIdx = nextAfter ? remaining.findIndex(l => l.id === nextAfter.id) : remaining.length;
+      const newLayers = [
+        ...remaining.slice(0, insertIdx),
+        mergedGroupLayer,
+        ...remaining.slice(insertIdx),
+      ];
+      updateState(
+        {
+          ...state,
+          layers: newLayers,
+          frames: newFrames,
+          activeLayerId: newId,
+          selectedLayerIds: [newId],
+        },
+        { action: `Merge Group: ${topLayer.name}` }
+      );
+      return;
+    }
+
+    if (topIdx <= 0) {
+      toast.info('No layer below to merge down into');
       return;
     }
     if (isLayerEffectivelyLocked(topLayer, state.layers, parentMap)) {
@@ -2978,7 +3148,7 @@ export function useProject() {
       return { ...frame, layerData: { [newId]: flatGrid } };
     });
 
-    soloSnapshotRef.current.delete(activeProjectId);
+    if (soloSnapshotRef.current.delete(activeProjectId)) bumpSoloVersion();
     updateState(
       {
         ...state,
@@ -3051,55 +3221,9 @@ export function useProject() {
     );
     if (roots.length === 0) return;
 
-    // UI order is reversed (index 0 = top of UI stack)
-    const uiOrder = state.layers.slice().reverse();
-    const memberIds = new Set<string>();
-    roots.forEach(id => {
-      memberIds.add(id);
-      const l = state.layers.find(item => item.id === id);
-      if (l?.type === 'group') {
-        getGroupChildren(id, state.layers).forEach(d => memberIds.add(d.id));
-      }
-    });
-
-    if (direction === 'top') {
-      const topOther = uiOrder.find(l => !memberIds.has(l.id));
-      if (topOther) reorderLayers(roots, topOther.id, 'before');
-      return;
-    }
-    if (direction === 'bottom') {
-      reorderLayers(roots, 'root-bottom', 'root-bottom');
-      return;
-    }
-
-    const rootUiIndices = roots
-      .map(id => uiOrder.findIndex(l => l.id === id))
-      .filter(i => i !== -1);
-    if (rootUiIndices.length === 0) return;
-
-    if (direction === 'up') {
-      const minUiIdx = Math.min(...rootUiIndices);
-      for (let i = minUiIdx - 1; i >= 0; i--) {
-        const candidate = uiOrder[i];
-        if (!memberIds.has(candidate.id)) {
-          reorderLayers(roots, candidate.id, 'before');
-          return;
-        }
-      }
-    } else {
-      // Find lowest member in UI order
-      let maxMemberUiIdx = -1;
-      uiOrder.forEach((l, idx) => {
-        if (memberIds.has(l.id) && idx > maxMemberUiIdx) maxMemberUiIdx = idx;
-      });
-      for (let i = maxMemberUiIdx + 1; i < uiOrder.length; i++) {
-        const candidate = uiOrder[i];
-        if (!memberIds.has(candidate.id)) {
-          reorderLayers(roots, candidate.id, 'after');
-          return;
-        }
-      }
-    }
+    const target = computeStackMoveTarget(state.layers, roots, direction);
+    if (!target) return;
+    reorderLayers(roots, target.targetId, target.position);
   };
 
   const selectAdjacentLayer = (direction: 'up' | 'down', extend: boolean = false) => {
@@ -3124,29 +3248,28 @@ export function useProject() {
       return false;
     };
 
-    const visibleUiLayers = state.layers
+    const visibleUiIds = state.layers
       .slice()
       .reverse()
-      .filter(l => !isCollapsedHidden(l));
-    if (visibleUiLayers.length === 0) return;
+      .filter(l => !isCollapsedHidden(l))
+      .map(l => l.id);
 
-    const curIdx = visibleUiLayers.findIndex(l => l.id === state.activeLayerId);
-    const delta = direction === 'up' ? -1 : 1;
-    const nextIdx =
-      curIdx === -1
-        ? 0
-        : Math.max(0, Math.min(visibleUiLayers.length - 1, curIdx + delta));
-    const nextId = visibleUiLayers[nextIdx].id;
-    if (nextId === state.activeLayerId && !extend) return;
-
-    const nextSelection = extend
-      ? Array.from(new Set([...state.selectedLayerIds, nextId]))
-      : [nextId];
+    const savedAnchor = layerSelectionAnchorRef.current.get(activeProjectId) ?? null;
+    const result = computeAdjacentLayerSelection(
+      visibleUiIds,
+      state.activeLayerId,
+      state.selectedLayerIds,
+      savedAnchor,
+      direction,
+      extend
+    );
+    if (!result) return;
+    layerSelectionAnchorRef.current.set(activeProjectId, result.anchorLayerId);
 
     updateState({
       ...state,
-      activeLayerId: nextId,
-      selectedLayerIds: nextSelection,
+      activeLayerId: result.activeLayerId,
+      selectedLayerIds: result.selectedLayerIds,
     });
   };
 
@@ -4796,7 +4919,28 @@ export function useProject() {
       const targetId = layerId ?? state.activeLayerId;
       const frame = state.frames[state.activeFrameIndex];
       if (!frame) return;
-      const layerMask = getLayerNonTransparentSelection(frame.layerData[targetId], state.width, state.height);
+
+      const targetLayer = state.layers.find((l) => l.id === targetId);
+      let layerMask: SelectionMask;
+      if (targetLayer?.type === 'group') {
+        const parentMap = getLayerParentMap(state.layers);
+        const pixelChildren = getGroupChildren(targetId, state.layers).filter(
+          (l) => l.type !== 'group' && isLayerVisible(l, state.layers, parentMap)
+        );
+        layerMask = new SelectionMask(state.width, state.height);
+        for (const child of pixelChildren) {
+          const childMask = getLayerNonTransparentSelection(
+            frame.layerData[child.id],
+            state.width,
+            state.height
+          );
+          if (childMask.size > 0) {
+            layerMask = layerMask.size === 0 ? childMask : layerMask.union(childMask);
+          }
+        }
+      } else {
+        layerMask = getLayerNonTransparentSelection(frame.layerData[targetId], state.width, state.height);
+      }
 
       let nextSelection: SelectionMask;
       const prev = state.selection;
@@ -4813,7 +4957,7 @@ export function useProject() {
       const finalSelection = nextSelection.size > 0 ? nextSelection : null;
       updateState(
         { ...state, selection: finalSelection },
-        { action: 'Select Layer Pixels' }
+        { action: targetLayer?.type === 'group' ? 'Select Group Pixels' : 'Select Layer Pixels' }
       );
   };
 
@@ -5135,7 +5279,10 @@ export function useProject() {
     updateLayers,
     toggleAlphaLock,
     soloLayer,
+    restoreSolo,
     showAllLayers,
+    cycleBlendMode,
+    setQuickOpacity,
     mergeDown,
     mergeSelectedLayers,
     mergeVisibleLayers,
@@ -5249,7 +5396,11 @@ export function useProject() {
     updateLayers,
     toggleAlphaLock,
     soloLayer,
+    restoreSolo,
+    soloTargetId: soloSnapshotRef.current.get(activeProjectId)?.targetId ?? null,
     showAllLayers,
+    cycleBlendMode,
+    setQuickOpacity,
     mergeDown,
     mergeSelectedLayers,
     mergeVisibleLayers,

@@ -676,6 +676,7 @@ export default function App() {
     applyCrop: cropSession.applyCrop,
     cancelCrop: cropSession.cancelCrop,
     nudgeCrop: cropSession.nudgeCrop,
+    setQuickOpacity: projectActions.setQuickOpacity,
   });
 
   const selBox = state.selection?.getBoundingBox() ?? null;
