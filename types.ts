@@ -139,6 +139,12 @@ export interface SymmetryConfig {
   y: boolean; // Horizontal axis (vertical symmetry)
 }
 
+export interface ToolPresetSnapshot {
+  brushSize: number;
+  brushShape: 'square' | 'circle';
+  brushOpacity?: number;
+}
+
 export interface ProjectState {
   id: string; // Unique Project ID
   title: string; // Project Name for Tab
@@ -171,6 +177,8 @@ export interface ProjectState {
   brushSize: number;
   brushShape: 'square' | 'circle';
   brushOpacity?: number; // 1 to 100 (RGBA non-stacking stroke opacity)
+  toolSettings?: Partial<Record<ToolType, ToolPresetSnapshot>>;
+  linkBrushAcrossTools?: boolean;
   fillContiguous: boolean;
   fillTolerance?: number; // 0 to 255 color tolerance for Paint Bucket
   fillSampleAllLayers?: boolean; // Sample composited visible layers for Paint Bucket

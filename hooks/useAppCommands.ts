@@ -6,6 +6,10 @@ import { SelectionMask } from '../utils';
 import { TIMELINE_PLAYBACK_TOGGLE_EVENT } from '../components/Timeline';
 import { BUILT_IN_PRESETS } from '../components/workspace/workspacePresets';
 import { UiVisibilityMode } from '../components/workspace/workspaceTypes';
+import {
+  resetActiveToolSettings,
+  resetAllToolSettings,
+} from '../components/tools/toolConfig';
 
 interface UseAppCommandsProps {
     state: ProjectState;
@@ -789,6 +793,28 @@ export function useAppCommands({
           perform: () => {
             const s = latestRef.current.state;
             latestRef.current.updateState({ ...s, brushSize: Math.max(MIN_BRUSH_SIZE, s.brushSize - 5) });
+          }
+        },
+        {
+          id: 'tool.resetActive', label: 'Reset Active Tool Settings', category: 'Tools',
+          perform: () => {
+            const s = latestRef.current.state;
+            latestRef.current.updateState(resetActiveToolSettings(s));
+          }
+        },
+        {
+          id: 'tool.resetAll', label: 'Reset All Tool Settings', category: 'Tools',
+          perform: () => {
+            const s = latestRef.current.state;
+            latestRef.current.updateState(resetAllToolSettings(s));
+          }
+        },
+        {
+          id: 'tool.toggleLinkBrush', label: 'Link Brush Size Across Tools', category: 'Tools',
+          checked: Boolean(state.linkBrushAcrossTools),
+          perform: () => {
+            const s = latestRef.current.state;
+            latestRef.current.updateState({ ...s, linkBrushAcrossTools: !s.linkBrushAcrossTools });
           }
         },
         {

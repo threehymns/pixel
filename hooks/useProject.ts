@@ -43,6 +43,7 @@ import {
   convertFramesColorModeAsync,
   applyOutlineEffectAsync,
 } from '../utils/asepriteWorkerClient';
+import { reconcileToolSettingsTransition } from '../components/tools/toolConfig';
 import {
   computeAdjacentLayerSelection,
   computeQuickOpacity,
@@ -216,6 +217,8 @@ const UI_FIELDS: (keyof ProjectState)[] = [
     'brushSize',
     'brushShape',
     'brushOpacity',
+    'toolSettings',
+    'linkBrushAcrossTools',
     'fillContiguous',
     'fillTolerance',
     'fillSampleAllLayers',
@@ -1068,10 +1071,15 @@ export function useProject() {
       const newState = typeof updater === 'function' ? updater(p.data) : updater;
       if (newState === p.data && !historyConfig) return p;
 
-      const cleanSelection = SelectionMask.fromAny(newState.selection, newState.width, newState.height);
-      const sanitizedState = newState.selection === cleanSelection
-        ? newState
-        : { ...newState, selection: cleanSelection };
+      const reconciledState = reconcileToolSettingsTransition(p.data, newState);
+      const cleanSelection = SelectionMask.fromAny(
+        reconciledState.selection,
+        reconciledState.width,
+        reconciledState.height
+      );
+      const sanitizedState = reconciledState.selection === cleanSelection
+        ? reconciledState
+        : { ...reconciledState, selection: cleanSelection };
 
       let newHistory = p.history;
       let newIndex = p.historyIndex;

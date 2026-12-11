@@ -1,4 +1,6 @@
 import React from "react";
+import { Toggle } from "./ui/toggle";
+import { ToolbarButton } from "./ui/toolbar";
 import {
   Tooltip,
   TooltipContent,
@@ -7,8 +9,9 @@ import {
 } from "./ui/tooltip";
 import { cn } from "../lib/utils";
 
-interface ToolButtonProps {
-  active: boolean;
+export interface ToolButtonProps {
+  active?: boolean;
+  mode?: "toggle" | "action";
   onClick: () => void;
   icon: React.ReactNode;
   label: string;
@@ -19,7 +22,8 @@ interface ToolButtonProps {
 }
 
 export const ToolButton: React.FC<ToolButtonProps> = ({
-  active,
+  active = false,
+  mode = "toggle",
   onClick,
   icon,
   label,
@@ -27,31 +31,37 @@ export const ToolButton: React.FC<ToolButtonProps> = ({
   disabled = false,
   tooltipSide = "right",
   className = "",
-}) => (
-  <Tooltip>
-    <TooltipTrigger
-      render={
-        <button
-          type="button"
-          onClick={onClick}
-          disabled={disabled}
-          aria-label={label}
-          aria-pressed={active}
-          className={cn(
-            "flex cursor-pointer items-center justify-center rounded-md p-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-35",
-            active
-              ? "bg-primary text-primary-foreground shadow-xs"
-              : "text-muted-foreground hover:bg-accent hover:text-foreground",
-            className
-          )}
-        />
-      }
-    >
-      {icon}
-    </TooltipTrigger>
-    <TooltipContent side={tooltipSide} sideOffset={8}>
-      <span>{label}</span>
-      {shortcut && <TooltipShortcut>{shortcut}</TooltipShortcut>}
-    </TooltipContent>
-  </Tooltip>
-);
+}) => {
+  const triggerControl =
+    mode === "action" ? (
+      <ToolbarButton
+        onClick={onClick}
+        disabled={disabled}
+        aria-label={label}
+        className={cn(
+          "h-7 w-7 p-0 text-muted-foreground hover:bg-accent hover:text-foreground",
+          className
+        )}
+      />
+    ) : (
+      <Toggle
+        pressed={active}
+        onPressedChange={() => onClick()}
+        variant="solid"
+        size="icon-sm"
+        disabled={disabled}
+        aria-label={label}
+        className={cn("h-7 w-7", className)}
+      />
+    );
+
+  return (
+    <Tooltip>
+      <TooltipTrigger render={triggerControl}>{icon}</TooltipTrigger>
+      <TooltipContent side={tooltipSide} sideOffset={8}>
+        <span>{label}</span>
+        {shortcut && <TooltipShortcut>{shortcut}</TooltipShortcut>}
+      </TooltipContent>
+    </Tooltip>
+  );
+};

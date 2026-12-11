@@ -6,6 +6,7 @@ import { Button, IconButton } from "../ui/button";
 import {
   ContextMenu,
   ContextMenuContent,
+  ContextMenuGroup,
   ContextMenuItem,
   ContextMenuLabel,
   ContextMenuSeparator,
@@ -17,6 +18,7 @@ import {
 import {
   Menu,
   MenuContent,
+  MenuGroup,
   MenuGroupLabel,
   MenuItem,
   MenuSeparator,
@@ -244,33 +246,35 @@ export const HistoryStepRow: React.FC<HistoryStepRowProps> = ({
                 <span>{branchCount}</span>
               </MenuTrigger>
               <MenuContent align="end" className="w-60">
-                <MenuGroupLabel>
-                  Alternate Futures from Step #{stepIndex + 1}
-                </MenuGroupLabel>
-                {branches.map((branch, bIdx) => (
-                  <MenuItem
-                    key={branch.id}
-                    onSelect={() => onSwitchBranch(stepIndex, branch.id)}
-                    className="justify-between gap-2"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <GitBranch size={11} className="shrink-0 text-amber-400" />
-                        <span className="truncate font-medium">
-                          {branch.tipAction}
-                        </span>
+                <MenuGroup>
+                  <MenuGroupLabel>
+                    Alternate Futures from Step #{stepIndex + 1}
+                  </MenuGroupLabel>
+                  {branches.map((branch, bIdx) => (
+                    <MenuItem
+                      key={branch.id}
+                      onSelect={() => onSwitchBranch(stepIndex, branch.id)}
+                      className="justify-between gap-2"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <GitBranch size={11} className="shrink-0 text-amber-400" />
+                          <span className="truncate font-medium">
+                            {branch.tipAction}
+                          </span>
+                        </div>
+                        <div className="text-[10px] font-mono tabular-nums text-muted-foreground">
+                          {branch.stepCount} {branch.stepCount === 1 ? "step" : "steps"} ·{" "}
+                          {formatRelativeTime(branch.createdAt)}
+                          {branch.lastSavedOffset != null ? " · Saved" : ""}
+                        </div>
                       </div>
-                      <div className="text-[10px] font-mono tabular-nums text-muted-foreground">
-                        {branch.stepCount} {branch.stepCount === 1 ? "step" : "steps"} ·{" "}
-                        {formatRelativeTime(branch.createdAt)}
-                        {branch.lastSavedOffset != null ? " · Saved" : ""}
-                      </div>
-                    </div>
-                    <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-                      #{bIdx + 1}
-                    </span>
-                  </MenuItem>
-                ))}
+                      <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                        #{bIdx + 1}
+                      </span>
+                    </MenuItem>
+                  ))}
+                </MenuGroup>
                 <MenuSeparator />
                 {branches.map((branch, bIdx) => (
                   <MenuItem
@@ -313,20 +317,22 @@ export const HistoryStepRow: React.FC<HistoryStepRowProps> = ({
       </ContextMenuTrigger>
 
       <ContextMenuContent className="w-56">
-        <ContextMenuLabel>
-          Step #{stepIndex + 1} · {entry.action}
-        </ContextMenuLabel>
-        <ContextMenuItem
-          disabled={isActive}
-          onSelect={() => onJumpToHistory(stepIndex)}
-        >
-          <Clock size={12} />
-          <span>Jump to This State</span>
-        </ContextMenuItem>
-        <ContextMenuItem onSelect={() => onCreateSnapshotFromStep(stepIndex)}>
-          <Camera size={12} />
-          <span>Create Snapshot from Step #{stepIndex + 1}</span>
-        </ContextMenuItem>
+        <ContextMenuGroup>
+          <ContextMenuLabel>
+            Step #{stepIndex + 1} · {entry.action}
+          </ContextMenuLabel>
+          <ContextMenuItem
+            disabled={isActive}
+            onSelect={() => onJumpToHistory(stepIndex)}
+          >
+            <Clock size={12} />
+            <span>Jump to This State</span>
+          </ContextMenuItem>
+          <ContextMenuItem onSelect={() => onCreateSnapshotFromStep(stepIndex)}>
+            <Camera size={12} />
+            <span>Create Snapshot from Step #{stepIndex + 1}</span>
+          </ContextMenuItem>
+        </ContextMenuGroup>
 
         {branchCount > 0 && (
           <>

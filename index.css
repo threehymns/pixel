@@ -312,6 +312,11 @@ body {
   transition: none;
 }
 
+[data-slot="shade-ramp-item"][data-dragging] {
+  transform: translate3d(var(--drag-x, 0px), var(--drag-y, 0px), 0) scale(1.1);
+  transition: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   [data-slot="dialog-backdrop"],
   [data-slot="dialog-content"],

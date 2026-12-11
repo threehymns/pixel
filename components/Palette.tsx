@@ -1349,26 +1349,28 @@ export const Palette: React.FC<PaletteProps> = ({
         >
           {contextMenu !== null && contextColor && (
             <>
-              <MenuGroupLabel className="flex items-center gap-1.5 font-mono">
-                <span
-                  className="h-2.5 w-2.5 rounded-xs border border-border-strong"
-                  style={{ backgroundColor: contextColor }}
-                />
-                #{contextMenu.index} {contextColor.toUpperCase()}
-              </MenuGroupLabel>
-              <MenuItem
-                onSelect={() => {
-                  const idx = contextMenu.index;
-                  setContextMenu(null);
-                  openSwatchEditor(idx);
-                }}
-              >
-                <MenuItemIcon>
-                  <Edit2 className="h-3.5 w-3.5" />
-                </MenuItemIcon>
-                Edit Color &amp; Name…
-                <MenuShortcut>E</MenuShortcut>
-              </MenuItem>
+              <MenuGroup>
+                <MenuGroupLabel className="flex items-center gap-1.5 font-mono">
+                  <span
+                    className="h-2.5 w-2.5 rounded-xs border border-border-strong"
+                    style={{ backgroundColor: contextColor }}
+                  />
+                  #{contextMenu.index} {contextColor.toUpperCase()}
+                </MenuGroupLabel>
+                <MenuItem
+                  onSelect={() => {
+                    const idx = contextMenu.index;
+                    setContextMenu(null);
+                    openSwatchEditor(idx);
+                  }}
+                >
+                  <MenuItemIcon>
+                    <Edit2 className="h-3.5 w-3.5" />
+                  </MenuItemIcon>
+                  Edit Color &amp; Name…
+                  <MenuShortcut>E</MenuShortcut>
+                </MenuItem>
+              </MenuGroup>
               <MenuSeparator />
               <MenuItem
                 onSelect={() => {
