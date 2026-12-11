@@ -4,6 +4,8 @@ import { Command, ProjectState, ToolType, ColorMode, FrameTag, Layer } from '../
 import { MIN_BRUSH_SIZE, MAX_BRUSH_SIZE, MIN_ZOOM, MAX_ZOOM } from '../constants';
 import { SelectionMask } from '../utils';
 import { TIMELINE_PLAYBACK_TOGGLE_EVENT } from '../components/Timeline';
+import { BUILT_IN_PRESETS } from '../components/workspace/workspacePresets';
+import { UiVisibilityMode } from '../components/workspace/workspaceTypes';
 
 interface UseAppCommandsProps {
     state: ProjectState;
@@ -84,8 +86,19 @@ interface UseAppCommandsProps {
     uiActions: {
         toggleFileTree: () => void;
         togglePalette: () => void;
+        toggleLayers: () => void;
+        toggleHistory: () => void;
         toggleTimeline: () => void;
-        toggleRightPanel: () => void;
+        togglePreview: () => void;
+        toggleCanvasOnlyUi: () => void;
+        toggleDocksOnlyUi: () => void;
+        toggleWorkspaceLocked: () => void;
+        resetWorkspace: () => void;
+        applyPreset: (presetId: string) => void;
+        paneVisibility: Record<string, boolean>;
+        workspaceLocked: boolean;
+        uiVisibilityMode: UiVisibilityMode;
+        activePresetId: string;
     };
     openCmdPalette: () => void;
     onOpenProject: () => void;
@@ -184,21 +197,61 @@ export function useAppCommands({
             perform: () => latestRef.current.projectActions.switchTab('prev')
         },
         {
-            id: 'view.fileTree', label: 'Toggle File Tree', category: 'View', hotkey: 'Ctrl+B', keys: ['Control+b', 'Meta+b'],
-            perform: () => latestRef.current.uiActions.toggleFileTree()
+            id: 'view.fileTree', label: 'Files Panel', category: 'View', hotkey: 'Ctrl+B', keys: ['Control+b', 'Meta+b'],
+            perform: () => latestRef.current.uiActions.toggleFileTree(),
+            checked: Boolean(uiActions.paneVisibility['file-tree']),
         },
         {
-            id: 'view.palette', label: 'Toggle Palette', category: 'View',
-            perform: () => latestRef.current.uiActions.togglePalette()
+            id: 'view.palette', label: 'Palette Panel', category: 'View',
+            perform: () => latestRef.current.uiActions.togglePalette(),
+            checked: Boolean(uiActions.paneVisibility.palette),
         },
         {
-            id: 'view.layersHistory', label: 'Toggle Layers & History', category: 'View',
-            perform: () => latestRef.current.uiActions.toggleRightPanel()
+            id: 'view.layers', label: 'Layers Panel', category: 'View',
+            perform: () => latestRef.current.uiActions.toggleLayers(),
+            checked: Boolean(uiActions.paneVisibility.layers),
         },
         {
-            id: 'view.timeline', label: 'Toggle Timeline', category: 'View',
-            perform: () => latestRef.current.uiActions.toggleTimeline()
+            id: 'view.history', label: 'History Panel', category: 'View',
+            perform: () => latestRef.current.uiActions.toggleHistory(),
+            checked: Boolean(uiActions.paneVisibility.history),
         },
+        {
+            id: 'view.timeline', label: 'Timeline Panel', category: 'View',
+            perform: () => latestRef.current.uiActions.toggleTimeline(),
+            checked: Boolean(uiActions.paneVisibility.timeline),
+        },
+        {
+            id: 'view.preview', label: 'Preview Panel', category: 'View',
+            perform: () => latestRef.current.uiActions.togglePreview(),
+            checked: Boolean(uiActions.paneVisibility.preview),
+        },
+        {
+            id: 'view.toggleStudioUi', label: 'Hide All Studio UI', category: 'View', hotkey: 'Tab', keys: ['Tab'],
+            perform: () => latestRef.current.uiActions.toggleCanvasOnlyUi(),
+            checked: uiActions.uiVisibilityMode === 'canvas-only',
+        },
+        {
+            id: 'view.togglePanelsOnly', label: 'Hide Side & Bottom Panels', category: 'View', hotkey: 'Shift+Tab', keys: ['Shift+Tab'],
+            perform: () => latestRef.current.uiActions.toggleDocksOnlyUi(),
+            checked: uiActions.uiVisibilityMode === 'no-docks',
+        },
+        {
+            id: 'view.lockWorkspace', label: 'Lock Workspace', category: 'View',
+            perform: () => latestRef.current.uiActions.toggleWorkspaceLocked(),
+            checked: uiActions.workspaceLocked,
+        },
+        {
+            id: 'view.resetWorkspace', label: 'Reset Workspace Layout', category: 'View',
+            perform: () => latestRef.current.uiActions.resetWorkspace(),
+        },
+        ...BUILT_IN_PRESETS.map((preset) => ({
+            id: `workspace.preset.${preset.id}`,
+            label: `Workspace: ${preset.name}`,
+            category: 'View' as const,
+            perform: () => latestRef.current.uiActions.applyPreset(preset.id),
+            checked: uiActions.activePresetId === preset.id,
+        })),
         { 
             id: 'edit.undo', label: 'Undo', category: 'Edit', hotkey: 'Ctrl+Z', keys: ['Control+z', 'Meta+z'],
             perform: () => latestRef.current.projectActions.undo(), disabled: !canUndo

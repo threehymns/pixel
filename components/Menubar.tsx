@@ -37,7 +37,8 @@ const SEPARATOR_AFTER = new Set([
   'fx.outline',
   'tool.move',
   'view.prevTab',
-  'view.timeline',
+  'view.preview',
+  'view.togglePanelsOnly',
   'view.referenceImage',
   'select.layerPixels',
   'select.contract',
@@ -132,9 +133,40 @@ const MenubarCategoryMenu: React.FC<MenubarCategoryMenuProps> = ({
       <MenuTrigger className="rounded-sm px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[open]:bg-accent data-[open]:text-foreground cursor-pointer">
         {category}
       </MenuTrigger>
-      <MenuContent align="start" sideOffset={4} className="w-56">
+      <MenuContent align="start" sideOffset={4} className="w-60">
         {categoryCommands.map((cmd) => {
           if (cmd.id === 'sprite.modeRGBA') return null;
+
+          if (category === 'View' && cmd.id.startsWith('workspace.preset.')) {
+            const presetCommands = categoryCommands.filter((c) =>
+              c.id.startsWith('workspace.preset.')
+            );
+            if (presetCommands[0]?.id !== cmd.id) return null;
+            const activePresetCmd = presetCommands.find((c) => c.checked);
+
+            return (
+              <React.Fragment key="view-workspace-submenu">
+                <MenuSub>
+                  <MenuSubTrigger>Workspace Presets</MenuSubTrigger>
+                  <MenuSubContent className="w-48">
+                    <MenuRadioGroup
+                      value={activePresetCmd?.id ?? ''}
+                      onValueChange={(nextId) => {
+                        presetCommands.find((c) => c.id === nextId)?.perform();
+                      }}
+                    >
+                      {presetCommands.map((presetCmd) => (
+                        <MenuRadioItem key={presetCmd.id} value={presetCmd.id}>
+                          {presetCmd.label.replace(/^Workspace:\s*/, '')}
+                        </MenuRadioItem>
+                      ))}
+                    </MenuRadioGroup>
+                  </MenuSubContent>
+                </MenuSub>
+                <MenuSeparator />
+              </React.Fragment>
+            );
+          }
 
           if (category === 'Edit' && cmd.id === 'fx.outline') {
             return (

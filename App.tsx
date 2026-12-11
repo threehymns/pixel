@@ -30,6 +30,7 @@ import { useKeyboard } from './hooks/useKeyboard';
 import { useFileSystem } from './hooks/useFileSystem';
 import { useMobile } from './hooks/useMobile';
 import { useLayout } from './hooks/useLayout';
+import { isPaneVisibleInWorkspace } from './components/workspace/workspacePresets';
 import { setCursorMousePos, setCursorDragStartPos } from './hooks/useCursorStore';
 import { setStatusMessage } from './hooks/useStatusStore';
 import { isFileDragEvent, isImageFile, isOpenableFile } from './utils/fileDrop';
@@ -679,6 +680,45 @@ export default function App() {
     setStatusMessage({ text: `Changed to ${mode.toUpperCase()} mode`, type: 'info' });
   };
 
+  const paneVisibility = {
+    'file-tree': isPaneVisibleInWorkspace(
+      layout.slots,
+      layout.floatingPanes,
+      'file-tree',
+      layout.uiVisibilityMode
+    ),
+    palette: isPaneVisibleInWorkspace(
+      layout.slots,
+      layout.floatingPanes,
+      'palette',
+      layout.uiVisibilityMode
+    ),
+    layers: isPaneVisibleInWorkspace(
+      layout.slots,
+      layout.floatingPanes,
+      'layers',
+      layout.uiVisibilityMode
+    ),
+    history: isPaneVisibleInWorkspace(
+      layout.slots,
+      layout.floatingPanes,
+      'history',
+      layout.uiVisibilityMode
+    ),
+    timeline: isPaneVisibleInWorkspace(
+      layout.slots,
+      layout.floatingPanes,
+      'timeline',
+      layout.uiVisibilityMode
+    ),
+    preview: isPaneVisibleInWorkspace(
+      layout.slots,
+      layout.floatingPanes,
+      'preview',
+      layout.uiVisibilityMode
+    ),
+  };
+
   const commands = useAppCommands({
     state,
     updateState: updateStateWithStatus,
@@ -711,8 +751,19 @@ export default function App() {
     uiActions: {
       toggleFileTree: () => layoutActions.togglePaneVisibility('file-tree'),
       togglePalette: () => layoutActions.togglePaneVisibility('palette'),
+      toggleLayers: () => layoutActions.togglePaneVisibility('layers'),
+      toggleHistory: () => layoutActions.togglePaneVisibility('history'),
       toggleTimeline: () => layoutActions.togglePaneVisibility('timeline'),
-      toggleRightPanel: () => layoutActions.togglePaneVisibility('layers'),
+      togglePreview: () => layoutActions.togglePaneVisibility('preview'),
+      toggleCanvasOnlyUi: layoutActions.toggleCanvasOnlyUi,
+      toggleDocksOnlyUi: layoutActions.toggleDocksOnlyUi,
+      toggleWorkspaceLocked: () => layoutActions.toggleWorkspaceLocked(),
+      resetWorkspace: layoutActions.resetActivePreset,
+      applyPreset: layoutActions.applyPreset,
+      paneVisibility,
+      workspaceLocked: layout.workspaceLocked,
+      uiVisibilityMode: layout.uiVisibilityMode,
+      activePresetId: layout.activePresetId,
     },
     openCmdPalette,
     onOpenProject: handleOpenFile,
@@ -753,14 +804,14 @@ export default function App() {
     downloadGif,
   };
 
-  // Decouple Layer & Animation Tag editors from docked panels when hidden or on mobile
-  const isPaneActiveOnDesktop = (paneId: string) => {
-    if (isMobile) return false;
-    if (layout.floatingPanes.some((fp) => fp.id === paneId)) return true;
-    return Object.values(layout.slots).some(
-      (slot: any) => slot.visible && slot.groups.some((g: any) => g.activePaneId === paneId)
+  const isPaneActiveOnDesktop = (paneId: string) =>
+    !isMobile &&
+    isPaneVisibleInWorkspace(
+      layout.slots,
+      layout.floatingPanes,
+      paneId,
+      layout.uiVisibilityMode
     );
-  };
 
   const isLayersPaneVisible = isPaneActiveOnDesktop('layers');
   const isTimelinePaneVisible = isPaneActiveOnDesktop('timeline');
@@ -912,6 +963,11 @@ export default function App() {
           layoutActions={layoutActions}
           slots={layout.slots}
           floatingPanes={layout.floatingPanes}
+          activePresetId={layout.activePresetId}
+          customPresets={layout.customPresets}
+          workspaceLocked={layout.workspaceLocked}
+          uiVisibilityMode={layout.uiVisibilityMode}
+          layoutVersion={layout.layoutVersion}
           draggedPane={layout.draggedPane}
           dragOverSlot={layout.dragOverSlot}
           dragOverIndex={layout.dragOverIndex}

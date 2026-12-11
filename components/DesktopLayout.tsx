@@ -1,9 +1,17 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Allotment } from 'allotment';
 import { ColorMode, ProjectState, SelectionMode, ToolType } from '../types';
 import { SelectionMask } from '../utils';
 import { MAX_BRUSH_SIZE, SELECTION_TOOLS } from '../constants';
-import { DragZonePosition } from '../hooks/useLayout';
+import {
+  DockSlotId,
+  DragOverZone,
+  DragZonePosition,
+  FloatingPane,
+  UiVisibilityMode,
+  WorkspaceLayout,
+  WorkspaceLayoutActions,
+  WorkspacePreset,
+} from '../hooks/useLayout';
 import { ProjectStateUpdater } from '../hooks/useProject';
 import { CropSessionController } from '../hooks/useCropSession';
 import { CROP_ASPECT_PRESETS } from '../utils/crop';
@@ -20,6 +28,17 @@ import { FileTree } from './FileTree';
 import { StatusBar } from './StatusBar';
 import { ToolButton } from './ToolButton';
 import { ColorPicker } from './ColorPicker';
+import { DockSlot } from './workspace/DockSlot';
+import { CollapsedDockRail } from './workspace/CollapsedDockRail';
+import { FloatingPanelWindow } from './workspace/FloatingPanelWindow';
+import { WorkspaceSwitcher } from './workspace/WorkspaceSwitcher';
+import { PANE_METADATA, getPaneTitle, getSlotLabel } from './workspace/paneMetadata';
+import {
+  DOCK_SLOTS,
+  SLOT_SIZE_LIMITS,
+  TabMenuPayload,
+} from './workspace/workspaceTypes';
+import { getClosedPanes } from './workspace/workspacePresets';
 import { Popover, PopoverClose, PopoverContent, PopoverTrigger } from './ui/popover';
 import {
   Menu,
@@ -31,6 +50,12 @@ import {
   MenuSeparator,
   createMenuController,
 } from './ui/menu';
+import {
+  Resizable,
+  ResizableHandle,
+  ResizablePanel,
+  createResizableController,
+} from './ui/resizable';
 import {
   SegmentedControl,
   SegmentedControlIndicator,
@@ -44,12 +69,14 @@ import { StudioSelect } from './ui/select';
 import { Button, IconButton } from './ui/button';
 import { Toolbar } from './ui/toolbar';
 import {
+  ArrowLeft,
+  ArrowRight,
   ArrowRightLeft,
   BoxSelect,
   Check,
   ChevronDown,
+  ChevronUp,
   Circle,
-  Clock,
   Command as CommandIcon,
   Crop,
   Download,
@@ -58,19 +85,18 @@ import {
   Eye,
   FlipHorizontal,
   FlipVertical,
-  FolderOpen,
   Grid,
   Hand,
   Lasso,
-  Layers,
   Minus,
   MousePointer2,
   Move,
   PaintBucket,
-  Palette as PaletteIcon,
+  PanelBottom,
+  PanelLeft,
+  PanelRight,
   Pencil,
   Pipette,
-  Play,
   PlaySquare,
   Plus,
   Redo,
@@ -113,16 +139,6 @@ const OPACITY_OPTION_TOOLS: ToolType[] = [
   'bucket',
   'color-replace',
 ];
-const DOCK_SLOTS = ['left', 'right', 'bottom'] as const;
-
-const PANE_METADATA: Record<string, { title: string; icon: React.ReactNode }> = {
-  'file-tree': { title: 'Files', icon: <FolderOpen size={13} /> },
-  palette: { title: 'Palette', icon: <PaletteIcon size={13} /> },
-  layers: { title: 'Layers', icon: <Layers size={13} /> },
-  history: { title: 'History', icon: <Clock size={13} /> },
-  timeline: { title: 'Timeline', icon: <PlaySquare size={13} /> },
-  preview: { title: 'Preview', icon: <Play size={13} /> },
-};
 
 const getToolIcon = (t: ToolType, size = 18) => {
   switch (t) {
@@ -183,13 +199,18 @@ interface DesktopLayoutProps {
   setDragStartPos: (pos: any) => void;
   onScalePixels: (selection: SelectionMask | null, srcBox: any, destBox: any) => void;
   selectionSize: any;
-  layoutActions: any;
-  slots: any;
-  floatingPanes: any[];
+  layoutActions: WorkspaceLayoutActions;
+  slots: WorkspaceLayout;
+  floatingPanes: FloatingPane[];
+  activePresetId: string;
+  customPresets: WorkspacePreset[];
+  workspaceLocked: boolean;
+  uiVisibilityMode: UiVisibilityMode;
+  layoutVersion: number;
   draggedPane: { paneId: string; sourceSlot: string; sourceGroupId?: string } | null;
   dragOverSlot: string | null;
   dragOverIndex: { slotId: string; groupId?: string; index: number } | null;
-  dragOverZone: { slotId: string; groupId?: string; position: DragZonePosition } | null;
+  dragOverZone: DragOverZone | null;
   activeTagPopover?: any;
   onCloseTagPopover?: () => void;
   layerPropertiesState?: { isOpen: boolean; layer: any };
@@ -208,12 +229,6 @@ interface DesktopLayoutProps {
   onPreviewTag?: (tag: any) => void;
   onRevertTagPreview?: (snapshotTag: any) => void;
   cropSession?: CropSessionController;
-}
-
-interface TabMenuPayload {
-  paneId: string;
-  slotId: 'left' | 'right' | 'bottom' | 'floating';
-  groupId?: string;
 }
 
 interface ToolRailProps {
@@ -336,7 +351,7 @@ const ToolRail: React.FC<ToolRailProps> = ({
     <Toolbar
       orientation="vertical"
       aria-label="Drawing tools"
-      className="flex h-full w-full flex-col items-center overflow-x-hidden overflow-y-auto border-r border-border bg-card py-2 no-scrollbar"
+      className="flex h-full w-11 shrink-0 flex-col items-center overflow-x-hidden overflow-y-auto border-r border-border bg-card py-2 no-scrollbar"
     >
       <div className="flex flex-col gap-1 p-1">
         <ToolButton
@@ -1726,521 +1741,6 @@ const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
   );
 };
 
-interface DockGroupContainerProps {
-  slotId: 'left' | 'right' | 'bottom';
-  group: { id: string; panes: string[]; activePaneId: string };
-  canUnsplit: boolean;
-  closedPanes: string[];
-  hasDraggedPane: boolean;
-  hoverPosition: DragZonePosition | null;
-  indicatorLeft: number | null;
-  layoutActions: any;
-  tabMenu: ReturnType<typeof createMenuController<TabMenuPayload>>;
-  onRegisterTabListRef: (key: string, el: HTMLDivElement | null) => void;
-  paneContent: React.ReactNode;
-}
-
-const DockGroupContainer: React.FC<DockGroupContainerProps> = ({
-  slotId,
-  group,
-  canUnsplit,
-  closedPanes,
-  hasDraggedPane,
-  hoverPosition,
-  indicatorLeft,
-  layoutActions,
-  tabMenu,
-  onRegisterTabListRef,
-  paneContent,
-}) => {
-  const isBodyTopHover = hoverPosition === 'body-top';
-  const isBodyBottomHover = hoverPosition === 'body-bottom';
-  const isBodyLeftHover = hoverPosition === 'body-left';
-  const isBodyRightHover = hoverPosition === 'body-right';
-
-  return (
-    <div
-      className={`relative flex h-full w-full flex-col overflow-hidden border border-border bg-card select-none ${
-        isBodyTopHover || isBodyBottomHover || isBodyLeftHover || isBodyRightHover
-          ? 'ring-2 ring-primary ring-inset'
-          : ''
-      }`}
-      onDragOver={(e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        if (!hasDraggedPane) return;
-
-        const rect = e.currentTarget.getBoundingClientRect();
-        const relX = e.clientX - rect.left;
-        const relY = e.clientY - rect.top;
-
-        let pos: DragZonePosition = 'body-top';
-        if (relY > rect.height * 0.75) {
-          pos = 'body-bottom';
-        } else if (relX > rect.width * 0.75) {
-          pos = 'body-right';
-        } else if (relX < rect.width * 0.25) {
-          pos = 'body-left';
-        }
-        layoutActions.handleDragOverBody(slotId, group.id, pos);
-      }}
-      onDragLeave={(e) => {
-        if (!hasDraggedPane) return;
-        if (!e.currentTarget.contains(e.relatedTarget as Node)) {
-          layoutActions.clearDragOverState();
-        }
-      }}
-      onDrop={(e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        layoutActions.handleDrop(e, slotId, group.id);
-      }}
-    >
-      <div className="relative flex h-7 shrink-0 items-center justify-between overflow-hidden border-b border-border bg-background/60 px-1 select-none">
-        <div
-          ref={(el) => onRegisterTabListRef(`${slotId}-${group.id}`, el)}
-          className="relative flex h-full max-w-[85%] items-center gap-0.5 overflow-x-auto no-scrollbar"
-          onDragOver={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            layoutActions.handleDragOverTabBar(e, slotId, group.id);
-          }}
-        >
-          {group.panes.map((paneId: string, index: number) => {
-            const metadata = PANE_METADATA[paneId] || { title: paneId, icon: null };
-            const isActive = group.activePaneId === paneId;
-
-            return (
-              <div
-                key={paneId}
-                data-tab-id={paneId}
-                draggable
-                onDragStart={(e) => layoutActions.handleDragStart(e, paneId, slotId, group.id)}
-                onDragOver={(e) => layoutActions.handleDragOverTab(e, paneId, slotId, group.id, index)}
-                onDragEnd={layoutActions.handleDragEnd}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  tabMenu.open({
-                    payload: { paneId, slotId, groupId: group.id },
-                    anchor: { x: e.clientX, y: e.clientY },
-                  });
-                }}
-                onClick={() => layoutActions.handleSelectTab(slotId, group.id, paneId)}
-                title={`${metadata.title} (Right-click for options)`}
-                className={`group relative flex h-full cursor-default items-center gap-1.5 border-t-2 border-r border-r-border/60 px-2 text-[11px] font-medium transition-colors select-none ${
-                  isActive
-                    ? 'border-t-primary bg-card text-foreground'
-                    : 'border-t-transparent text-muted-foreground hover:bg-accent/50 hover:text-foreground'
-                }`}
-              >
-                <span className="pointer-events-none flex items-center text-muted-foreground">
-                  {metadata.icon}
-                </span>
-                <span className="pointer-events-none max-w-[95px] truncate">
-                  {metadata.title}
-                </span>
-                <button
-                  type="button"
-                  aria-label={`Close ${metadata.title}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    layoutActions.handleClosePane(paneId);
-                  }}
-                  className="ml-0.5 flex h-4 w-4 items-center justify-center rounded-sm text-muted-foreground/60 opacity-60 transition-colors hover:bg-accent hover:text-foreground hover:opacity-100"
-                >
-                  <X size={11} />
-                </button>
-              </div>
-            );
-          })}
-
-          {indicatorLeft !== null && (
-            <div
-              className="pointer-events-none absolute top-1 bottom-1 z-30 w-0.5 -translate-x-1/2 rounded-full bg-primary"
-              style={{ left: `${indicatorLeft}px` }}
-            />
-          )}
-        </div>
-
-        <div className="flex shrink-0 items-center gap-0.5 px-1">
-          {closedPanes.length > 0 && (
-            <Popover>
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <PopoverTrigger
-                      render={
-                        <button
-                          type="button"
-                          aria-label="Add pane to group"
-                          className="flex h-5 w-5 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                        />
-                      }
-                    />
-                  }
-                >
-                  <Plus size={12} />
-                </TooltipTrigger>
-                <TooltipContent side="bottom">Add Pane</TooltipContent>
-              </Tooltip>
-              <PopoverContent align="end" className="flex w-44 flex-col gap-0.5 p-1">
-                <div className="px-2 py-1 text-[11px] font-semibold text-muted-foreground">
-                  Add Pane
-                </div>
-                <div className="my-0.5 h-px bg-border" />
-                {closedPanes.map((paneId) => (
-                  <PopoverClose
-                    key={paneId}
-                    render={
-                      <button
-                        type="button"
-                        onClick={() => layoutActions.handleAddPaneToGroup(slotId, group.id, paneId)}
-                        className="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-accent"
-                      />
-                    }
-                  >
-                    <span className="text-muted-foreground">{PANE_METADATA[paneId]?.icon}</span>
-                    <span>{PANE_METADATA[paneId]?.title}</span>
-                  </PopoverClose>
-                ))}
-              </PopoverContent>
-            </Popover>
-          )}
-
-          {canUnsplit && (
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <button
-                    type="button"
-                    aria-label="Unsplit dock"
-                    onClick={() => layoutActions.unsplitSlot(slotId)}
-                    className="flex h-5 w-5 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                  />
-                }
-              >
-                <ArrowRightLeft size={11} />
-              </TooltipTrigger>
-              <TooltipContent side="bottom">Unsplit Dock</TooltipContent>
-            </Tooltip>
-          )}
-
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <button
-                  type="button"
-                  aria-label="Collapse dock"
-                  onClick={() => layoutActions.setSlotVisibility(slotId, false)}
-                  className="flex h-5 w-5 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                />
-              }
-            >
-              <Minus size={11} />
-            </TooltipTrigger>
-            <TooltipContent side="bottom">Collapse Dock</TooltipContent>
-          </Tooltip>
-        </div>
-      </div>
-
-      <div className="relative min-h-0 flex-1 overflow-hidden bg-card">
-        {paneContent}
-
-        {isBodyTopHover && (
-          <div className="pointer-events-none absolute inset-0 z-30 flex flex-col items-center justify-center gap-1.5 border-2 border-dashed border-primary/80 bg-primary/10 select-none">
-            <span className="rounded-sm bg-card px-2.5 py-1 text-xs font-medium text-primary border border-primary/40">
-              Add as Tab
-            </span>
-          </div>
-        )}
-
-        {isBodyBottomHover && (
-          <div className="pointer-events-none absolute inset-x-0 bottom-0 z-30 flex h-1/2 flex-col items-center justify-center gap-1.5 border-2 border-dashed border-primary bg-primary/15 select-none">
-            <span className="rounded-sm bg-card px-2.5 py-1 text-xs font-medium text-primary border border-primary/40">
-              Split Below
-            </span>
-          </div>
-        )}
-
-        {isBodyRightHover && (
-          <div className="pointer-events-none absolute inset-y-0 right-0 z-30 flex w-1/2 flex-col items-center justify-center gap-1.5 border-2 border-dashed border-primary bg-primary/15 select-none">
-            <span className="rounded-sm bg-card px-2.5 py-1 text-xs font-medium text-primary border border-primary/40">
-              Split Right
-            </span>
-          </div>
-        )}
-
-        {isBodyLeftHover && (
-          <div className="pointer-events-none absolute inset-y-0 left-0 z-30 flex w-1/2 flex-col items-center justify-center gap-1.5 border-2 border-dashed border-primary bg-primary/15 select-none">
-            <span className="rounded-sm bg-card px-2.5 py-1 text-xs font-medium text-primary border border-primary/40">
-              Split Left
-            </span>
-          </div>
-        )}
-      </div>
-    </div>
-  );
-};
-
-interface DockSlotContainerProps {
-  slotId: 'left' | 'right' | 'bottom';
-  slot: any;
-  closedPanes: string[];
-  hasDraggedPane: boolean;
-  isDragOverSlot: boolean;
-  dragOverZone: { slotId: string; groupId?: string; position: DragZonePosition } | null;
-  tabDropIndicator: { key: string; left: number } | null;
-  layoutActions: any;
-  tabMenu: ReturnType<typeof createMenuController<TabMenuPayload>>;
-  onRegisterTabListRef: (key: string, el: HTMLDivElement | null) => void;
-  primaryPaneContent: React.ReactNode;
-  secondaryPaneContent?: React.ReactNode;
-  extraPaneContents?: React.ReactNode[] | null;
-}
-
-const DockSlotContainer: React.FC<DockSlotContainerProps> = ({
-  slotId,
-  slot,
-  closedPanes,
-  hasDraggedPane,
-  isDragOverSlot,
-  dragOverZone,
-  tabDropIndicator,
-  layoutActions,
-  tabMenu,
-  onRegisterTabListRef,
-  primaryPaneContent,
-  secondaryPaneContent,
-  extraPaneContents,
-}) => {
-  if (!slot || !slot.visible || slot.groups.length === 0) return null;
-
-  const canUnsplit = slot.groups.length > 1;
-
-  if (slot.groups.length === 1) {
-    const group = slot.groups[0];
-    const hoverPosition =
-      isDragOverSlot && dragOverZone?.groupId === group.id ? dragOverZone.position : null;
-    const indicatorKey = `${slotId}-${group.id}`;
-    const indicatorLeft =
-      tabDropIndicator && tabDropIndicator.key === indicatorKey ? tabDropIndicator.left : null;
-
-    return (
-      <DockGroupContainer
-        slotId={slotId}
-        group={group}
-        canUnsplit={canUnsplit}
-        closedPanes={closedPanes}
-        hasDraggedPane={hasDraggedPane}
-        hoverPosition={hoverPosition}
-        indicatorLeft={indicatorLeft}
-        layoutActions={layoutActions}
-        tabMenu={tabMenu}
-        onRegisterTabListRef={onRegisterTabListRef}
-        paneContent={primaryPaneContent}
-      />
-    );
-  }
-
-  return (
-    <Allotment vertical={slot.splitDirection === 'vertical'} className="h-full w-full">
-      {slot.groups.map((group: any, idx: number) => {
-        const hoverPosition =
-          isDragOverSlot && dragOverZone?.groupId === group.id ? dragOverZone.position : null;
-        const indicatorKey = `${slotId}-${group.id}`;
-        const indicatorLeft =
-          tabDropIndicator && tabDropIndicator.key === indicatorKey ? tabDropIndicator.left : null;
-        const paneContent =
-          idx === 0
-            ? primaryPaneContent
-            : idx === 1
-              ? secondaryPaneContent
-              : extraPaneContents?.[idx - 2] ?? null;
-
-        return (
-          <Allotment.Pane key={group.id} minSize={80}>
-            <DockGroupContainer
-              slotId={slotId}
-              group={group}
-              canUnsplit={canUnsplit}
-              closedPanes={closedPanes}
-              hasDraggedPane={hasDraggedPane}
-              hoverPosition={hoverPosition}
-              indicatorLeft={indicatorLeft}
-              layoutActions={layoutActions}
-              tabMenu={tabMenu}
-              onRegisterTabListRef={onRegisterTabListRef}
-              paneContent={paneContent}
-            />
-          </Allotment.Pane>
-        );
-      })}
-    </Allotment>
-  );
-};
-
-const FloatingWindow: React.FC<{
-  pane: any;
-  metadata: { title: string; icon: React.ReactNode };
-  updateFloatingPanePosition: (id: string, x: number, y: number) => void;
-  handleDragStart: (e: React.DragEvent, paneId: string, sourceSlot: string) => void;
-  handleDragEnd: () => void;
-  handleClosePane: (paneId: string) => void;
-  children: React.ReactNode;
-  onContextMenu?: (e: React.MouseEvent) => void;
-}> = ({
-  pane,
-  metadata,
-  updateFloatingPanePosition,
-  handleDragStart,
-  handleDragEnd,
-  handleClosePane,
-  children,
-  onContextMenu,
-}) => {
-  const storageKey = `floating_pane_size_${pane.id}`;
-  const [size, setSize] = useState<{ width: number; height: number }>(() => {
-    try {
-      const saved = localStorage.getItem(storageKey);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (parsed.width >= 180 && parsed.height >= 180) return parsed;
-      }
-    } catch {
-      // Ignore invalid stored dimensions
-    }
-    return { width: pane.width || 280, height: pane.height || 320 };
-  });
-  const [isDragging, setIsDragging] = useState(false);
-  const [isResizing, setIsResizing] = useState(false);
-  const dragOffsetRef = useRef({ x: 0, y: 0 });
-  const resizeStartRef = useRef({ x: 0, y: 0, width: 280, height: 320 });
-
-  const handleTitlePointerDown = (e: React.PointerEvent) => {
-    if (e.button !== 0) return;
-    if ((e.target as HTMLElement).closest('button, input, select, textarea, [draggable="true"]')) {
-      return;
-    }
-    setIsDragging(true);
-    dragOffsetRef.current = { x: e.clientX - pane.x, y: e.clientY - pane.y };
-    e.preventDefault();
-  };
-
-  const handleResizePointerDown = (e: React.PointerEvent) => {
-    if (e.button !== 0) return;
-    e.stopPropagation();
-    e.preventDefault();
-    setIsResizing(true);
-    resizeStartRef.current = {
-      x: e.clientX,
-      y: e.clientY,
-      width: size.width,
-      height: size.height,
-    };
-  };
-
-  useEffect(() => {
-    if (!isDragging) return;
-    const handlePointerMove = (e: PointerEvent) => {
-      updateFloatingPanePosition(
-        pane.id,
-        Math.max(0, e.clientX - dragOffsetRef.current.x),
-        Math.max(0, e.clientY - dragOffsetRef.current.y)
-      );
-    };
-    const handlePointerUp = () => setIsDragging(false);
-    window.addEventListener('pointermove', handlePointerMove);
-    window.addEventListener('pointerup', handlePointerUp);
-    window.addEventListener('pointercancel', handlePointerUp);
-    return () => {
-      window.removeEventListener('pointermove', handlePointerMove);
-      window.removeEventListener('pointerup', handlePointerUp);
-      window.removeEventListener('pointercancel', handlePointerUp);
-    };
-  }, [isDragging, pane.id, updateFloatingPanePosition]);
-
-  useEffect(() => {
-    if (!isResizing) return;
-    const handlePointerMove = (e: PointerEvent) => {
-      const nextWidth = Math.max(180, Math.min(720, resizeStartRef.current.width + (e.clientX - resizeStartRef.current.x)));
-      const nextHeight = Math.max(180, Math.min(720, resizeStartRef.current.height + (e.clientY - resizeStartRef.current.y)));
-      setSize({ width: nextWidth, height: nextHeight });
-    };
-    const handlePointerUp = () => {
-      setIsResizing(false);
-    };
-    window.addEventListener('pointermove', handlePointerMove);
-    window.addEventListener('pointerup', handlePointerUp);
-    window.addEventListener('pointercancel', handlePointerUp);
-    return () => {
-      window.removeEventListener('pointermove', handlePointerMove);
-      window.removeEventListener('pointerup', handlePointerUp);
-      window.removeEventListener('pointercancel', handlePointerUp);
-    };
-  }, [isResizing]);
-
-  useEffect(() => {
-    if (!isResizing) {
-      try {
-        localStorage.setItem(storageKey, JSON.stringify(size));
-      } catch {
-        // Ignore quota errors
-      }
-    }
-  }, [isResizing, size, storageKey]);
-
-  return (
-    <div
-      className="pointer-events-auto absolute z-40 flex flex-col overflow-hidden rounded-lg border border-border-strong bg-card shadow-2xl select-none"
-      style={{
-        left: pane.x,
-        top: pane.y,
-        width: size.width,
-        height: size.height,
-      }}
-      onClick={(e) => e.stopPropagation()}
-    >
-      <div
-        onPointerDown={handleTitlePointerDown}
-        onContextMenu={onContextMenu}
-        className="flex h-7 shrink-0 cursor-move items-center justify-between border-b border-border bg-muted px-2 active:cursor-grabbing"
-      >
-        <div
-          draggable
-          onDragStart={(e) => handleDragStart(e, pane.id, 'floating')}
-          onDragEnd={handleDragEnd}
-          className="flex cursor-grab items-center gap-1.5 rounded-sm border border-transparent px-1.5 py-0.5 text-[11px] font-medium text-foreground hover:border-border hover:bg-accent/60 active:cursor-grabbing"
-          title="Right-click for options or drag into a dock"
-        >
-          <span className="text-muted-foreground">{metadata.icon}</span>
-          <span>{metadata.title}</span>
-        </div>
-
-        <button
-          type="button"
-          onClick={() => handleClosePane(pane.id)}
-          aria-label={`Close ${metadata.title}`}
-          className="flex h-5 w-5 cursor-pointer items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-        >
-          <X size={12} />
-        </button>
-      </div>
-
-      <div className="relative min-h-0 flex-1 overflow-hidden bg-card">{children}</div>
-
-      <div
-        role="separator"
-        aria-label={`Resize ${metadata.title}`}
-        onPointerDown={handleResizePointerDown}
-        className="absolute right-0 bottom-0 z-10 h-3.5 w-3.5 cursor-nwse-resize"
-      >
-        <span className="pointer-events-none absolute right-1 bottom-1 h-1.5 w-1.5 border-r-2 border-b-2 border-muted-foreground/50" />
-      </div>
-    </div>
-  );
-};
-
 interface DesktopWorkspaceProps {
   state: ProjectState;
   updateState: (s: ProjectStateUpdater, config?: any) => void;
@@ -2259,13 +1759,16 @@ interface DesktopWorkspaceProps {
   setMousePos: (pos: any) => void;
   setDragStartPos: (pos: any) => void;
   onScalePixels: (selection: SelectionMask, srcBox: any, destBox: any) => void;
-  layoutActions: any;
-  slots: any;
-  floatingPanes: any[];
+  layoutActions: WorkspaceLayoutActions;
+  slots: WorkspaceLayout;
+  floatingPanes: FloatingPane[];
+  workspaceLocked: boolean;
+  uiVisibilityMode: UiVisibilityMode;
+  layoutVersion: number;
   draggedPane: { paneId: string; sourceSlot: string; sourceGroupId?: string } | null;
   dragOverSlot: string | null;
   dragOverIndex: { slotId: string; groupId?: string; index: number } | null;
-  dragOverZone: { slotId: string; groupId?: string; position: DragZonePosition } | null;
+  dragOverZone: DragOverZone | null;
   activeTagPopover?: any;
   onCloseTagPopover?: () => void;
   layerPropertiesState?: { isOpen: boolean; layer: any };
@@ -2328,6 +1831,9 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
   layoutActions,
   slots,
   floatingPanes,
+  workspaceLocked,
+  uiVisibilityMode,
+  layoutVersion,
   draggedPane,
   dragOverSlot,
   dragOverIndex,
@@ -2345,17 +1851,31 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
   tabMenu,
   cropSession,
 }) => {
-  const isPreviewDocked = Object.values(slots).some(
-    (s: any) => s.visible && s.groups.some((g: any) => g.panes.includes('preview'))
-  );
-  const isPreviewFloating = floatingPanes.some((fp: any) => fp.id === 'preview');
-  const isPreviewVisible = isPreviewDocked || isPreviewFloating;
+  const stageRef = useRef<HTMLDivElement>(null);
+  const horizResizableRef = useRef<HTMLDivElement>(null);
+  const vertResizableRef = useRef<HTMLDivElement>(null);
+  const [horizController] = useState(() => createResizableController());
+  const [vertController] = useState(() => createResizableController());
 
-  const closedPanes = Object.keys(PANE_METADATA).filter(
-    (paneId) =>
-      !Object.values(slots).some((s: any) => s.groups.some((g: any) => g.panes.includes(paneId))) &&
-      !floatingPanes.some((fp: any) => fp.id === paneId)
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      layoutActions.clampFloatingPanes(entry.contentRect.width, entry.contentRect.height);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [layoutActions]);
+
+  const isPreviewDocked = DOCK_SLOTS.some(
+    (slotId) => slots[slotId].visible && slots[slotId].groups.some((g) => g.panes.includes('preview'))
   );
+  const isPreviewFloating = floatingPanes.some((fp) => fp.id === 'preview');
+  const isPreviewVisible = uiVisibilityMode === 'full' && (isPreviewDocked || isPreviewFloating);
+
+  const closedPanes = getClosedPanes(slots, floatingPanes);
 
   const handleSelectTool = (tool: ToolType) => {
     updateState((prev) => ({ ...prev, tool }));
@@ -2887,205 +2407,353 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
     />
   );
 
+  const showDocks = uiVisibilityMode === 'full';
+  const showTools = uiVisibilityMode !== 'canvas-only';
+  const isLeftVisible =
+    showDocks && slots.left.visible && slots.left.groups.some((g) => g.panes.length > 0);
+  const isRightVisible =
+    showDocks && slots.right.visible && slots.right.groups.some((g) => g.panes.length > 0);
+  const isBottomVisible =
+    showDocks && slots.bottom.visible && slots.bottom.groups.some((g) => g.panes.length > 0);
+
+  const horizLayoutKey = `h-${isLeftVisible ? 'L' : '_'}-${isRightVisible ? 'R' : '_'}-v${layoutVersion}`;
+  const vertLayoutKey = `v-${isBottomVisible ? 'B' : '_'}-v${layoutVersion}`;
+
+  const handleHorizontalCommit = (layout: number[]) => {
+    const containerW = horizResizableRef.current?.getBoundingClientRect().width ?? 0;
+    if (isLeftVisible) {
+      if (horizController.isCollapsed('dock-left') || (layout[0] ?? 0) <= 0.5) {
+        layoutActions.setSlotVisibility('left', false);
+      } else if (containerW > 0) {
+        layoutActions.setSlotSize('left', Math.round(((layout[0] ?? 0) / 100) * containerW));
+      }
+    }
+    if (isRightVisible) {
+      const rightIdx = layout.length - 1;
+      if (horizController.isCollapsed('dock-right') || (layout[rightIdx] ?? 0) <= 0.5) {
+        layoutActions.setSlotVisibility('right', false);
+      } else if (containerW > 0) {
+        layoutActions.setSlotSize('right', Math.round(((layout[rightIdx] ?? 0) / 100) * containerW));
+      }
+    }
+  };
+
+  const handleVerticalCommit = (layout: number[]) => {
+    if (!isBottomVisible) return;
+    const containerH = vertResizableRef.current?.getBoundingClientRect().height ?? 0;
+    const bottomIdx = layout.length - 1;
+    if (vertController.isCollapsed('dock-bottom') || (layout[bottomIdx] ?? 0) <= 0.5) {
+      layoutActions.setSlotVisibility('bottom', false);
+    } else if (containerH > 0) {
+      layoutActions.setSlotSize('bottom', Math.round(((layout[bottomIdx] ?? 0) / 100) * containerH));
+    }
+  };
+
   return (
     <>
-      <ToolOptionsBar
-        tool={state.tool}
-        colorMode={state.colorMode}
-        inkType={state.inkType}
-        shades={state.shades}
-        primaryColor={state.inkType === 'shading' ? state.primaryColor : ''}
-        symmetryX={state.symmetry.x}
-        symmetryY={state.symmetry.y}
-        brushSize={state.brushSize}
-        brushShape={state.brushShape}
-        brushOpacity={state.brushOpacity ?? 100}
-        pixelPerfect={state.pixelPerfect}
-        smudgeMode={state.smudgeMode}
-        smudgeStrength={state.smudgeStrength}
-        effectStrength={state.effectStrength ?? 0.5}
-        colorReplaceTolerance={state.colorReplaceTolerance ?? 0}
-        fillContiguous={state.fillContiguous}
-        fillTolerance={state.fillTolerance ?? 0}
-        fillSampleAllLayers={state.fillSampleAllLayers ?? false}
-        eyedropperSampleAllLayers={state.eyedropperSampleAllLayers ?? true}
-        selectionMode={state.selectionMode}
-        wandTolerance={state.wandTolerance ?? 0}
-        wandSampleAllLayers={state.wandSampleAllLayers ?? false}
-        rotationAlgorithm={state.rotationAlgorithm}
-        showGrid={state.showGrid}
-        onionSkin={state.onionSkin}
-        isPreviewVisible={isPreviewVisible}
-        canUndo={canUndo}
-        canRedo={canRedo}
-        onUndo={projectActions.undo}
-        onRedo={projectActions.redo}
-        onFlipPixels={projectActions.flipPixels}
-        onRotate90={canvasTools.handleRotate90}
-        onExpandSelection={() => projectActions.expandSelection?.(1)}
-        onContractSelection={() => projectActions.contractSelection?.(1)}
-        onInvertSelection={() => {
-          updateState(
-            (prev) => {
-              const nextSel = prev.selection
-                ? prev.selection.invert()
-                : SelectionMask.full(prev.width, prev.height);
-              return { ...prev, selection: nextSel.size > 0 ? nextSel : null };
-            },
-            { action: 'Invert Selection' }
-          );
-        }}
-        onDeselect={() =>
-          updateState((prev) => ({ ...prev, selection: null }), { action: 'Deselect' })
-        }
-        updateState={updateState}
-        togglePaneVisibility={layoutActions.togglePaneVisibility}
-        hasSelection={Boolean(state.selection && state.selection.size > 0)}
-        cropSession={cropSession}
-      />
+      {showTools && (
+        <ToolOptionsBar
+          tool={state.tool}
+          colorMode={state.colorMode}
+          inkType={state.inkType}
+          shades={state.shades}
+          primaryColor={state.inkType === 'shading' ? state.primaryColor : ''}
+          symmetryX={state.symmetry.x}
+          symmetryY={state.symmetry.y}
+          brushSize={state.brushSize}
+          brushShape={state.brushShape}
+          brushOpacity={state.brushOpacity ?? 100}
+          pixelPerfect={state.pixelPerfect}
+          smudgeMode={state.smudgeMode}
+          smudgeStrength={state.smudgeStrength}
+          effectStrength={state.effectStrength ?? 0.5}
+          colorReplaceTolerance={state.colorReplaceTolerance ?? 0}
+          fillContiguous={state.fillContiguous}
+          fillTolerance={state.fillTolerance ?? 0}
+          fillSampleAllLayers={state.fillSampleAllLayers ?? false}
+          eyedropperSampleAllLayers={state.eyedropperSampleAllLayers ?? true}
+          selectionMode={state.selectionMode}
+          wandTolerance={state.wandTolerance ?? 0}
+          wandSampleAllLayers={state.wandSampleAllLayers ?? false}
+          rotationAlgorithm={state.rotationAlgorithm}
+          showGrid={state.showGrid}
+          onionSkin={state.onionSkin}
+          isPreviewVisible={isPreviewVisible}
+          canUndo={canUndo}
+          canRedo={canRedo}
+          onUndo={projectActions.undo}
+          onRedo={projectActions.redo}
+          onFlipPixels={projectActions.flipPixels}
+          onRotate90={canvasTools.handleRotate90}
+          onExpandSelection={() => projectActions.expandSelection?.(1)}
+          onContractSelection={() => projectActions.contractSelection?.(1)}
+          onInvertSelection={() => {
+            updateState(
+              (prev) => {
+                const nextSel = prev.selection
+                  ? prev.selection.invert()
+                  : SelectionMask.full(prev.width, prev.height);
+                return { ...prev, selection: nextSel.size > 0 ? nextSel : null };
+              },
+              { action: 'Invert Selection' }
+            );
+          }}
+          onDeselect={() =>
+            updateState((prev) => ({ ...prev, selection: null }), { action: 'Deselect' })
+          }
+          updateState={updateState}
+          togglePaneVisibility={layoutActions.togglePaneVisibility}
+          hasSelection={Boolean(state.selection && state.selection.size > 0)}
+          cropSession={cropSession}
+        />
+      )}
 
-      {/* Main Workspace Grid */}
       <div
-        className="relative min-h-0 flex-1"
+        ref={stageRef}
+        data-workspace-stage="true"
+        className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
         onDragOver={(e) => {
+          if (workspaceLocked) return;
           e.preventDefault();
           if (draggedPane && (dragOverSlot !== null || dragOverZone !== null)) {
             layoutActions.clearDragOverState();
           }
         }}
         onDrop={(e) => {
+          if (workspaceLocked || !draggedPane) return;
           e.preventDefault();
-          if (!draggedPane) return;
           const rect = e.currentTarget.getBoundingClientRect();
           const x = e.clientX - rect.left - 80;
           const y = e.clientY - rect.top - 15;
-          layoutActions.floatPane(draggedPane.paneId, draggedPane.sourceSlot, draggedPane.sourceGroupId, x, y);
+          layoutActions.floatPane(
+            draggedPane.paneId,
+            draggedPane.sourceSlot,
+            draggedPane.sourceGroupId,
+            x,
+            y
+          );
           layoutActions.handleDragEnd();
         }}
       >
-        {floatingPanes.map((pane: any) => (
-          <FloatingWindow
-            key={pane.id}
-            pane={pane}
-            metadata={PANE_METADATA[pane.id] || { title: pane.id, icon: null }}
-            updateFloatingPanePosition={layoutActions.updateFloatingPanePosition}
-            handleDragStart={layoutActions.handleDragStart}
-            handleDragEnd={layoutActions.handleDragEnd}
-            handleClosePane={layoutActions.handleClosePane}
-            onContextMenu={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              tabMenu.open({
-                payload: { paneId: pane.id, slotId: 'floating' },
-                anchor: { x: e.clientX, y: e.clientY },
-              });
-            }}
+        {showDocks &&
+          floatingPanes.map((pane) => (
+            <FloatingPanelWindow
+              key={pane.id}
+              pane={pane}
+              title={getPaneTitle(pane.id)}
+              icon={PANE_METADATA[pane.id]?.renderIcon(13)}
+              workspaceLocked={workspaceLocked}
+              stageRef={stageRef}
+              onFocusPane={layoutActions.focusFloatingPane}
+              onUpdateBounds={layoutActions.updateFloatingPaneBounds}
+              onToggleShade={layoutActions.toggleShadeFloatingPane}
+              onResetSize={layoutActions.resetFloatingPaneSize}
+              onDockToSlot={layoutActions.handleAddPaneToSlot}
+              onDragStart={layoutActions.handleDragStart}
+              onDragEnd={layoutActions.handleDragEnd}
+              onClosePane={layoutActions.handleClosePane}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                tabMenu.open({
+                  payload: { paneId: pane.id, slotId: 'floating' },
+                  anchor: { x: e.clientX, y: e.clientY },
+                });
+              }}
+            >
+              {resolvePaneElement(
+                pane.id,
+                fileTreeElement,
+                paletteElement,
+                layersElement,
+                historyElement,
+                timelineElement,
+                previewElement
+              )}
+            </FloatingPanelWindow>
+          ))}
+
+        <div className="flex min-h-0 flex-1 flex-col">
+          <Resizable
+            key={vertLayoutKey}
+            ref={vertResizableRef}
+            controller={vertController}
+            orientation="vertical"
+            disabled={workspaceLocked}
+            onLayoutCommit={handleVerticalCommit}
+            className="min-h-0 flex-1"
           >
-            {resolvePaneElement(
-              pane.id,
-              fileTreeElement,
-              paletteElement,
-              layersElement,
-              historyElement,
-              timelineElement,
-              previewElement
+            <ResizablePanel id="workspace-top" minSize={35}>
+              <div className="flex h-full w-full min-h-0 min-w-0">
+                {showDocks && !isLeftVisible && (
+                  <CollapsedDockRail
+                    slotId="left"
+                    slot={slots.left}
+                    workspaceLocked={workspaceLocked}
+                    hasDraggedPane={hasDraggedPane}
+                    isDragOverSlot={dragOverSlot === 'left'}
+                    layoutActions={layoutActions}
+                  />
+                )}
+
+                <Resizable
+                  key={horizLayoutKey}
+                  ref={horizResizableRef}
+                  controller={horizController}
+                  orientation="horizontal"
+                  disabled={workspaceLocked}
+                  onLayoutCommit={handleHorizontalCommit}
+                  className="min-w-0 flex-1"
+                >
+                  {isLeftVisible && (
+                    <>
+                      <ResizablePanel
+                        id="dock-left"
+                        defaultSize={`${slots.left.size ?? SLOT_SIZE_LIMITS.left.defaultSize}px`}
+                        minSize={`${SLOT_SIZE_LIMITS.left.min}px`}
+                        maxSize={`${SLOT_SIZE_LIMITS.left.max}px`}
+                        collapsible
+                        collapsedSize={0}
+                      >
+                        <DockSlot
+                          slotId="left"
+                          slot={slots.left}
+                          layoutVersion={layoutVersion}
+                          closedPanes={closedPanes}
+                          workspaceLocked={workspaceLocked}
+                          hasDraggedPane={hasDraggedPane}
+                          isDragOverSlot={dragOverSlot === 'left'}
+                          dragOverZone={dragOverSlot === 'left' ? dragOverZone : null}
+                          tabDropIndicator={leftTabDropIndicator}
+                          layoutActions={layoutActions}
+                          tabMenu={tabMenu}
+                          onRegisterTabListRef={handleRegisterTabListRef}
+                          primaryPaneContent={leftPrimaryPane}
+                          secondaryPaneContent={leftSecondaryPane}
+                          extraPaneContents={leftExtraPanes}
+                        />
+                      </ResizablePanel>
+                      <ResizableHandle aria-label="Resize left dock" />
+                    </>
+                  )}
+
+                  <ResizablePanel id="workspace-stage" minSize={30}>
+                    <div className="relative flex h-full w-full min-w-0 overflow-hidden bg-canvas">
+                      {showTools && toolRailElement}
+                      <div className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-canvas">
+                        {canvasElement}
+                        {uiVisibilityMode !== 'full' && (
+                          <div className="pointer-events-auto absolute top-2.5 right-2.5 z-30">
+                            <Button
+                              variant="secondary"
+                              size="xs"
+                              aria-label="Restore studio panels"
+                              onClick={() => layoutActions.setUiVisibilityMode('full')}
+                              className="border-border-strong bg-card/90 shadow-lg backdrop-blur-sm"
+                            >
+                              <Eye size={12} aria-hidden="true" />
+                              <span>
+                                {uiVisibilityMode === 'canvas-only'
+                                  ? 'Restore UI (Tab)'
+                                  : 'Show Panels (Shift+Tab)'}
+                              </span>
+                            </Button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </ResizablePanel>
+
+                  {isRightVisible && (
+                    <>
+                      <ResizableHandle aria-label="Resize right dock" />
+                      <ResizablePanel
+                        id="dock-right"
+                        defaultSize={`${slots.right.size ?? SLOT_SIZE_LIMITS.right.defaultSize}px`}
+                        minSize={`${SLOT_SIZE_LIMITS.right.min}px`}
+                        maxSize={`${SLOT_SIZE_LIMITS.right.max}px`}
+                        collapsible
+                        collapsedSize={0}
+                      >
+                        <DockSlot
+                          slotId="right"
+                          slot={slots.right}
+                          layoutVersion={layoutVersion}
+                          closedPanes={closedPanes}
+                          workspaceLocked={workspaceLocked}
+                          hasDraggedPane={hasDraggedPane}
+                          isDragOverSlot={dragOverSlot === 'right'}
+                          dragOverZone={dragOverSlot === 'right' ? dragOverZone : null}
+                          tabDropIndicator={rightTabDropIndicator}
+                          layoutActions={layoutActions}
+                          tabMenu={tabMenu}
+                          onRegisterTabListRef={handleRegisterTabListRef}
+                          primaryPaneContent={rightPrimaryPane}
+                          secondaryPaneContent={rightSecondaryPane}
+                          extraPaneContents={rightExtraPanes}
+                        />
+                      </ResizablePanel>
+                    </>
+                  )}
+                </Resizable>
+
+                {showDocks && !isRightVisible && (
+                  <CollapsedDockRail
+                    slotId="right"
+                    slot={slots.right}
+                    workspaceLocked={workspaceLocked}
+                    hasDraggedPane={hasDraggedPane}
+                    isDragOverSlot={dragOverSlot === 'right'}
+                    layoutActions={layoutActions}
+                  />
+                )}
+              </div>
+            </ResizablePanel>
+
+            {isBottomVisible && (
+              <>
+                <ResizableHandle aria-label="Resize bottom dock" />
+                <ResizablePanel
+                  id="dock-bottom"
+                  defaultSize={`${slots.bottom.size ?? SLOT_SIZE_LIMITS.bottom.defaultSize}px`}
+                  minSize={`${SLOT_SIZE_LIMITS.bottom.min}px`}
+                  maxSize={`${SLOT_SIZE_LIMITS.bottom.max}px`}
+                  collapsible
+                  collapsedSize={0}
+                >
+                  <DockSlot
+                    slotId="bottom"
+                    slot={slots.bottom}
+                    layoutVersion={layoutVersion}
+                    closedPanes={closedPanes}
+                    workspaceLocked={workspaceLocked}
+                    hasDraggedPane={hasDraggedPane}
+                    isDragOverSlot={dragOverSlot === 'bottom'}
+                    dragOverZone={dragOverSlot === 'bottom' ? dragOverZone : null}
+                    tabDropIndicator={bottomTabDropIndicator}
+                    layoutActions={layoutActions}
+                    tabMenu={tabMenu}
+                    onRegisterTabListRef={handleRegisterTabListRef}
+                    primaryPaneContent={bottomPrimaryPane}
+                    secondaryPaneContent={bottomSecondaryPane}
+                    extraPaneContents={bottomExtraPanes}
+                  />
+                </ResizablePanel>
+              </>
             )}
-          </FloatingWindow>
-        ))}
+          </Resizable>
 
-        <Allotment vertical>
-          <Allotment.Pane>
-            <Allotment>
-              <Allotment.Pane
-                visible={
-                  slots.left.visible && slots.left.groups.some((g: any) => g.panes.length > 0)
-                }
-                preferredSize={slots.left.size || 220}
-                minSize={160}
-                priority={1 as any}
-              >
-                <DockSlotContainer
-                  slotId="left"
-                  slot={slots.left}
-                  closedPanes={closedPanes}
-                  hasDraggedPane={hasDraggedPane}
-                  isDragOverSlot={dragOverSlot === 'left'}
-                  dragOverZone={dragOverSlot === 'left' ? dragOverZone : null}
-                  tabDropIndicator={leftTabDropIndicator}
-                  layoutActions={layoutActions}
-                  tabMenu={tabMenu}
-                  onRegisterTabListRef={handleRegisterTabListRef}
-                  primaryPaneContent={leftPrimaryPane}
-                  secondaryPaneContent={leftSecondaryPane}
-                  extraPaneContents={leftExtraPanes}
-                />
-              </Allotment.Pane>
-
-              {/* Left Tool Rail (44px) */}
-              <Allotment.Pane minSize={44} maxSize={44} priority={1 as any}>
-                {toolRailElement}
-              </Allotment.Pane>
-
-              {/* Central Canvas Stage */}
-              <Allotment.Pane priority={10 as any}>
-                <div className="relative flex h-full w-full min-w-0 flex-col overflow-hidden bg-canvas">
-                  {canvasElement}
-                </div>
-              </Allotment.Pane>
-
-              <Allotment.Pane
-                visible={
-                  slots.right.visible && slots.right.groups.some((g: any) => g.panes.length > 0)
-                }
-                preferredSize={slots.right.size || 250}
-                minSize={160}
-                priority={1 as any}
-              >
-                <DockSlotContainer
-                  slotId="right"
-                  slot={slots.right}
-                  closedPanes={closedPanes}
-                  hasDraggedPane={hasDraggedPane}
-                  isDragOverSlot={dragOverSlot === 'right'}
-                  dragOverZone={dragOverSlot === 'right' ? dragOverZone : null}
-                  tabDropIndicator={rightTabDropIndicator}
-                  layoutActions={layoutActions}
-                  tabMenu={tabMenu}
-                  onRegisterTabListRef={handleRegisterTabListRef}
-                  primaryPaneContent={rightPrimaryPane}
-                  secondaryPaneContent={rightSecondaryPane}
-                  extraPaneContents={rightExtraPanes}
-                />
-              </Allotment.Pane>
-            </Allotment>
-          </Allotment.Pane>
-
-          <Allotment.Pane
-            visible={
-              slots.bottom.visible && slots.bottom.groups.some((g: any) => g.panes.length > 0)
-            }
-            preferredSize={slots.bottom.size || 200}
-            minSize={110}
-            maxSize={400}
-            priority={3 as any}
-          >
-            <DockSlotContainer
+          {showDocks && !isBottomVisible && (
+            <CollapsedDockRail
               slotId="bottom"
               slot={slots.bottom}
-              closedPanes={closedPanes}
+              workspaceLocked={workspaceLocked}
               hasDraggedPane={hasDraggedPane}
               isDragOverSlot={dragOverSlot === 'bottom'}
-              dragOverZone={dragOverSlot === 'bottom' ? dragOverZone : null}
-              tabDropIndicator={bottomTabDropIndicator}
               layoutActions={layoutActions}
-              tabMenu={tabMenu}
-              onRegisterTabListRef={handleRegisterTabListRef}
-              primaryPaneContent={bottomPrimaryPane}
-              secondaryPaneContent={bottomSecondaryPane}
-              extraPaneContents={bottomExtraPanes}
             />
-          </Allotment.Pane>
-        </Allotment>
+          )}
+        </div>
       </div>
     </>
   );
@@ -3120,6 +2788,11 @@ export const DesktopLayout: React.FC<DesktopLayoutProps> = ({
   layoutActions,
   slots,
   floatingPanes,
+  activePresetId,
+  customPresets,
+  workspaceLocked,
+  uiVisibilityMode,
+  layoutVersion,
   draggedPane,
   dragOverSlot,
   dragOverIndex,
@@ -3168,6 +2841,12 @@ export const DesktopLayout: React.FC<DesktopLayoutProps> = ({
   const isHome = activeProjectId === 'home';
   const activeLayerName = state.layers.find((l) => l.id === state.activeLayerId)?.name;
 
+  const dockIconForSlot = (targetSlot: DockSlotId) => {
+    if (targetSlot === 'left') return <PanelLeft size={13} aria-hidden="true" />;
+    if (targetSlot === 'right') return <PanelRight size={13} aria-hidden="true" />;
+    return <PanelBottom size={13} aria-hidden="true" />;
+  };
+
   return (
     <div className="flex h-full flex-col bg-background">
       <input
@@ -3178,7 +2857,6 @@ export const DesktopLayout: React.FC<DesktopLayoutProps> = ({
         onChange={handleFileChange}
       />
 
-      {/* Top Menubar Chrome */}
       <div className="z-50 flex h-8 shrink-0 items-center justify-between border-b border-border bg-card px-2 text-xs">
         <Menubar
           commands={commands}
@@ -3188,20 +2866,34 @@ export const DesktopLayout: React.FC<DesktopLayoutProps> = ({
         />
 
         <div className="flex items-center gap-2">
+          <WorkspaceSwitcher
+            activePresetId={activePresetId}
+            customPresets={customPresets}
+            workspaceLocked={workspaceLocked}
+            uiVisibilityMode={uiVisibilityMode}
+            onApplyPreset={layoutActions.applyPreset}
+            onSaveCustomPreset={layoutActions.saveCustomPreset}
+            onDeleteCustomPreset={layoutActions.deleteCustomPreset}
+            onResetWorkspace={layoutActions.resetActivePreset}
+            onToggleWorkspaceLocked={layoutActions.toggleWorkspaceLocked}
+            onToggleCanvasOnlyUi={layoutActions.toggleCanvasOnlyUi}
+            onToggleDocksOnlyUi={layoutActions.toggleDocksOnlyUi}
+          />
+
           <Button
             variant="outline"
             size="xs"
             onClick={handleOpenCommandPalette}
             className="text-muted-foreground hover:text-foreground"
           >
-            <CommandIcon size={11} />
+            <CommandIcon size={11} aria-hidden="true" />
             <span>Commands</span>
             <kbd className="font-mono text-[11px] text-muted-foreground/80">Ctrl+K</kbd>
           </Button>
 
           {!isHome && (
             <Button variant="primary" size="xs" onClick={handleExportClick}>
-              <Download size={12} />
+              <Download size={12} aria-hidden="true" />
               <span>Export</span>
             </Button>
           )}
@@ -3213,6 +2905,12 @@ export const DesktopLayout: React.FC<DesktopLayoutProps> = ({
         activeProjectId={activeProjectId}
         onSelectProject={projectActions.setActiveProjectId}
         onCloseProject={projectActions.closeProject}
+        onCloseOtherProjects={projectActions.closeOtherProjects}
+        onCloseProjectsToRight={projectActions.closeProjectsToRight}
+        onCloseAllProjects={projectActions.closeAllProjects}
+        onReorderProjects={projectActions.reorderProjects}
+        onSaveProject={projectActions.saveProject}
+        onOpenSpriteProperties={projectActions.openSpritePropertiesDialog}
         onNewProject={projectActions.createProject}
         onDropFiles={onImportFiles}
       />
@@ -3249,6 +2947,9 @@ export const DesktopLayout: React.FC<DesktopLayoutProps> = ({
           layoutActions={layoutActions}
           slots={slots}
           floatingPanes={floatingPanes}
+          workspaceLocked={workspaceLocked}
+          uiVisibilityMode={uiVisibilityMode}
+          layoutVersion={layoutVersion}
           draggedPane={draggedPane}
           dragOverSlot={dragOverSlot}
           dragOverIndex={dragOverIndex}
@@ -3268,60 +2969,119 @@ export const DesktopLayout: React.FC<DesktopLayoutProps> = ({
         />
       )}
 
-      {/* Dock Tab Context Menu via @ui-sdk/react MenuController */}
       <Menu controller={tabMenu}>
-        <MenuContent<TabMenuPayload> align="start" className="w-52">
+        <MenuContent<TabMenuPayload> align="start" className="w-56">
           {(menuState) => {
             const ctx = menuState.payload;
             if (!ctx) return null;
-            const title = PANE_METADATA[ctx.paneId]?.title || ctx.paneId;
+            const title = getPaneTitle(ctx.paneId);
+            const isFloating = ctx.slotId === 'floating';
+            const slotObj = !isFloating ? slots[ctx.slotId] : null;
+            const groupObj =
+              slotObj && ctx.groupId ? slotObj.groups.find((g) => g.id === ctx.groupId) : null;
+            const paneIndex = groupObj ? groupObj.panes.indexOf(ctx.paneId) : -1;
+            const floatingObj = isFloating
+              ? floatingPanes.find((fp) => fp.id === ctx.paneId)
+              : null;
 
             return (
               <>
                 <MenuGroup>
-                  <MenuGroupLabel>{title}</MenuGroupLabel>
-                  <MenuItem value="close-tab" onSelect={() => layoutActions.handleClosePane(ctx.paneId)}>
+                  <MenuGroupLabel>
+                    {title}
+                    {workspaceLocked ? ' (Locked)' : ''}
+                  </MenuGroupLabel>
+                  <MenuItem
+                    value="close-tab"
+                    disabled={workspaceLocked}
+                    onSelect={() => layoutActions.handleClosePane(ctx.paneId)}
+                  >
                     <MenuItemIcon>
-                      <X size={13} />
+                      <X size={13} aria-hidden="true" />
                     </MenuItemIcon>
-                    <span>Close Tab</span>
+                    <span>Close Panel</span>
                   </MenuItem>
 
-                  {ctx.slotId !== 'floating' && ctx.groupId && (
+                  {!isFloating && ctx.groupId && (
                     <MenuItem
                       value="close-others"
+                      disabled={workspaceLocked || !groupObj || groupObj.panes.length <= 1}
                       onSelect={() =>
                         layoutActions.handleCloseOtherPanesInGroup(
-                          ctx.slotId as 'left' | 'right' | 'bottom',
+                          ctx.slotId as DockSlotId,
                           ctx.groupId!,
                           ctx.paneId
                         )
                       }
                     >
                       <MenuItemIcon>
-                        <Minus size={13} />
+                        <Minus size={13} aria-hidden="true" />
                       </MenuItemIcon>
-                      <span>Close Other Tabs</span>
+                      <span>Close Other Panels</span>
                     </MenuItem>
                   )}
 
-                  {ctx.slotId !== 'floating' && (
+                  {!isFloating && (
                     <MenuItem
                       value="close-all-dock"
                       destructive
+                      disabled={workspaceLocked}
+                      data-agent-confirm={`Close all panels in ${ctx.slotId} dock`}
                       onSelect={() =>
-                        layoutActions.handleCloseAllPanesInSlot(ctx.slotId as 'left' | 'right' | 'bottom')
+                        layoutActions.handleCloseAllPanesInSlot(ctx.slotId as DockSlotId)
                       }
                     >
                       <MenuItemIcon>
-                        <X size={13} className="text-destructive" />
+                        <X size={13} aria-hidden="true" className="text-destructive" />
                       </MenuItemIcon>
-                      <span>Close All Tabs in Dock</span>
+                      <span>Close All Panels in Dock</span>
                     </MenuItem>
                   )}
                 </MenuGroup>
 
-                {ctx.slotId !== 'floating' && (
+                {!isFloating && ctx.groupId && groupObj && groupObj.panes.length > 1 && (
+                  <>
+                    <MenuSeparator />
+                    <MenuGroup>
+                      <MenuItem
+                        value="move-tab-left"
+                        disabled={workspaceLocked || paneIndex <= 0}
+                        onSelect={() =>
+                          layoutActions.reorderPaneInGroup(
+                            ctx.slotId as DockSlotId,
+                            ctx.groupId!,
+                            ctx.paneId,
+                            -1
+                          )
+                        }
+                      >
+                        <MenuItemIcon>
+                          <ArrowLeft size={13} aria-hidden="true" />
+                        </MenuItemIcon>
+                        <span>Move Tab Left</span>
+                      </MenuItem>
+                      <MenuItem
+                        value="move-tab-right"
+                        disabled={workspaceLocked || paneIndex >= groupObj.panes.length - 1}
+                        onSelect={() =>
+                          layoutActions.reorderPaneInGroup(
+                            ctx.slotId as DockSlotId,
+                            ctx.groupId!,
+                            ctx.paneId,
+                            1
+                          )
+                        }
+                      >
+                        <MenuItemIcon>
+                          <ArrowRight size={13} aria-hidden="true" />
+                        </MenuItemIcon>
+                        <span>Move Tab Right</span>
+                      </MenuItem>
+                    </MenuGroup>
+                  </>
+                )}
+
+                {!isFloating && (
                   <>
                     {ctx.groupId && (
                       <>
@@ -3329,9 +3089,10 @@ export const DesktopLayout: React.FC<DesktopLayoutProps> = ({
                         <MenuGroup>
                           <MenuItem
                             value="split-down"
+                            disabled={workspaceLocked || !groupObj || groupObj.panes.length <= 1}
                             onSelect={() =>
                               layoutActions.splitGroup(
-                                ctx.slotId as 'left' | 'right' | 'bottom',
+                                ctx.slotId as DockSlotId,
                                 ctx.groupId!,
                                 ctx.paneId,
                                 'vertical'
@@ -3339,15 +3100,16 @@ export const DesktopLayout: React.FC<DesktopLayoutProps> = ({
                             }
                           >
                             <MenuItemIcon>
-                              <FlipVertical size={13} />
+                              <FlipVertical size={13} aria-hidden="true" />
                             </MenuItemIcon>
                             <span>Split Down</span>
                           </MenuItem>
                           <MenuItem
                             value="split-right"
+                            disabled={workspaceLocked || !groupObj || groupObj.panes.length <= 1}
                             onSelect={() =>
                               layoutActions.splitGroup(
-                                ctx.slotId as 'left' | 'right' | 'bottom',
+                                ctx.slotId as DockSlotId,
                                 ctx.groupId!,
                                 ctx.paneId,
                                 'horizontal'
@@ -3355,21 +3117,22 @@ export const DesktopLayout: React.FC<DesktopLayoutProps> = ({
                             }
                           >
                             <MenuItemIcon>
-                              <FlipVertical size={13} className="rotate-90" />
+                              <FlipVertical size={13} aria-hidden="true" className="rotate-90" />
                             </MenuItemIcon>
                             <span>Split Right</span>
                           </MenuItem>
-                          {slots[ctx.slotId]?.groups.length > 1 && (
+                          {slotObj && slotObj.groups.length > 1 && (
                             <MenuItem
                               value="unsplit"
+                              disabled={workspaceLocked}
                               onSelect={() =>
-                                layoutActions.unsplitSlot(ctx.slotId as 'left' | 'right' | 'bottom')
+                                layoutActions.unsplitSlot(ctx.slotId as DockSlotId)
                               }
                             >
                               <MenuItemIcon>
-                                <ArrowRightLeft size={13} />
+                                <ArrowRightLeft size={13} aria-hidden="true" />
                               </MenuItemIcon>
-                              <span>Unsplit View</span>
+                              <span>Merge Split Groups</span>
                             </MenuItem>
                           )}
                         </MenuGroup>
@@ -3380,12 +3143,13 @@ export const DesktopLayout: React.FC<DesktopLayoutProps> = ({
                     <MenuGroup>
                       <MenuItem
                         value="float"
+                        disabled={workspaceLocked}
                         onSelect={() =>
                           layoutActions.floatPane(ctx.paneId, ctx.slotId, ctx.groupId, 160, 120)
                         }
                       >
                         <MenuItemIcon>
-                          <Move size={13} />
+                          <Move size={13} aria-hidden="true" />
                         </MenuItemIcon>
                         <span>Float Window</span>
                       </MenuItem>
@@ -3393,36 +3157,56 @@ export const DesktopLayout: React.FC<DesktopLayoutProps> = ({
                         <MenuItem
                           key={targetSlot}
                           value={`move-${targetSlot}`}
+                          disabled={workspaceLocked}
                           onSelect={() => layoutActions.handleAddPaneToSlot(targetSlot, ctx.paneId)}
                         >
-                          <MenuItemIcon>
-                            <Move size={13} />
-                          </MenuItemIcon>
-                          <span>
-                            Move to {targetSlot.charAt(0).toUpperCase() + targetSlot.slice(1)} Dock
-                          </span>
+                          <MenuItemIcon>{dockIconForSlot(targetSlot)}</MenuItemIcon>
+                          <span>Move to {getSlotLabel(targetSlot)} Dock</span>
                         </MenuItem>
                       ))}
                     </MenuGroup>
                   </>
                 )}
 
-                {ctx.slotId === 'floating' && (
+                {isFloating && (
                   <>
+                    <MenuSeparator />
+                    <MenuGroup>
+                      <MenuItem
+                        value="toggle-shade"
+                        onSelect={() => layoutActions.toggleShadeFloatingPane(ctx.paneId)}
+                      >
+                        <MenuItemIcon>
+                          {floatingObj?.shaded ? (
+                            <ChevronDown size={13} aria-hidden="true" />
+                          ) : (
+                            <ChevronUp size={13} aria-hidden="true" />
+                          )}
+                        </MenuItemIcon>
+                        <span>{floatingObj?.shaded ? 'Expand Window' : 'Shade Window'}</span>
+                      </MenuItem>
+                      <MenuItem
+                        value="reset-float-size"
+                        disabled={workspaceLocked}
+                        onSelect={() => layoutActions.resetFloatingPaneSize(ctx.paneId)}
+                      >
+                        <MenuItemIcon>
+                          <RotateCcw size={13} aria-hidden="true" />
+                        </MenuItemIcon>
+                        <span>Reset Window Size</span>
+                      </MenuItem>
+                    </MenuGroup>
                     <MenuSeparator />
                     <MenuGroup>
                       {DOCK_SLOTS.map((targetSlot) => (
                         <MenuItem
                           key={targetSlot}
                           value={`dock-${targetSlot}`}
+                          disabled={workspaceLocked}
                           onSelect={() => layoutActions.handleAddPaneToSlot(targetSlot, ctx.paneId)}
                         >
-                          <MenuItemIcon>
-                            <Move size={13} />
-                          </MenuItemIcon>
-                          <span>
-                            Dock to {targetSlot.charAt(0).toUpperCase() + targetSlot.slice(1)}
-                          </span>
+                          <MenuItemIcon>{dockIconForSlot(targetSlot)}</MenuItemIcon>
+                          <span>Dock to {getSlotLabel(targetSlot)}</span>
                         </MenuItem>
                       ))}
                     </MenuGroup>

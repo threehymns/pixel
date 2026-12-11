@@ -41,7 +41,7 @@ const ResizableHandle = React.forwardRef<
   <PrimitiveResizableHandle
     ref={ref}
     className={cn(
-      "relative shrink-0 bg-border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[orientation=horizontal]:w-px data-[orientation=horizontal]:h-full data-[orientation=vertical]:h-px data-[orientation=vertical]:w-full data-[hovering]:bg-primary/70 data-[dragging]:bg-primary after:absolute after:inset-0 data-[orientation=horizontal]:after:-inset-x-1.5 data-[orientation=vertical]:after:-inset-y-1.5",
+      "relative shrink-0 bg-border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[orientation=horizontal]:w-[2px] data-[orientation=horizontal]:h-full data-[orientation=vertical]:h-[2px] data-[orientation=vertical]:w-full data-[hovering]:bg-primary/80 data-[dragging]:bg-primary data-[disabled]:cursor-default data-[disabled]:opacity-50 after:absolute after:inset-0 data-[orientation=horizontal]:after:-inset-x-1.5 data-[orientation=vertical]:after:-inset-y-1.5",
       className
     )}
     {...props}

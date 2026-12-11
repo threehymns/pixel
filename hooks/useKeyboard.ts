@@ -154,6 +154,31 @@ export function useKeyboard(
                   continue; 
               }
               if (
+                key === 'tab' &&
+                !e.ctrlKey &&
+                !e.metaKey &&
+                !e.altKey
+              ) {
+                const hasOverlayOpen = Boolean(
+                  document.querySelector(
+                    '[role="dialog"], [role="alertdialog"], [role="menu"], [data-slot="popover-content"][data-open]'
+                  )
+                );
+                if (hasOverlayOpen) {
+                  continue;
+                }
+                if (
+                  e.target instanceof HTMLElement &&
+                  e.target !== document.body &&
+                  e.target !== document.documentElement &&
+                  e.target.closest(
+                    'input, textarea, select, button, a, summary, [contenteditable="true"], [role="button"], [role="tab"], [role="menuitem"], [role="option"], [role="slider"], [role="spinbutton"], [role="treeitem"], [role="gridcell"], [role="separator"], [role="checkbox"], [role="switch"], [role="radio"], [tabindex]:not([data-workspace-stage])'
+                  )
+                ) {
+                  continue;
+                }
+              }
+              if (
                 key === 'enter' &&
                 !e.ctrlKey &&
                 !e.metaKey &&

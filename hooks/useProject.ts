@@ -1324,6 +1324,73 @@ export function useProject() {
     setActiveProjectId(nextActiveId);
   };
 
+  const closeOtherProjects = (keepId: string) => {
+    const { projects } = latestRef.current;
+    const toClose = projects.filter((p) => p.data.id !== keepId).map((p) => p.data.id);
+    if (toClose.length === 0) return;
+    toClose.forEach((id) => {
+      const cancelHydration = hydrationCancelsRef.current.get(id);
+      if (cancelHydration) {
+        cancelHydration();
+        hydrationCancelsRef.current.delete(id);
+      }
+      persistedDocsRef.current.delete(id);
+    });
+    releaseScratchRenderBuffers();
+    setProjects((prev) => prev.filter((p) => p.data.id === keepId));
+    setActiveProjectId(keepId);
+  };
+
+  const closeProjectsToRight = (anchorId: string) => {
+    const { projects, activeProjectId } = latestRef.current;
+    const anchorIdx = projects.findIndex((p) => p.data.id === anchorId);
+    if (anchorIdx === -1 || anchorIdx >= projects.length - 1) return;
+    const toCloseIds = new Set(projects.slice(anchorIdx + 1).map((p) => p.data.id));
+    toCloseIds.forEach((id) => {
+      const cancelHydration = hydrationCancelsRef.current.get(id);
+      if (cancelHydration) {
+        cancelHydration();
+        hydrationCancelsRef.current.delete(id);
+      }
+      persistedDocsRef.current.delete(id);
+    });
+    releaseScratchRenderBuffers();
+    setProjects((prev) => prev.filter((p) => !toCloseIds.has(p.data.id)));
+    if (toCloseIds.has(activeProjectId)) {
+      setActiveProjectId(anchorId);
+    }
+  };
+
+  const closeAllProjects = () => {
+    const { projects } = latestRef.current;
+    projects.forEach((p) => {
+      const id = p.data.id;
+      const cancelHydration = hydrationCancelsRef.current.get(id);
+      if (cancelHydration) {
+        cancelHydration();
+        hydrationCancelsRef.current.delete(id);
+      }
+      persistedDocsRef.current.delete(id);
+    });
+    releaseScratchRenderBuffers();
+    setProjects(() => []);
+    setActiveProjectId('home');
+  };
+
+  const reorderProjects = (fromId: string, targetIndex: number) => {
+    setProjects((prev) => {
+      const fromIdx = prev.findIndex((p) => p.data.id === fromId);
+      if (fromIdx === -1) return prev;
+      const clampedTarget = Math.max(0, Math.min(prev.length, targetIndex));
+      const next = [...prev];
+      const [moved] = next.splice(fromIdx, 1);
+      const insertAt = fromIdx < clampedTarget ? clampedTarget - 1 : clampedTarget;
+      if (insertAt === fromIdx) return prev;
+      next.splice(Math.max(0, Math.min(next.length, insertAt)), 0, moved);
+      return next;
+    });
+  };
+
   const switchTab = (direction: 'next' | 'prev') => {
       const { projects, activeProjectId } = latestRef.current;
       if (activeProjectId === 'home') {
@@ -5636,6 +5703,10 @@ export function useProject() {
     saveProject,
     saveProjectAs,
     closeProject,
+    closeOtherProjects,
+    closeProjectsToRight,
+    closeAllProjects,
+    reorderProjects,
     switchTab,
     updateState,
     undo,
@@ -5762,6 +5833,10 @@ export function useProject() {
     saveProject,
     saveProjectAs,
     closeProject,
+    closeOtherProjects,
+    closeProjectsToRight,
+    closeAllProjects,
+    reorderProjects,
     switchTab,
     updateState,
     undo,

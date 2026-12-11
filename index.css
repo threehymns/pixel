@@ -1,6 +1,5 @@
 @layer ui-sdk;
 @import "tailwindcss";
-@import "allotment/dist/style.css";
 
 :root {
   /* Unified Pro Dark Studio Tokens (OKLCH) */
@@ -38,12 +37,6 @@
   --ring: var(--primary);
 
   --radius: 0.375rem;
-
-  /* Allotment Theme Overrides */
-  --sash-size: 6px;
-  --sash-hover-size: 6px;
-  --focus-border: var(--primary);
-  --separator-border: var(--border);
 }
 
 @theme {
@@ -158,11 +151,6 @@ body {
     var(--checker-a) 270deg
   );
   background-size: 12px 12px;
-}
-
-/* Allotment Sash Styling */
-.allotment-module_splitView__L-y5K {
-  background: var(--background) !important;
 }
 
 .mask-fade-edges {
