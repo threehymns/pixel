@@ -153,6 +153,17 @@ body {
   background-size: 12px 12px;
 }
 
+.checkerboard-alpha-light {
+  background-color: #d4d4d8;
+  background-image: conic-gradient(
+    #f4f4f5 90deg,
+    #d4d4d8 90deg 180deg,
+    #f4f4f5 180deg 270deg,
+    #d4d4d8 270deg
+  );
+  background-size: 12px 12px;
+}
+
 .mask-fade-edges {
   mask-image: linear-gradient(to right, transparent, black 5%, black 95%, transparent);
 }

@@ -35,6 +35,10 @@ import {
   PixelDirtyRect,
 } from '../utils/pixelBuffer';
 import { setLiveZoom } from '../hooks/useCursorStore';
+import {
+  publishCanvasViewport,
+  subscribeCanvasViewportCommand,
+} from '../hooks/useViewportStore';
 import { Check, Crop, Layers, RotateCcw, Scissors, X } from './Icons';
 import { Button } from './ui/button';
 import { isFileDragEvent, extractDroppedFiles } from '../utils/fileDrop';
@@ -824,6 +828,18 @@ export const Canvas: React.FC<CanvasProps> = ({
     if (refImg && refImg.visible && refEl) {
       refEl.style.transform = `translate(${curPan.x + refImg.x * curZoom}px, ${curPan.y + refImg.y * curZoom}px) scale(${refImg.scale * curZoom})`;
     }
+
+    if (cw > 0 && ch > 0 && curZoom > 0) {
+      publishCanvasViewport({
+        projectId: liveStateRef.current.projectId,
+        pan: { x: curPan.x, y: curPan.y },
+        zoom: curZoom,
+        containerWidth: cw,
+        containerHeight: ch,
+        spriteWidth: w,
+        spriteHeight: h,
+      });
+    }
   }, []);
 
   useEffect(() => {
@@ -941,6 +957,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       liveOpacityViewportModeRef.current = false;
       selectionPathCacheRef.current = null;
       setLiveZoom(null);
+      publishCanvasViewport(null);
 
       // Release all offscreen canvas GPU/backing buffers on unmount
       releaseCanvas(offscreenCanvasRef.current);
@@ -1007,6 +1024,55 @@ export const Canvas: React.FC<CanvasProps> = ({
     },
     [syncViewportDom]
   );
+
+  useEffect(() => {
+    return subscribeCanvasViewportCommand((cmd) => {
+      const live = liveStateRef.current;
+      if (cmd.projectId !== live.projectId) return;
+      const { width: cw, height: ch } = containerSizeRef.current;
+      if (cw <= 0 || ch <= 0) return;
+
+      if (cmd.type === 'center-on') {
+        const curZoom = zoomRef.current;
+        const nextPan = {
+          x: cw / 2 - cmd.spriteX * curZoom,
+          y: ch / 2 - cmd.spriteY * curZoom,
+        };
+        applyImperativeViewport(nextPan, curZoom, false);
+        return;
+      }
+
+      if (cmd.type === 'set-zoom') {
+        const curZoom = zoomRef.current;
+        const curPan = panRef.current;
+        const nextZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, cmd.zoom));
+        const centerSpriteX = (cw / 2 - curPan.x) / curZoom;
+        const centerSpriteY = (ch / 2 - curPan.y) / curZoom;
+        const nextPan = {
+          x: cw / 2 - centerSpriteX * nextZoom,
+          y: ch / 2 - centerSpriteY * nextZoom,
+        };
+        applyImperativeViewport(nextPan, nextZoom, true);
+        return;
+      }
+
+      if (cmd.type === 'fit') {
+        const padding = 48;
+        const availW = Math.max(64, cw - padding);
+        const availH = Math.max(64, ch - padding);
+        const rawZoom = Math.min(
+          availW / Math.max(1, live.width),
+          availH / Math.max(1, live.height)
+        );
+        const fittedZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.floor(rawZoom * 10) / 10));
+        const nextPan = {
+          x: (cw - live.width * fittedZoom) / 2,
+          y: (ch - live.height * fittedZoom) / 2,
+        };
+        applyImperativeViewport(nextPan, fittedZoom, true);
+      }
+    });
+  }, [applyImperativeViewport]);
 
   const [startPos, setStartPos] = useState<Position | null>(null);
   const [polyPoints, setPolyPoints] = useState<Position[]>([]);

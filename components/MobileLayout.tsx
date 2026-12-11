@@ -1719,13 +1719,25 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
             {activePanel === 'preview' && (
               <Preview
                 density="touch"
+                projectId={state.id}
                 frames={state.frames}
                 layers={state.layers}
                 tags={state.tags}
                 palette={state.palette}
+                colorMode={state.colorMode}
                 spriteWidth={state.width}
                 spriteHeight={state.height}
                 activeFrameIndex={state.activeFrameIndex}
+                zoom={state.zoom}
+                onZoom={(nextZoom) => updateState((prev) => ({ ...prev, zoom: nextZoom }))}
+                onZoomFit={onZoomFit}
+                onSelectFrame={(frameIndex) =>
+                  updateState((prev) => ({
+                    ...prev,
+                    activeFrameIndex: frameIndex,
+                    selectedFrameIndices: [frameIndex],
+                  }))
+                }
                 width={0}
               />
             )}

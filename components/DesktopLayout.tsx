@@ -172,6 +172,7 @@ interface DesktopWorkspaceProps {
   layerPropertiesState?: { isOpen: boolean; layer: any };
   onCloseLayerProperties?: () => void;
   fitTrigger?: number;
+  onZoomFit?: () => void;
   onPreviewLayer?: (id: string, updates: any) => void;
   onRevertLayerPreview?: (id: string, snapshot: any) => void;
   onPreviewTag?: (tag: any) => void;
@@ -241,6 +242,7 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
   layerPropertiesState,
   onCloseLayerProperties,
   fitTrigger,
+  onZoomFit,
   onPreviewLayer,
   onRevertLayerPreview,
   onPreviewTag,
@@ -603,13 +605,19 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
   const previewElement = (
     <Preview
       width={0}
+      projectId={state.id}
       frames={state.frames}
       layers={state.layers}
       tags={state.tags}
       palette={state.palette}
+      colorMode={state.colorMode}
       spriteWidth={state.width}
       spriteHeight={state.height}
       activeFrameIndex={state.activeFrameIndex}
+      zoom={state.zoom}
+      onZoom={(nextZoom) => updateState((prev) => ({ ...prev, zoom: nextZoom }))}
+      onZoomFit={onZoomFit}
+      onSelectFrame={(frameIndex) => handleSelectFrames([frameIndex], frameIndex)}
       onClose={handleClosePreview}
     />
   );
@@ -1359,6 +1367,7 @@ export const DesktopLayout: React.FC<DesktopLayoutProps> = ({
           layerPropertiesState={layerPropertiesState}
           onCloseLayerProperties={onCloseLayerProperties}
           fitTrigger={fitTrigger}
+          onZoomFit={onZoomFit}
           onPreviewLayer={onPreviewLayer}
           onRevertLayerPreview={onRevertLayerPreview}
           onPreviewTag={onPreviewTag}
