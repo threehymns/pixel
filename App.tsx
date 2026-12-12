@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { CommandPalette } from './components/CommandPalette';
+import { CommandPalette, CommandPaletteContext } from './components/CommandPalette';
+import { KeyboardShortcutsDialog } from './components/commands/KeyboardShortcutsDialog';
 import { NewProjectDialog } from './components/NewProjectDialog';
 import { CanvasResizeDialog } from './components/CanvasResizeDialog';
 import { ReferenceImageDialog, ReferenceImageConfig } from './components/ReferenceImageDialog';
@@ -51,6 +52,9 @@ const CLOSED_TAG_PROPS = { isOpen: false, tag: null, isNew: false };
 interface AppDialogsProps {
   isCmdPaletteOpen: boolean;
   onCloseCmdPalette: () => void;
+  commandPaletteContext?: CommandPaletteContext;
+  isShortcutsDialogOpen: boolean;
+  onCloseShortcutsDialog: () => void;
   commands: any[];
   isNewProjectDialogOpen: boolean;
   onCloseNewProjectDialog: () => void;
@@ -110,6 +114,9 @@ interface AppDialogsProps {
 const AppDialogs: React.FC<AppDialogsProps> = ({
   isCmdPaletteOpen,
   onCloseCmdPalette,
+  commandPaletteContext,
+  isShortcutsDialogOpen,
+  onCloseShortcutsDialog,
   commands,
   isNewProjectDialogOpen,
   onCloseNewProjectDialog,
@@ -165,6 +172,15 @@ const AppDialogs: React.FC<AppDialogsProps> = ({
         <CommandPalette
           isOpen={isCmdPaletteOpen}
           onClose={onCloseCmdPalette}
+          commands={commands}
+          context={commandPaletteContext}
+        />
+      )}
+
+      {isShortcutsDialogOpen && (
+        <KeyboardShortcutsDialog
+          isOpen={isShortcutsDialogOpen}
+          onClose={onCloseShortcutsDialog}
           commands={commands}
         />
       )}
@@ -291,6 +307,7 @@ const AppDialogs: React.FC<AppDialogsProps> = ({
 
 export default function App() {
   const [isCmdPaletteOpen, setIsCmdPaletteOpen] = useState(false);
+  const [isShortcutsDialogOpen, setIsShortcutsDialogOpen] = useState(false);
   const [isNewProjectDialogOpen, setIsNewProjectDialogOpen] = useState(false);
   const [isResizeCanvasDialogOpen, setIsResizeCanvasDialogOpen] = useState(false);
   const [isReferenceImageDialogOpen, setIsReferenceImageDialogOpen] = useState(false);
@@ -693,6 +710,7 @@ export default function App() {
   const closeTagPopover = () => setTagPropertiesState(CLOSED_TAG_PROPS);
   const closeLayerProperties = () => setLayerPropertiesState(CLOSED_LAYER_PROPS);
   const closeCmdPalette = () => setIsCmdPaletteOpen(false);
+  const closeShortcutsDialog = () => setIsShortcutsDialogOpen(false);
   const closeNewProjectDialog = () => setIsNewProjectDialogOpen(false);
   const closeResizeCanvasDialog = () => setIsResizeCanvasDialogOpen(false);
   const closeReferenceImageDialog = () => setIsReferenceImageDialogOpen(false);
@@ -704,6 +722,7 @@ export default function App() {
   const downloadSpriteSheet = () => openExportDialog('spritesheet');
   const downloadGif = () => openExportDialog('gif');
   const openCmdPalette = () => setIsCmdPaletteOpen(true);
+  const openShortcutsDialog = () => setIsShortcutsDialogOpen(true);
 
   const handleUndoWithStatus = () => {
     const { history: activeHistory, historyIndex: activeHistoryIdx } = getActiveHistoryInfo();
@@ -862,6 +881,7 @@ export default function App() {
       activePresetId: layout.activePresetId,
     },
     openCmdPalette,
+    openShortcutsDialog,
     onOpenProject: handleOpenFile,
   });
 
@@ -938,7 +958,54 @@ export default function App() {
       <AppDialogs
         isCmdPaletteOpen={isCmdPaletteOpen}
         onCloseCmdPalette={closeCmdPalette}
-        commands={isCmdPaletteOpen ? commands : EMPTY_COMMANDS}
+        commandPaletteContext={
+          isCmdPaletteOpen
+            ? {
+                layers: state.layers,
+                activeLayerId: state.activeLayerId,
+                onSelectLayer: (layerId) =>
+                  updateState((prev) => ({
+                    ...prev,
+                    activeLayerId: layerId,
+                    selectedLayerIds: [layerId],
+                  })),
+                framesCount: state.frames.length,
+                activeFrameIndex: state.activeFrameIndex,
+                tags: state.tags,
+                onSelectFrame: (frameIndex) =>
+                  updateState((prev) => ({
+                    ...prev,
+                    activeFrameIndex: frameIndex,
+                    selectedFrameIndices: [frameIndex],
+                  })),
+                tabs,
+                activeProjectId,
+                onSelectProject: projectActions.setActiveProjectId,
+                palettes: state.paletteLibrary,
+                activePaletteId: state.activePaletteId,
+                onSelectPalette: (paletteId) => {
+                  const target = state.paletteLibrary.find((p) => p.id === paletteId);
+                  if (!target) return;
+                  updateStateWithStatus(
+                    (prev) => ({
+                      ...prev,
+                      activePaletteId: target.id,
+                      palette: [...target.colors],
+                    }),
+                    { action: `Switched palette to ${target.name}` }
+                  );
+                },
+                onSetZoom: handleZoomToLevel,
+                onZoomFit: handleZoomFit,
+                onZoomSelection: handleZoomToSelection,
+                hasSelection: Boolean(state.selection && state.selection.size > 0),
+                onOpenShortcutsDialog: openShortcutsDialog,
+              }
+            : undefined
+        }
+        isShortcutsDialogOpen={isShortcutsDialogOpen}
+        onCloseShortcutsDialog={closeShortcutsDialog}
+        commands={isCmdPaletteOpen || isShortcutsDialogOpen ? commands : EMPTY_COMMANDS}
         isNewProjectDialogOpen={isNewProjectDialogOpen}
         onCloseNewProjectDialog={closeNewProjectDialog}
         onCreateProject={projectActions.createProject}
@@ -1051,6 +1118,7 @@ export default function App() {
           canUndo={canUndo}
           canRedo={canRedo}
           onOpenCommandPalette={openCmdPalette}
+          onOpenShortcutsDialog={openShortcutsDialog}
           activeTagPopover={isTimelinePaneVisible ? tagPropertiesState : CLOSED_TAG_PROPS}
           onCloseTagPopover={closeTagPopover}
           layerPropertiesState={isLayersPaneVisible ? layerPropertiesState : CLOSED_LAYER_PROPS}

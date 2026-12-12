@@ -65,6 +65,7 @@ import {
   Download,
   Eye,
   FlipVertical,
+  Keyboard,
   Minus,
   Move,
   PanelBottom,
@@ -73,6 +74,7 @@ import {
   RotateCcw,
   X,
 } from './Icons';
+import { chordToAriaKeyshortcuts, useIsMac } from './commands/keymap';
 
 const NOOP = () => {};
 
@@ -95,6 +97,7 @@ interface DesktopLayoutProps {
   canUndo?: boolean;
   canRedo?: boolean;
   onOpenCommandPalette?: () => void;
+  onOpenShortcutsDialog?: () => void;
   canvasTools: any;
   fileSystem: any;
   handleFileChange: (e: React.ChangeEvent<HTMLInputElement>) => void;
@@ -1192,6 +1195,7 @@ export const DesktopLayout: React.FC<DesktopLayoutProps> = ({
   canUndo = false,
   canRedo = false,
   onOpenCommandPalette,
+  onOpenShortcutsDialog,
   canvasTools,
   fileSystem,
   handleFileChange,
@@ -1255,6 +1259,20 @@ export const DesktopLayout: React.FC<DesktopLayoutProps> = ({
     }
   };
 
+  const handleOpenShortcuts = () => {
+    if (onOpenShortcutsDialog) {
+      onOpenShortcutsDialog();
+    } else {
+      commands.find((c) => c.id === 'app.keyboardShortcuts')?.perform();
+    }
+  };
+
+  const isMac = useIsMac();
+  const cmdPaletteCommand = commands.find((c) => c.id === 'app.commandPalette');
+  const shortcutsCommand = commands.find((c) => c.id === 'app.keyboardShortcuts');
+  const cmdPaletteHint = cmdPaletteCommand?.hotkey || (isMac ? '⌘K' : 'Ctrl+K');
+  const shortcutsHint = shortcutsCommand?.hotkey || (isMac ? '⌘/' : 'Ctrl+/');
+
   const isHome = activeProjectId === 'home';
   const activeLayerName = state.layers.find((l) => l.id === state.activeLayerId)?.name;
 
@@ -1297,15 +1315,45 @@ export const DesktopLayout: React.FC<DesktopLayoutProps> = ({
             onToggleDocksOnlyUi={layoutActions.toggleDocksOnlyUi}
           />
 
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <IconButton
+                  variant="ghost"
+                  size="xs"
+                  aria-label="Keyboard Shortcuts"
+                  aria-keyshortcuts={chordToAriaKeyshortcuts(
+                    shortcutsCommand?.canonicalShortcut,
+                    isMac
+                  )}
+                  onClick={handleOpenShortcuts}
+                  className="text-muted-foreground hover:text-foreground"
+                />
+              }
+            >
+              <Keyboard size={13} aria-hidden="true" />
+            </TooltipTrigger>
+            <TooltipContent>
+              Keyboard Shortcuts
+              {shortcutsHint && <TooltipShortcut>{shortcutsHint}</TooltipShortcut>}
+            </TooltipContent>
+          </Tooltip>
+
           <Button
             variant="outline"
             size="xs"
+            aria-keyshortcuts={chordToAriaKeyshortcuts(
+              cmdPaletteCommand?.canonicalShortcut,
+              isMac
+            )}
             onClick={handleOpenCommandPalette}
             className="text-muted-foreground hover:text-foreground"
           >
             <CommandIcon size={11} aria-hidden="true" />
             <span>Commands</span>
-            <kbd className="font-mono text-[11px] text-muted-foreground/80">Ctrl+K</kbd>
+            <kbd className="font-mono text-[11px] text-muted-foreground/80">
+              {cmdPaletteHint}
+            </kbd>
           </Button>
 
           {!isHome && (

@@ -8,6 +8,7 @@ import {
   useLiveZoom,
 } from '../hooks/useCursorStore';
 import { useStatusMessage } from '../hooks/useStatusStore';
+import { useSpringLoadedStatus } from './commands/keymap';
 import { Toolbar, ToolbarButton, ToolbarSeparator } from './ui/toolbar';
 import { Separator } from './ui/separator';
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip';
@@ -107,6 +108,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   const pixelSample = useCursorPixelSample();
   const liveZoom = useLiveZoom();
   const statusMessage = useStatusMessage();
+  const springLoaded = useSpringLoadedStatus();
   const mousePos = mousePosProp !== undefined ? mousePosProp : storeMousePos;
   const dragStartPos = dragStartPosProp !== undefined ? dragStartPosProp : storeDragStartPos;
 
@@ -143,6 +145,35 @@ export const StatusBar: React.FC<StatusBarProps> = ({
         <div role="status" aria-live="polite" className={`flex items-center gap-1.5 font-medium ${cls}`}>
           <Icon size={12} className="shrink-0" />
           <span className="truncate">{statusMessage.text}</span>
+        </div>
+      );
+    }
+
+    if (springLoaded) {
+      const formatToolName = (t: ToolType) =>
+        t
+          .replace('-select', ' Select')
+          .replace('filled-', 'Filled ')
+          .replace('color-replace', 'Color Replace')
+          .replace('magic-wand', 'Magic Wand');
+      return (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-center gap-1.5 font-medium text-primary"
+        >
+          <span className="rounded bg-primary/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide">
+            Spring-Loaded
+          </span>
+          <span className="capitalize text-foreground">
+            {formatToolName(springLoaded.activeTool)}
+          </span>
+          <span className="text-muted-foreground">
+            · release key to return to{' '}
+            <span className="capitalize text-foreground">
+              {formatToolName(springLoaded.previousTool)}
+            </span>
+          </span>
         </div>
       );
     }

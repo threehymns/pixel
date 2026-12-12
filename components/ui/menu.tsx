@@ -34,7 +34,7 @@ const MenuSub: React.FC<React.ComponentPropsWithoutRef<typeof PrimitiveMenuSub>>
 );
 
 const menuContentClass =
-  "z-50 min-w-[11rem] overflow-hidden rounded-lg border border-border-strong bg-popover p-1 text-popover-foreground shadow-2xl outline-none";
+  "z-50 max-h-[min(var(--available-height,75vh),75vh)] min-w-[11rem] overflow-y-auto overflow-x-hidden rounded-lg border border-border-strong bg-popover p-1 text-popover-foreground shadow-2xl outline-none";
 
 const menuItemClass =
   "relative flex w-full cursor-default select-none items-center gap-2 rounded-sm px-2.5 py-1.5 text-xs text-foreground outline-none transition-colors data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-40";

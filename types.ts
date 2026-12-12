@@ -365,8 +365,12 @@ export interface Command {
   id: string;
   label: string;
   category: 'File' | 'Edit' | 'Tools' | 'View' | 'Select' | 'Sprite' | 'Layer' | 'Help';
-  hotkey?: string; // Display string, e.g. "Ctrl+Z"
-  keys?: string[]; // Code matchers, e.g. ["Control+z", "Meta+z"]
+  hotkey?: string;
+  canonicalShortcut?: string;
+  keys?: string[];
+  defaultKeys?: string[];
+  keywords?: string[];
+  springLoadTool?: ToolType;
   perform: () => void;
   disabled?: boolean;
   checked?: boolean;
