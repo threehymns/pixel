@@ -13,6 +13,8 @@ import {
   CropRect,
   CropAspectPreset,
   CropGuideMode,
+  CanvasGuide,
+  Slice,
 } from '../types';
 import { 
   getIndex,
@@ -34,13 +36,56 @@ import {
   getPixelGridDelta,
   PixelDirtyRect,
 } from '../utils/pixelBuffer';
-import { setLiveZoom } from '../hooks/useCursorStore';
+import { setCursorPixelSample, setLiveZoom } from '../hooks/useCursorStore';
 import {
   publishCanvasViewport,
+  requestCanvasFit,
+  requestCanvasZoom,
   subscribeCanvasViewportCommand,
 } from '../hooks/useViewportStore';
-import { Check, Crop, Layers, RotateCcw, Scissors, X } from './Icons';
+import {
+  ArrowRightLeft,
+  Check,
+  Crop,
+  Edit2,
+  Layers,
+  LayoutGrid,
+  Lock,
+  Plus,
+  RotateCcw,
+  Scissors,
+  Trash2,
+  X,
+} from './Icons';
 import { Button } from './ui/button';
+import {
+  Menu,
+  MenuCheckboxItem,
+  MenuContent,
+  MenuGroup,
+  MenuGroupLabel,
+  MenuItem,
+  MenuItemIcon,
+  MenuSeparator,
+  createMenuController,
+} from './ui/menu';
+import { CanvasRulers } from './viewport/CanvasRulers';
+import {
+  DEFAULT_GUIDE_COLOR,
+  RULER_THICKNESS,
+  computeFitRectViewport,
+  dedupeGuides,
+  formatPackedPixelSample,
+  getBackdropStyleCss,
+  getNextZoomStop,
+  hitTestGuide,
+  snapGuidePosition,
+  snapZoomValue,
+} from './viewport/viewportUtils';
+import {
+  updateViewportOverlaySettings,
+  useViewportOverlaySettings,
+} from './viewport/viewportSettings';
 import { isFileDragEvent, extractDroppedFiles } from '../utils/fileDrop';
 import {
   CropHandle,
@@ -454,6 +499,16 @@ interface CanvasProps {
   onCropCancel?: () => void;
   onCropFitContent?: () => void;
   onCropReset?: () => void;
+  guides?: CanvasGuide[];
+  onUpdateGuides?: (guides: CanvasGuide[], actionLabel?: string) => void;
+  onOpenGuideDialog?: (opts?: {
+    mode?: 'single' | 'layout';
+    editGuideId?: string;
+    defaultOrientation?: 'horizontal' | 'vertical';
+    defaultPosition?: number;
+  }) => void;
+  gridConfig?: ProjectState['grid'];
+  slices?: Slice[];
 }
 
 const TILE_OFFSETS = [
@@ -516,7 +571,38 @@ export const Canvas: React.FC<CanvasProps> = ({
   onCropCancel,
   onCropFitContent,
   onCropReset,
+  guides = [],
+  onUpdateGuides,
+  onOpenGuideDialog,
+  gridConfig,
+  slices = [],
 }) => {
+  const overlaySettings = useViewportOverlaySettings();
+  const overlaySettingsRef = useRef(overlaySettings);
+  overlaySettingsRef.current = overlaySettings;
+  const guidesRef = useRef<readonly CanvasGuide[]>(guides);
+  guidesRef.current = guides;
+  const onUpdateGuidesRef = useRef(onUpdateGuides);
+  onUpdateGuidesRef.current = onUpdateGuides;
+  const gridConfigRef = useRef(gridConfig);
+  gridConfigRef.current = gridConfig;
+
+  const [hoveredGuideId, setHoveredGuideId] = useState<string | null>(null);
+  const hoveredGuideIdRef = useRef<string | null>(null);
+  const [isGuideDragging, setIsGuideDragging] = useState(false);
+  const guideDragRef = useRef<{
+    guideId: string | null;
+    isNew: boolean;
+    orientation: 'horizontal' | 'vertical';
+    position: number;
+    color: string;
+    overRuler: boolean;
+    snappedTo: string | null;
+    lastClientX: number;
+    lastClientY: number;
+  } | null>(null);
+  const [guideMenu] = useState(() => createMenuController<{ guide: CanvasGuide }>());
+
   const [isFileDragOver, setIsFileDragOver] = useState(false);
   const [cropHoverHandle, setCropHoverHandle] = useState<CropHandle | null>(null);
   const [isCropDragging, setIsCropDragging] = useState(false);
@@ -957,6 +1043,7 @@ export const Canvas: React.FC<CanvasProps> = ({
       liveOpacityViewportModeRef.current = false;
       selectionPathCacheRef.current = null;
       setLiveZoom(null);
+      setCursorPixelSample(null);
       publishCanvasViewport(null);
 
       // Release all offscreen canvas GPU/backing buffers on unmount
@@ -1032,11 +1119,17 @@ export const Canvas: React.FC<CanvasProps> = ({
       const { width: cw, height: ch } = containerSizeRef.current;
       if (cw <= 0 || ch <= 0) return;
 
+      const inset = overlaySettingsRef.current.showRulers ? RULER_THICKNESS : 0;
+      const usableW = Math.max(64, cw - inset);
+      const usableH = Math.max(64, ch - inset);
+      const centerX = inset + usableW / 2;
+      const centerY = inset + usableH / 2;
+
       if (cmd.type === 'center-on') {
         const curZoom = zoomRef.current;
         const nextPan = {
-          x: cw / 2 - cmd.spriteX * curZoom,
-          y: ch / 2 - cmd.spriteY * curZoom,
+          x: centerX - cmd.spriteX * curZoom,
+          y: centerY - cmd.spriteY * curZoom,
         };
         applyImperativeViewport(nextPan, curZoom, false);
         return;
@@ -1046,30 +1139,44 @@ export const Canvas: React.FC<CanvasProps> = ({
         const curZoom = zoomRef.current;
         const curPan = panRef.current;
         const nextZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, cmd.zoom));
-        const centerSpriteX = (cw / 2 - curPan.x) / curZoom;
-        const centerSpriteY = (ch / 2 - curPan.y) / curZoom;
+        const anchorSpriteX = cmd.centerSprite
+          ? live.width / 2
+          : (centerX - curPan.x) / curZoom;
+        const anchorSpriteY = cmd.centerSprite
+          ? live.height / 2
+          : (centerY - curPan.y) / curZoom;
         const nextPan = {
-          x: cw / 2 - centerSpriteX * nextZoom,
-          y: ch / 2 - centerSpriteY * nextZoom,
+          x: centerX - anchorSpriteX * nextZoom,
+          y: centerY - anchorSpriteY * nextZoom,
         };
         applyImperativeViewport(nextPan, nextZoom, true);
         return;
       }
 
       if (cmd.type === 'fit') {
-        const padding = 48;
-        const availW = Math.max(64, cw - padding);
-        const availH = Math.max(64, ch - padding);
-        const rawZoom = Math.min(
-          availW / Math.max(1, live.width),
-          availH / Math.max(1, live.height)
+        const fitted = computeFitRectViewport(
+          { x: 0, y: 0, w: live.width, h: live.height },
+          cw,
+          ch,
+          {
+            padding: 48,
+            insetLeft: inset,
+            insetTop: inset,
+            integerSnap: overlaySettingsRef.current.integerZoomSnap,
+          }
         );
-        const fittedZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.floor(rawZoom * 10) / 10));
-        const nextPan = {
-          x: (cw - live.width * fittedZoom) / 2,
-          y: (ch - live.height * fittedZoom) / 2,
-        };
-        applyImperativeViewport(nextPan, fittedZoom, true);
+        applyImperativeViewport(fitted.pan, fitted.zoom, true);
+        return;
+      }
+
+      if (cmd.type === 'fit-rect') {
+        const fitted = computeFitRectViewport(cmd.rect, cw, ch, {
+          padding: 56,
+          insetLeft: inset,
+          insetTop: inset,
+          integerSnap: overlaySettingsRef.current.integerZoomSnap,
+        });
+        applyImperativeViewport(fitted.pan, fitted.zoom, true);
       }
     });
   }, [applyImperativeViewport]);
@@ -1256,15 +1363,20 @@ export const Canvas: React.FC<CanvasProps> = ({
     if (fitTrigger === undefined || fitTrigger === lastFitTriggerRef.current) return;
     lastFitTriggerRef.current = fitTrigger;
     if (containerSize.width <= 0 || containerSize.height <= 0) return;
-    const padding = 48;
-    const availW = Math.max(64, containerSize.width - padding);
-    const availH = Math.max(64, containerSize.height - padding);
-    const rawZoom = Math.min(availW / Math.max(1, width), availH / Math.max(1, height));
-    const fittedZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.floor(rawZoom * 10) / 10));
-    const nextPan = {
-      x: (containerSize.width - width * fittedZoom) / 2,
-      y: (containerSize.height - height * fittedZoom) / 2,
-    };
+    const inset = overlaySettingsRef.current.showRulers ? RULER_THICKNESS : 0;
+    const fitted = computeFitRectViewport(
+      { x: 0, y: 0, w: width, h: height },
+      containerSize.width,
+      containerSize.height,
+      {
+        padding: 48,
+        insetLeft: inset,
+        insetTop: inset,
+        integerSnap: overlaySettingsRef.current.integerZoomSnap,
+      }
+    );
+    const fittedZoom = fitted.zoom;
+    const nextPan = fitted.pan;
     if (viewportCommitTimerRef.current !== null) {
       window.clearTimeout(viewportCommitTimerRef.current);
       viewportCommitTimerRef.current = null;
@@ -1322,9 +1434,111 @@ export const Canvas: React.FC<CanvasProps> = ({
     };
   }, []);
 
-  const cropSnapTargets = useMemo(
-    () => (cropSnapEnabled ? buildCropSnapTargets(width, height, cropContentBounds) : null),
-    [cropSnapEnabled, width, height, cropContentBounds]
+  const cropSnapTargets = useMemo(() => {
+    if (!cropSnapEnabled) return null;
+    const base = buildCropSnapTargets(width, height, cropContentBounds);
+    if (!overlaySettings.showGuides || !overlaySettings.snapToGuides || guides.length === 0) {
+      return base;
+    }
+    const xTargets = [...base.x];
+    const yTargets = [...base.y];
+    for (const g of guides) {
+      if (g.orientation === 'vertical') {
+        if (!xTargets.some((t) => t.pos === g.position)) {
+          xTargets.push({ pos: g.position, kind: 'canvas' });
+        }
+      } else {
+        if (!yTargets.some((t) => t.pos === g.position)) {
+          yTargets.push({ pos: g.position, kind: 'canvas' });
+        }
+      }
+    }
+    return { x: xTargets, y: yTargets };
+  }, [cropSnapEnabled, width, height, cropContentBounds, overlaySettings.showGuides, overlaySettings.snapToGuides, guides]);
+
+  const samplePixelAt = useCallback((x: number, y: number) => {
+    const live = liveStateRef.current;
+    if (x < 0 || y < 0 || x >= live.width || y >= live.height) {
+      setCursorPixelSample(null);
+      return;
+    }
+    const frame = live.frames[live.activeFrameIndex];
+    if (!frame) {
+      setCursorPixelSample(null);
+      return;
+    }
+    const parentMap = getLayerParentMap(live.layers);
+    const idx = y * live.width + x;
+    let foundPacked = 0;
+    for (let i = live.layers.length - 1; i >= 0; i--) {
+      const layer = live.layers[i];
+      if (layer.type === 'group' || !isLayerVisible(layer, live.layers, parentMap)) continue;
+      const grid = resolveHydratedPixelGrid(frame.layerData[layer.id]);
+      if (!grid) continue;
+      const v = grid[idx] || 0;
+      if (v !== 0) {
+        foundPacked = v;
+        break;
+      }
+    }
+    setCursorPixelSample(formatPackedPixelSample(foundPacked, live.colorMode, live.palette));
+  }, []);
+
+  const canInteractWithGuideAt = useCallback(
+    (pxX: number, pxY: number): boolean => {
+      if (tool === 'move') return true;
+      return pxX < 0 || pxY < 0 || pxX >= width || pxY >= height;
+    },
+    [tool, width, height]
+  );
+
+  const startGuideDragFromRuler = useCallback(
+    (orientation: 'horizontal' | 'vertical', clientX: number, clientY: number) => {
+      refreshContainerRect();
+      if (!overlaySettingsRef.current.showGuides) {
+        updateViewportOverlaySettings({ showGuides: true });
+      }
+      const screen = getScreenCoords(clientX, clientY);
+      const curPan = panRef.current;
+      const curZoom = zoomRef.current;
+      const rawPos = screen
+        ? orientation === 'vertical'
+          ? (screen.sx - curPan.x) / curZoom
+          : (screen.sy - curPan.y) / curZoom
+        : 0;
+      guideDragRef.current = {
+        guideId: null,
+        isNew: true,
+        orientation,
+        position: Math.round(rawPos),
+        color: DEFAULT_GUIDE_COLOR,
+        overRuler: true,
+        snappedTo: null,
+        lastClientX: clientX,
+        lastClientY: clientY,
+      };
+      setIsGuideDragging(true);
+      renderUIRef.current();
+    },
+    [refreshContainerRect, getScreenCoords]
+  );
+
+  const handleQuickAddGuide = useCallback(
+    (orientation: 'horizontal' | 'vertical', position: number) => {
+      const updater = onUpdateGuidesRef.current;
+      if (!updater || overlaySettingsRef.current.lockGuides) return;
+      if (!overlaySettingsRef.current.showGuides) {
+        updateViewportOverlaySettings({ showGuides: true });
+      }
+      const created: CanvasGuide = {
+        id: `guide_${orientation[0]}_${Math.round(position)}_${Date.now()}`,
+        orientation,
+        position: Math.round(position),
+        color: DEFAULT_GUIDE_COLOR,
+      };
+      updater(dedupeGuides([...guidesRef.current, created]), 'Add Guide');
+    },
+    []
   );
 
   const handlePointerDown = (clientX: number, clientY: number, modifiers: Modifiers, button: number = 0) => {
@@ -1335,6 +1549,43 @@ export const Canvas: React.FC<CanvasProps> = ({
       panDragRef.current = { lastClientX: clientX, lastClientY: clientY };
       setIsPanning(true);
       return;
+    }
+
+    const screenForGuide = getScreenCoords(clientX, clientY);
+    const coordsForGuide = getPixelCoords(clientX, clientY);
+    if (
+      button === 0 &&
+      screenForGuide &&
+      coordsForGuide &&
+      overlaySettingsRef.current.showGuides &&
+      !overlaySettingsRef.current.lockGuides &&
+      guidesRef.current.length > 0 &&
+      canInteractWithGuideAt(coordsForGuide.x, coordsForGuide.y)
+    ) {
+      const hitGuide = hitTestGuide(
+        screenForGuide.sx,
+        screenForGuide.sy,
+        guidesRef.current,
+        panRef.current,
+        zoomRef.current,
+        6
+      );
+      if (hitGuide) {
+        guideDragRef.current = {
+          guideId: hitGuide.id,
+          isNew: false,
+          orientation: hitGuide.orientation,
+          position: hitGuide.position,
+          color: hitGuide.color || DEFAULT_GUIDE_COLOR,
+          overRuler: false,
+          snappedTo: null,
+          lastClientX: clientX,
+          lastClientY: clientY,
+        };
+        setIsGuideDragging(true);
+        renderUIRef.current();
+        return;
+      }
     }
 
     const isRightClick = button === 2;
@@ -1746,6 +1997,12 @@ export const Canvas: React.FC<CanvasProps> = ({
       renderUIRef.current();
       return true;
     }
+    if (guideDragRef.current) {
+      guideDragRef.current = null;
+      setIsGuideDragging(false);
+      renderUIRef.current();
+      return true;
+    }
     if (isDrawingRef.current) {
       isDrawingRef.current = false;
       activeDrawSecondaryRef.current = false;
@@ -1780,6 +2037,43 @@ export const Canvas: React.FC<CanvasProps> = ({
       return;
     }
 
+    const activeGuideDrag = guideDragRef.current;
+    if (activeGuideDrag) {
+      const screen = getScreenCoords(clientX, clientY);
+      if (screen) {
+        activeGuideDrag.lastClientX = clientX;
+        activeGuideDrag.lastClientY = clientY;
+        const effectiveOrientation: 'horizontal' | 'vertical' = modifiers.alt
+          ? activeGuideDrag.orientation === 'vertical'
+            ? 'horizontal'
+            : 'vertical'
+          : activeGuideDrag.orientation;
+        const curPan = panRef.current;
+        const curZoom = zoomRef.current;
+        const rawPos =
+          effectiveOrientation === 'vertical'
+            ? (screen.sx - curPan.x) / curZoom
+            : (screen.sy - curPan.y) / curZoom;
+        const snapped = snapGuidePosition(rawPos, effectiveOrientation, width, height, {
+          shiftHeld: modifiers.shift,
+          grid: gridConfigRef.current,
+          zoom: curZoom,
+        });
+        const rulerInset = overlaySettingsRef.current.showRulers ? RULER_THICKNESS : 0;
+        const overRuler =
+          effectiveOrientation === 'vertical'
+            ? screen.sx < Math.max(rulerInset, 4)
+            : screen.sy < Math.max(rulerInset, 4);
+        activeGuideDrag.position = snapped.position;
+        activeGuideDrag.snappedTo = snapped.snappedTo;
+        activeGuideDrag.overRuler = overRuler;
+        (activeGuideDrag as { effectiveOrientation?: 'horizontal' | 'vertical' }).effectiveOrientation =
+          effectiveOrientation;
+        renderUIRef.current();
+      }
+      return;
+    }
+
     const coords = getPixelCoords(clientX, clientY);
     const activeDrag = transformDragRef.current;
     const activeSelDrag = selectionDragRef.current;
@@ -1789,11 +2083,45 @@ export const Canvas: React.FC<CanvasProps> = ({
     if (!lastReported || !coords || lastReported.x !== coords.x || lastReported.y !== coords.y) {
       lastReportedCoordsRef.current = coords;
       cursorPosRef.current = coords;
+      if (coords) {
+        samplePixelAt(coords.x, coords.y);
+      } else {
+        setCursorPixelSample(null);
+      }
       if (!activeDrag && !activeSelDrag) {
         scheduleRenderUI();
       }
       if (onMousePosUpdate) onMousePosUpdate(coords);
     }
+
+    if (
+      coords &&
+      !isDrawingRef.current &&
+      !activeDrag &&
+      !activeSelDrag &&
+      !cropDragRef.current &&
+      !panDragRef.current &&
+      overlaySettingsRef.current.showGuides &&
+      !overlaySettingsRef.current.lockGuides &&
+      guidesRef.current.length > 0 &&
+      canInteractWithGuideAt(coords.x, coords.y)
+    ) {
+      const screen = getScreenCoords(clientX, clientY);
+      const hit = screen
+        ? hitTestGuide(screen.sx, screen.sy, guidesRef.current, panRef.current, zoomRef.current, 6)
+        : null;
+      const nextHoverId = hit?.id ?? null;
+      if (hoveredGuideIdRef.current !== nextHoverId) {
+        hoveredGuideIdRef.current = nextHoverId;
+        setHoveredGuideId(nextHoverId);
+        scheduleRenderUI();
+      }
+    } else if (hoveredGuideIdRef.current !== null) {
+      hoveredGuideIdRef.current = null;
+      setHoveredGuideId(null);
+      scheduleRenderUI();
+    }
+
     if (!coords) return;
     const { x, y } = coords;
 
@@ -2160,6 +2488,42 @@ export const Canvas: React.FC<CanvasProps> = ({
   };
 
   const handlePointerUp = () => {
+    const activeGuideDrag = guideDragRef.current;
+    if (activeGuideDrag) {
+      guideDragRef.current = null;
+      setIsGuideDragging(false);
+      const updater = onUpdateGuidesRef.current;
+      const finalOrientation =
+        (activeGuideDrag as { effectiveOrientation?: 'horizontal' | 'vertical' }).effectiveOrientation ??
+        activeGuideDrag.orientation;
+      if (updater) {
+        if (activeGuideDrag.overRuler) {
+          if (!activeGuideDrag.isNew && activeGuideDrag.guideId) {
+            updater(
+              guidesRef.current.filter((g) => g.id !== activeGuideDrag.guideId),
+              'Delete Guide'
+            );
+          }
+        } else if (activeGuideDrag.isNew) {
+          const created: CanvasGuide = {
+            id: `guide_${finalOrientation[0]}_${activeGuideDrag.position}_${Date.now()}`,
+            orientation: finalOrientation,
+            position: activeGuideDrag.position,
+            color: activeGuideDrag.color,
+          };
+          updater(dedupeGuides([...guidesRef.current, created]), 'Add Guide');
+        } else if (activeGuideDrag.guideId) {
+          const next = guidesRef.current.map((g) =>
+            g.id === activeGuideDrag.guideId
+              ? { ...g, orientation: finalOrientation, position: activeGuideDrag.position }
+              : g
+          );
+          updater(dedupeGuides(next), 'Move Guide');
+        }
+      }
+      renderUIRef.current();
+      return;
+    }
     if (panDragRef.current) {
       panDragRef.current = null;
       setIsPanning(false);
@@ -2337,7 +2701,7 @@ export const Canvas: React.FC<CanvasProps> = ({
 
   // Window-level capture during Crop, Transform, Selection, Drawing, or Panning drags so dragging
   // past the canvas viewport edge never prematurely cuts off a stroke, and Escape / Space / Alt / Shift work live.
-  const isModalDragActive = isCropDragging || activeTransformMode !== null || isSelectionDragging || isDrawing || isPanning;
+  const isModalDragActive = isCropDragging || activeTransformMode !== null || isSelectionDragging || isDrawing || isPanning || isGuideDragging;
   useEffect(() => {
     if (!isModalDragActive) return;
 
@@ -2602,11 +2966,13 @@ export const Canvas: React.FC<CanvasProps> = ({
 
     const pending = pendingWheelRef.current;
     const scale = e.deltaMode === 1 ? 33 : 1;
-    if (e.ctrlKey) {
+    if (e.ctrlKey || e.altKey) {
       pending.hasZoom = true;
       pending.zoomDelta += e.deltaY * scale;
       pending.clientX = e.clientX;
       pending.clientY = e.clientY;
+    } else if (e.shiftKey && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+      pending.panDx += e.deltaY * scale;
     } else {
       pending.panDx += e.deltaX * scale;
       pending.panDy += e.deltaY * scale;
@@ -2639,8 +3005,16 @@ export const Canvas: React.FC<CanvasProps> = ({
         const my = clientY - rect.top;
         const cx = mx - currentPan.x;
         const cy = my - currentPan.y;
-        const ZOOM_SPEED = 0.006;
-        const newZoom = Math.min(Math.max(currentZoom * Math.exp(-zoomDelta * ZOOM_SPEED), MIN_ZOOM), MAX_ZOOM);
+        let newZoom: number;
+        if (overlaySettingsRef.current.integerZoomSnap && Math.abs(zoomDelta) >= 24) {
+          newZoom = getNextZoomStop(currentZoom, zoomDelta < 0 ? 'in' : 'out', true);
+        } else {
+          const ZOOM_SPEED = 0.006;
+          const rawNext = Math.min(Math.max(currentZoom * Math.exp(-zoomDelta * ZOOM_SPEED), MIN_ZOOM), MAX_ZOOM);
+          newZoom = overlaySettingsRef.current.integerZoomSnap
+            ? snapZoomValue(rawNext, true)
+            : rawNext;
+        }
         const newPanX = mx - (cx / currentZoom) * newZoom - panDx;
         const newPanY = my - (cy / currentZoom) * newZoom - panDy;
         applyImperativeViewport({ x: newPanX, y: newPanY }, newZoom, true);
@@ -4277,6 +4651,108 @@ export const Canvas: React.FC<CanvasProps> = ({
       }
     }
 
+    // 1b. Draw Tile Grid (from Sprite Properties grid config)
+    const curOverlays = overlaySettingsRef.current;
+    if (curOverlays.showTileGrid) {
+      const tileW = Math.max(1, Math.round(gridConfig?.width ?? 16));
+      const tileH = Math.max(1, Math.round(gridConfig?.height ?? 16));
+      const originX = Math.round(gridConfig?.x ?? 0);
+      const originY = Math.round(gridConfig?.y ?? 0);
+      if (tileW * z >= 4 && tileH * z >= 4) {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(96, 165, 250, 0.42)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        const firstCol = Math.ceil((0 - originX) / tileW);
+        const lastCol = Math.floor((width - originX) / tileW);
+        for (let col = firstCol; col <= lastCol; col++) {
+          const gx = originX + col * tileW;
+          if (gx <= 0 || gx >= width) continue;
+          const screenX = Math.round(px + gx * z) + 0.5;
+          ctx.moveTo(screenX, py);
+          ctx.lineTo(screenX, py + height * z);
+        }
+        const firstRow = Math.ceil((0 - originY) / tileH);
+        const lastRow = Math.floor((height - originY) / tileH);
+        for (let row = firstRow; row <= lastRow; row++) {
+          const gy = originY + row * tileH;
+          if (gy <= 0 || gy >= height) continue;
+          const screenY = Math.round(py + gy * z) + 0.5;
+          ctx.moveTo(px, screenY);
+          ctx.lineTo(px + width * z, screenY);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // 1c. Draw Slices Overlay
+    if (curOverlays.showSlices && slices.length > 0) {
+      ctx.save();
+      ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+      for (const slice of slices) {
+        if (!slice.keys || slice.keys.length === 0) continue;
+        let activeKey = slice.keys[0];
+        let bestFrame = -Infinity;
+        for (const k of slice.keys) {
+          const kf = k.frameIndex ?? k.frame ?? 0;
+          if (kf <= activeFrameIndex && kf >= bestFrame) {
+            bestFrame = kf;
+            activeKey = k;
+          }
+        }
+        if (!activeKey) continue;
+        const sx = Math.round(px + activeKey.x * z) + 0.5;
+        const sy = Math.round(py + activeKey.y * z) + 0.5;
+        const sw = Math.max(1, Math.round(activeKey.w * z));
+        const sh = Math.max(1, Math.round(activeKey.h * z));
+        const sliceColor = slice.color || '#f59e0b';
+
+        ctx.strokeStyle = sliceColor;
+        ctx.lineWidth = 1;
+        ctx.setLineDash([]);
+        ctx.strokeRect(sx, sy, sw, sh);
+
+        if (activeKey.center) {
+          const cx = Math.round(px + (activeKey.x + activeKey.center.x) * z) + 0.5;
+          const cy = Math.round(py + (activeKey.y + activeKey.center.y) * z) + 0.5;
+          const cw = Math.max(1, Math.round(activeKey.center.w * z));
+          const ch = Math.max(1, Math.round(activeKey.center.h * z));
+          ctx.save();
+          ctx.setLineDash([3, 3]);
+          ctx.strokeStyle = sliceColor;
+          ctx.globalAlpha = 0.75;
+          ctx.strokeRect(cx, cy, cw, ch);
+          ctx.restore();
+        }
+
+        if (activeKey.pivot) {
+          const pivX = px + (activeKey.x + activeKey.pivot.x) * z;
+          const pivY = py + (activeKey.y + activeKey.pivot.y) * z;
+          ctx.beginPath();
+          ctx.moveTo(pivX - 4, pivY);
+          ctx.lineTo(pivX + 4, pivY);
+          ctx.moveTo(pivX, pivY - 4);
+          ctx.lineTo(pivX, pivY + 4);
+          ctx.stroke();
+        }
+
+        if (sw >= 18) {
+          const tagText = slice.name || 'Slice';
+          const textW = ctx.measureText(tagText).width;
+          const tagW = Math.ceil(textW + 8);
+          const tagH = 14;
+          ctx.fillStyle = sliceColor;
+          ctx.fillRect(sx - 0.5, sy - 0.5, tagW, tagH);
+          ctx.fillStyle = '#09090b';
+          ctx.textBaseline = 'middle';
+          ctx.textAlign = 'left';
+          ctx.fillText(tagText, sx + 3.5, sy + tagH / 2);
+        }
+      }
+      ctx.restore();
+    }
+
     // 2. Draw Symmetry Lines
     if (symmetryX || symmetryY) {
         ctx.save();
@@ -5392,8 +5868,72 @@ export const Canvas: React.FC<CanvasProps> = ({
       ctx.restore();
     }
 
+    // Draw Canvas Guides & Active Guide Drag HUD
+    const activeGuideDrag = guideDragRef.current;
+    const vwGuide = containerSize.width || canvas.width / dpr;
+    const vhGuide = containerSize.height || canvas.height / dpr;
+    if (curOverlays.showGuides && guides.length > 0) {
+      ctx.save();
+      for (const guide of guides) {
+        if (activeGuideDrag && !activeGuideDrag.isNew && activeGuideDrag.guideId === guide.id) {
+          continue;
+        }
+        const isHovered = hoveredGuideIdRef.current === guide.id;
+        const lineColor = guide.color || DEFAULT_GUIDE_COLOR;
+        ctx.strokeStyle = lineColor;
+        ctx.lineWidth = isHovered ? 2 : 1;
+        ctx.globalAlpha = isHovered ? 1 : 0.85;
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        if (guide.orientation === 'vertical') {
+          const gx = Math.round(px + guide.position * z) + 0.5;
+          ctx.moveTo(gx, 0);
+          ctx.lineTo(gx, vhGuide);
+        } else {
+          const gy = Math.round(py + guide.position * z) + 0.5;
+          ctx.moveTo(0, gy);
+          ctx.lineTo(vwGuide, gy);
+        }
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    if (activeGuideDrag) {
+      const effectiveOrientation =
+        (activeGuideDrag as { effectiveOrientation?: 'horizontal' | 'vertical' }).effectiveOrientation ??
+        activeGuideDrag.orientation;
+      ctx.save();
+      ctx.strokeStyle = activeGuideDrag.overRuler ? '#ef4444' : activeGuideDrag.color || DEFAULT_GUIDE_COLOR;
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash(activeGuideDrag.overRuler ? [4, 4] : []);
+      ctx.beginPath();
+      if (effectiveOrientation === 'vertical') {
+        const gx = Math.round(px + activeGuideDrag.position * z) + 0.5;
+        ctx.moveTo(gx, 0);
+        ctx.lineTo(gx, vhGuide);
+      } else {
+        const gy = Math.round(py + activeGuideDrag.position * z) + 0.5;
+        ctx.moveTo(0, gy);
+        ctx.lineTo(vwGuide, gy);
+      }
+      ctx.stroke();
+      ctx.restore();
+
+      const rect = containerRectRef.current;
+      const localX = rect ? activeGuideDrag.lastClientX - rect.left : vwGuide / 2;
+      const localY = rect ? activeGuideDrag.lastClientY - rect.top : vhGuide / 2;
+      const axisLabel = effectiveOrientation === 'vertical' ? 'X' : 'Y';
+      const hudLabel = activeGuideDrag.overRuler
+        ? activeGuideDrag.isNew
+          ? 'Drag onto canvas to place guide'
+          : 'Release on ruler to delete guide'
+        : `${axisLabel}: ${activeGuideDrag.position} px${activeGuideDrag.snappedTo ? ` · ${activeGuideDrag.snappedTo}` : ''}`;
+      drawHudPill(hudLabel, localX, Math.max(36, localY));
+    }
+
     ctx.restore();
-  }, [projectId, activeLayerId, activeFrameIndex, containerSize, showGrid, width, height, symmetryX, symmetryY, tool, brushSize, brushShape, selectionMask, selectionBorderSegments, selectionBoundingBox, transformTargetBox, transformHoverHandle, customPivot, startPos, polyPoints, isDrawing, isSelectionDragging, activeTransformMode, cropRect, cropGuideMode, cropHoverHandle, altHoveringPaint, shiftHoveringBrush, spacePanMode, isPanning]);
+  }, [projectId, activeLayerId, activeFrameIndex, containerSize, showGrid, gridConfig, slices, guides, overlaySettings, hoveredGuideId, isGuideDragging, width, height, symmetryX, symmetryY, tool, brushSize, brushShape, selectionMask, selectionBorderSegments, selectionBoundingBox, transformTargetBox, transformHoverHandle, customPivot, startPos, polyPoints, isDrawing, isSelectionDragging, activeTransformMode, cropRect, cropGuideMode, cropHoverHandle, altHoveringPaint, shiftHoveringBrush, spacePanMode, isPanning]);
 
   useLayoutEffect(() => {
     renderUIRef.current = renderUI;
@@ -5445,44 +5985,89 @@ export const Canvas: React.FC<CanvasProps> = ({
     selectionDragRef.current?.kind === 'move-outline' ||
     (selectionHoverMoveOutline &&
       ['rect-select', 'ellipse-select', 'lasso-select', 'poly-lasso-select', 'magic-wand'].includes(tool));
+  const hoveredGuide = hoveredGuideId ? guides.find((g) => g.id === hoveredGuideId) ?? null : null;
+  const activeGuideDragOrientation = isGuideDragging
+    ? ((guideDragRef.current as { effectiveOrientation?: 'horizontal' | 'vertical' } | null)?.effectiveOrientation ??
+        guideDragRef.current?.orientation ??
+        null)
+    : null;
+  const guideCursor = activeGuideDragOrientation
+    ? activeGuideDragOrientation === 'vertical'
+      ? 'ew-resize'
+      : 'ns-resize'
+    : hoveredGuide
+      ? hoveredGuide.orientation === 'vertical'
+        ? 'ew-resize'
+        : 'ns-resize'
+      : null;
+
   const effectiveCursor = isPanning
     ? 'grabbing'
     : spacePanMode
       ? 'grab'
-      : isCropTool
-        ? getCropHandleCursor(cropHoverHandle)
-        : isMoveTool
-          ? getTransformHandleCursor(transformHoverHandle, {
-              altDuplicate: altHoveringMove,
-              hasTarget: Boolean(transformTargetBox),
-            })
-          : isSelectionMoveOutline
-            ? 'move'
-            : altHoveringPaint
-              ? 'crosshair'
-              : showCursor && useCustomCursor
-                ? 'none'
-                : 'crosshair';
+      : guideCursor
+        ? guideCursor
+        : isCropTool
+          ? getCropHandleCursor(cropHoverHandle)
+          : isMoveTool
+            ? getTransformHandleCursor(transformHoverHandle, {
+                altDuplicate: altHoveringMove,
+                hasTarget: Boolean(transformTargetBox),
+              })
+            : isSelectionMoveOutline
+              ? 'move'
+              : altHoveringPaint
+                ? 'crosshair'
+                : showCursor && useCustomCursor
+                  ? 'none'
+                  : 'crosshair';
   const showPixelCrosshair =
-    showCursor && useCustomCursor && !isPanning && !spacePanMode && !altHoveringPaint && !isCropTool && !isMoveTool && !isSelectionMoveOutline;
+    showCursor && useCustomCursor && !isPanning && !spacePanMode && !guideCursor && !altHoveringPaint && !isCropTool && !isMoveTool && !isSelectionMoveOutline;
   const cropChanged = cropRect ? !isFullCanvasCrop(cropRect, width, height) : false;
+  const backdropCss = useMemo(
+    () => getBackdropStyleCss(overlaySettings.backdrop, overlaySettings.checkerSize),
+    [overlaySettings.backdrop, overlaySettings.checkerSize]
+  );
 
   return (
     <div 
         ref={containerRef}
         className="w-full h-full flex-1 bg-canvas overflow-hidden relative shadow-inner border-l border-r border-background touch-none"
         style={{ cursor: effectiveCursor }}
-        onContextMenu={(e) => e.preventDefault()}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          if (e.target instanceof Element && e.target.closest('[data-canvas-ui]')) return;
+          const screen = getScreenCoords(e.clientX, e.clientY);
+          const coords = getPixelCoords(e.clientX, e.clientY);
+          if (
+            screen &&
+            coords &&
+            overlaySettingsRef.current.showGuides &&
+            guidesRef.current.length > 0 &&
+            (!PAINT_SECONDARY_TOOLS.has(tool) || canInteractWithGuideAt(coords.x, coords.y))
+          ) {
+            const hit = hitTestGuide(screen.sx, screen.sy, guidesRef.current, panRef.current, zoomRef.current, 6);
+            if (hit) {
+              guideMenu.open({
+                payload: { guide: hit },
+                anchor: { x: e.clientX, y: e.clientY },
+              });
+            }
+          }
+        }}
         onMouseEnter={(e) => { refreshContainerRect(); mousePosRef.current = { x: e.clientX, y: e.clientY }; setShowCursor(true); }}
         onMouseLeave={() => {
           setShowCursor(false);
-          if (!isDrawingRef.current && !panDragRef.current) {
+          if (!isDrawingRef.current && !panDragRef.current && !guideDragRef.current) {
             cursorPosRef.current = null;
             lastReportedCoordsRef.current = null;
+            hoveredGuideIdRef.current = null;
+            setHoveredGuideId(null);
+            setCursorPixelSample(null);
             scheduleRenderUI();
             if (onMousePosUpdate) onMousePosUpdate(null);
           }
-          if (!cropDragRef.current && !transformDragRef.current && !selectionDragRef.current && !isDrawingRef.current && !panDragRef.current) {
+          if (!cropDragRef.current && !transformDragRef.current && !selectionDragRef.current && !isDrawingRef.current && !panDragRef.current && !guideDragRef.current) {
             handlePointerUp();
           }
         }}
@@ -5495,6 +6080,22 @@ export const Canvas: React.FC<CanvasProps> = ({
         onMouseUp={handlePointerUp}
         onDoubleClick={(e) => {
           if (e.target instanceof Element && e.target.closest('[data-canvas-ui]')) return;
+          if (
+            overlaySettingsRef.current.showGuides &&
+            !overlaySettingsRef.current.lockGuides &&
+            guidesRef.current.length > 0 &&
+            onOpenGuideDialog
+          ) {
+            const screen = getScreenCoords(e.clientX, e.clientY);
+            const coords = getPixelCoords(e.clientX, e.clientY);
+            if (screen && coords && canInteractWithGuideAt(coords.x, coords.y)) {
+              const hit = hitTestGuide(screen.sx, screen.sy, guidesRef.current, panRef.current, zoomRef.current, 6);
+              if (hit) {
+                onOpenGuideDialog({ mode: 'single', editGuideId: hit.id });
+                return;
+              }
+            }
+          }
           if (tool === 'move' && transformTargetBox) {
             const screen = getScreenCoords(e.clientX, e.clientY);
             if (screen) {
@@ -5577,9 +6178,10 @@ export const Canvas: React.FC<CanvasProps> = ({
           height: `${Math.max(0, clipBottom - clipTop)}px`,
           transform: `translate(${clipLeft}px, ${clipTop}px)`,
           transformOrigin: 'top left',
-          backgroundImage: 'conic-gradient(var(--checker-a) 90deg, var(--checker-b) 90deg 180deg, var(--checker-a) 180deg 270deg, var(--checker-b) 270deg)',
+          backgroundColor: backdropCss.backgroundColor,
+          backgroundImage: backdropCss.backgroundImage,
           backgroundPosition: `${spriteLeft - clipLeft}px ${spriteTop - clipTop}px`,
-          backgroundSize: '32px 32px',
+          backgroundSize: backdropCss.backgroundSize,
         }}
       />
 
@@ -5702,6 +6304,143 @@ export const Canvas: React.FC<CanvasProps> = ({
           )}
         </div>
       )}
+
+      {overlaySettings.showRulers && (
+        <CanvasRulers
+          projectId={projectId}
+          spriteWidth={width}
+          spriteHeight={height}
+          initialPan={pan}
+          initialZoom={localZoom}
+          guides={guides}
+          showGuides={overlaySettings.showGuides}
+          lockGuides={overlaySettings.lockGuides}
+          selectionBox={selectionBoundingBox}
+          onStartGuideDragFromRuler={startGuideDragFromRuler}
+          onQuickAddGuide={handleQuickAddGuide}
+          onOpenGuideDialog={(opts) => onOpenGuideDialog?.(opts)}
+          onClearAllGuides={() => onUpdateGuides?.([], 'Clear All Guides')}
+          onZoomFit={() => requestCanvasFit(projectId)}
+          onZoom100={() => requestCanvasZoom(projectId, 1, { centerSprite: true })}
+        />
+      )}
+
+      <Menu controller={guideMenu}>
+        <MenuContent<{ guide: CanvasGuide }> align="start" className="w-52">
+          {(menuState) => {
+            const g = menuState.payload?.guide;
+            if (!g) return null;
+            const axisTag = g.orientation === 'vertical' ? 'X' : 'Y';
+            const centerPos = Math.round((g.orientation === 'vertical' ? width : height) / 2);
+            return (
+              <>
+                <MenuGroup>
+                  <MenuGroupLabel>
+                    Guide ({axisTag}: {g.position}px)
+                  </MenuGroupLabel>
+                  {onOpenGuideDialog && (
+                    <MenuItem
+                      value="guide-edit"
+                      disabled={overlaySettings.lockGuides}
+                      onSelect={() => onOpenGuideDialog({ mode: 'single', editGuideId: g.id })}
+                    >
+                      <MenuItemIcon>
+                        <Edit2 size={13} aria-hidden="true" />
+                      </MenuItemIcon>
+                      <span>Edit Position...</span>
+                    </MenuItem>
+                  )}
+                  <MenuItem
+                    value="guide-center"
+                    disabled={overlaySettings.lockGuides}
+                    onSelect={() => {
+                      onUpdateGuides?.(
+                        dedupeGuides(
+                          guides.map((item) =>
+                            item.id === g.id ? { ...item, position: centerPos } : item
+                          )
+                        ),
+                        'Center Guide'
+                      );
+                    }}
+                  >
+                    <MenuItemIcon>
+                      <LayoutGrid size={13} aria-hidden="true" />
+                    </MenuItemIcon>
+                    <span>Center ({centerPos}px)</span>
+                  </MenuItem>
+                  <MenuItem
+                    value="guide-flip"
+                    disabled={overlaySettings.lockGuides}
+                    onSelect={() => {
+                      const nextOrient: 'horizontal' | 'vertical' =
+                        g.orientation === 'vertical' ? 'horizontal' : 'vertical';
+                      onUpdateGuides?.(
+                        dedupeGuides(
+                          guides.map((item) =>
+                            item.id === g.id ? { ...item, orientation: nextOrient } : item
+                          )
+                        ),
+                        'Flip Guide Orientation'
+                      );
+                    }}
+                  >
+                    <MenuItemIcon>
+                      <ArrowRightLeft size={13} aria-hidden="true" />
+                    </MenuItemIcon>
+                    <span>
+                      Switch to {g.orientation === 'vertical' ? 'Horizontal' : 'Vertical'}
+                    </span>
+                  </MenuItem>
+                </MenuGroup>
+                <MenuSeparator />
+                <MenuGroup>
+                  {onOpenGuideDialog && (
+                    <MenuItem
+                      value="guide-new"
+                      onSelect={() => onOpenGuideDialog({ mode: 'single' })}
+                    >
+                      <MenuItemIcon>
+                        <Plus size={13} aria-hidden="true" />
+                      </MenuItemIcon>
+                      <span>New Guide...</span>
+                    </MenuItem>
+                  )}
+                  <MenuCheckboxItem
+                    value="guide-lock"
+                    checked={overlaySettings.lockGuides}
+                    onCheckedChange={(checked) =>
+                      updateViewportOverlaySettings({ lockGuides: checked })
+                    }
+                  >
+                    <MenuItemIcon>
+                      <Lock size={13} aria-hidden="true" />
+                    </MenuItemIcon>
+                    <span>Lock Guides</span>
+                  </MenuCheckboxItem>
+                </MenuGroup>
+                <MenuSeparator />
+                <MenuItem
+                  value="guide-delete"
+                  destructive
+                  disabled={overlaySettings.lockGuides}
+                  onSelect={() => {
+                    onUpdateGuides?.(
+                      guides.filter((item) => item.id !== g.id),
+                      'Delete Guide'
+                    );
+                  }}
+                >
+                  <MenuItemIcon>
+                    <Trash2 size={13} aria-hidden="true" />
+                  </MenuItemIcon>
+                  <span>Delete Guide</span>
+                </MenuItem>
+              </>
+            );
+          }}
+        </MenuContent>
+      </Menu>
 
       {isFileDragOver && (
         <div className="pointer-events-none absolute inset-2 z-50 flex flex-col items-center justify-center gap-2 rounded-lg border-2 border-dashed border-primary bg-primary/10 backdrop-blur-[1px]">

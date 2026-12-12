@@ -126,6 +126,8 @@ interface DesktopLayoutProps {
   onZoomOut?: () => void;
   onZoomReset?: () => void;
   onZoomFit?: () => void;
+  onSetZoom?: (zoom: number, centerSprite?: boolean) => void;
+  onZoomSelection?: () => void;
   onQuickCreate?: (width: number, height: number) => void;
   onImportFile?: (file: File) => void;
   onImportFiles?: (files: File[]) => void;
@@ -810,6 +812,11 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
       onCropCancel={cropSession?.cancelCrop}
       onCropFitContent={cropSession ? () => cropSession.fitToContent('all-frames') : undefined}
       onCropReset={cropSession?.resetToFullCanvas}
+      guides={state.guides}
+      onUpdateGuides={projectActions.updateGuides}
+      onOpenGuideDialog={projectActions.openGuideDialog}
+      gridConfig={state.grid}
+      slices={state.slices}
     />
   );
 
@@ -1214,6 +1221,8 @@ export const DesktopLayout: React.FC<DesktopLayoutProps> = ({
   onZoomOut,
   onZoomReset,
   onZoomFit,
+  onSetZoom,
+  onZoomSelection,
   onQuickCreate,
   onImportFile,
   onImportFiles,
@@ -1639,10 +1648,40 @@ export const DesktopLayout: React.FC<DesktopLayoutProps> = ({
         activeLayerName={activeLayerName}
         isHome={isHome}
         selectionSize={selectionSize}
+        colorMode={state.colorMode}
+        pixelRatio={state.pixelRatio}
+        guides={state.guides}
+        gridConfig={state.grid}
+        sliceCount={state.slices?.length ?? 0}
+        showPixelGrid={state.showGrid}
+        tiledMode={state.tiled}
+        onionSkin={state.onionSkin}
         onZoomIn={onZoomIn}
         onZoomOut={onZoomOut}
         onZoomReset={onZoomReset}
         onZoomFit={onZoomFit}
+        onSetZoom={onSetZoom}
+        onZoomSelection={onZoomSelection}
+        onSelectFrame={(idx) =>
+          updateState((prev) => ({
+            ...prev,
+            activeFrameIndex: idx,
+            selectedFrameIndices: [idx],
+          }))
+        }
+        onOpenCanvasSize={projectActions.openResizeDialog}
+        onOpenSpriteProperties={projectActions.openSpritePropertiesDialog}
+        onTogglePixelGrid={() =>
+          updateState((prev) => ({ ...prev, showGrid: !prev.showGrid }))
+        }
+        onToggleTiledMode={() =>
+          updateState((prev) => ({ ...prev, tiled: !prev.tiled }))
+        }
+        onToggleOnionSkin={() =>
+          updateState((prev) => ({ ...prev, onionSkin: !prev.onionSkin }))
+        }
+        onUpdateGuides={projectActions.updateGuides}
+        onOpenGuideDialog={projectActions.openGuideDialog}
       />
     </div>
   );

@@ -12,9 +12,10 @@ import { LayerPropertiesDialog } from './components/LayerPropertiesDialog';
 import { AnimationTagDialog } from './components/AnimationTagPopover';
 import { SlicesDialog } from './components/SlicesDialog';
 import { OutlineDialog } from './components/OutlineDialog';
+import { GuideLayoutDialog } from './components/viewport/GuideLayoutDialog';
 import { StudioToaster, toast } from './components/ui/toast';
 import { StudioConfirmHost } from './components/ui/alert-dialog';
-import { Layer, FrameTag, ProjectState, ColorMode, Slice, PixelHistoryPatch, ToolType } from './types';
+import { Layer, FrameTag, ProjectState, ColorMode, Slice, PixelHistoryPatch, ToolType, CanvasGuide } from './types';
 import { MAX_ZOOM, MIN_ZOOM } from './constants';
 
 // Layouts
@@ -32,6 +33,14 @@ import { useMobile } from './hooks/useMobile';
 import { useLayout } from './hooks/useLayout';
 import { isPaneVisibleInWorkspace } from './components/workspace/workspacePresets';
 import { setCursorMousePos, setCursorDragStartPos } from './hooks/useCursorStore';
+import {
+  getCanvasViewport,
+  requestCanvasFit,
+  requestCanvasFitRect,
+  requestCanvasZoom,
+} from './hooks/useViewportStore';
+import { getViewportOverlaySettings } from './components/viewport/viewportSettings';
+import { clampZoom, getNextZoomStop } from './components/viewport/viewportUtils';
 import { setStatusMessage } from './hooks/useStatusStore';
 import { isFileDragEvent, isImageFile, isOpenableFile } from './utils/fileDrop';
 
@@ -86,6 +95,15 @@ interface AppDialogsProps {
   onDeleteTag: (tagId: string) => void;
   onPreviewTag: (tag: FrameTag) => void;
   onRevertTagPreview: (snapshotTag: FrameTag | null) => void;
+  guideDialog: {
+    isOpen: boolean;
+    mode: 'single' | 'layout';
+    editGuideId?: string;
+    defaultOrientation?: 'horizontal' | 'vertical';
+    defaultPosition?: number;
+  };
+  onCloseGuideDialog: () => void;
+  onUpdateGuides: (guides: CanvasGuide[], actionLabel?: string) => void;
   dialogState: ProjectState | null;
 }
 
@@ -136,6 +154,9 @@ const AppDialogs: React.FC<AppDialogsProps> = ({
   onDeleteTag,
   onPreviewTag,
   onRevertTagPreview,
+  guideDialog,
+  onCloseGuideDialog,
+  onUpdateGuides,
   dialogState,
 }) => {
   return (
@@ -245,6 +266,25 @@ const AppDialogs: React.FC<AppDialogsProps> = ({
           onRevertPreview={onRevertTagPreview}
         />
       )}
+
+      {guideDialog.isOpen && dialogState && (
+        <GuideLayoutDialog
+          isOpen={guideDialog.isOpen}
+          onClose={onCloseGuideDialog}
+          spriteWidth={dialogState.width}
+          spriteHeight={dialogState.height}
+          existingGuides={dialogState.guides ?? []}
+          initialMode={guideDialog.mode}
+          editingGuide={
+            guideDialog.editGuideId
+              ? (dialogState.guides ?? []).find((g) => g.id === guideDialog.editGuideId) ?? null
+              : null
+          }
+          defaultOrientation={guideDialog.defaultOrientation}
+          defaultPosition={guideDialog.defaultPosition}
+          onApplyGuides={onUpdateGuides}
+        />
+      )}
     </>
   );
 };
@@ -275,6 +315,32 @@ export default function App() {
     isOpen: false,
     initialFormat: undefined,
   });
+  const [guideDialog, setGuideDialog] = useState<{
+    isOpen: boolean;
+    mode: 'single' | 'layout';
+    editGuideId?: string;
+    defaultOrientation?: 'horizontal' | 'vertical';
+    defaultPosition?: number;
+  }>({
+    isOpen: false,
+    mode: 'single',
+  });
+
+  const openGuideDialog = (opts?: {
+    mode?: 'single' | 'layout';
+    editGuideId?: string;
+    defaultOrientation?: 'horizontal' | 'vertical';
+    defaultPosition?: number;
+  }) => {
+    setGuideDialog({
+      isOpen: true,
+      mode: opts?.mode ?? 'single',
+      editGuideId: opts?.editGuideId,
+      defaultOrientation: opts?.defaultOrientation,
+      defaultPosition: opts?.defaultPosition,
+    });
+  };
+  const closeGuideDialog = () => setGuideDialog((prev) => ({ ...prev, isOpen: false }));
 
   const openExportDialog = (format?: ExportFormat) => {
     setExportDialog({ isOpen: true, initialFormat: format });
@@ -439,26 +505,48 @@ export default function App() {
     setStatusMessage({ text: `Created ${width}×${height} canvas`, type: 'success' });
   };
 
+  const handleZoomToLevel = (targetZoom: number, centerSprite = false) => {
+    const clamped = clampZoom(targetZoom);
+    const active = getActiveState();
+    requestCanvasZoom(active.id, clamped, { centerSprite });
+  };
+
   const handleZoomIn = () => {
-    updateState((prev) => ({
-      ...prev,
-      zoom: Math.min(MAX_ZOOM, Number((prev.zoom * 1.25).toFixed(2))),
-    }));
+    const active = getActiveState();
+    const vp = getCanvasViewport();
+    const curZoom = vp && vp.projectId === active.id ? vp.zoom : active.zoom;
+    const next = getNextZoomStop(curZoom, 'in', getViewportOverlaySettings().integerZoomSnap);
+    requestCanvasZoom(active.id, next);
   };
 
   const handleZoomOut = () => {
-    updateState((prev) => ({
-      ...prev,
-      zoom: Math.max(MIN_ZOOM, Number((prev.zoom / 1.25).toFixed(2))),
-    }));
+    const active = getActiveState();
+    const vp = getCanvasViewport();
+    const curZoom = vp && vp.projectId === active.id ? vp.zoom : active.zoom;
+    const next = getNextZoomStop(curZoom, 'out', getViewportOverlaySettings().integerZoomSnap);
+    requestCanvasZoom(active.id, next);
   };
 
   const handleZoomReset = () => {
-    updateState((prev) => ({ ...prev, zoom: 1 }));
+    const active = getActiveState();
+    requestCanvasZoom(active.id, 1, { centerSprite: true });
   };
 
   const handleZoomFit = () => {
-    setFitTrigger((n) => n + 1);
+    const active = getActiveState();
+    const vp = getCanvasViewport();
+    if (vp && vp.projectId === active.id) {
+      requestCanvasFit(active.id);
+    } else {
+      setFitTrigger((n) => n + 1);
+    }
+  };
+
+  const handleZoomToSelection = () => {
+    const active = getActiveState();
+    const box = active.selection?.getBoundingBox();
+    if (!box) return;
+    requestCanvasFitRect(active.id, box);
   };
 
   // Non-history live-preview helpers paired with Save/Cancel dialogs
@@ -742,10 +830,18 @@ export default function App() {
       openLayerPropertiesDialog,
       openTagPropertiesDialog,
       openExportDialog,
+      openGuideDialog,
       downloadImage,
       downloadSpriteSheet,
       downloadGif,
       rotate90: canvasTools.handleRotate90,
+    },
+    viewportActions: {
+      zoomIn: handleZoomIn,
+      zoomOut: handleZoomOut,
+      zoomFit: handleZoomFit,
+      zoomToLevel: handleZoomToLevel,
+      zoomToSelection: handleZoomToSelection,
     },
     fileSystemActions: fileSystem,
     uiActions: {
@@ -799,6 +895,8 @@ export default function App() {
     openLayerPropertiesDialog,
     openTagPropertiesDialog,
     openExportDialog,
+    openResizeDialog,
+    openGuideDialog,
     downloadImage,
     downloadSpriteSheet,
     downloadGif,
@@ -829,6 +927,7 @@ export default function App() {
     isSpritePropertiesOpen ||
     isSlicesOpen ||
     isOutlineDialogOpen ||
+    guideDialog.isOpen ||
     showModalTagProperties;
 
   return (
@@ -883,6 +982,9 @@ export default function App() {
         onDeleteTag={projectActions.deleteTag}
         onPreviewTag={handlePreviewTag}
         onRevertTagPreview={handleRevertTagPreview}
+        guideDialog={guideDialog}
+        onCloseGuideDialog={closeGuideDialog}
+        onUpdateGuides={projectActions.updateGuides}
         dialogState={hasStateDialogOpen ? state : null}
       />
 
@@ -978,6 +1080,8 @@ export default function App() {
           onZoomOut={handleZoomOut}
           onZoomReset={handleZoomReset}
           onZoomFit={handleZoomFit}
+          onSetZoom={handleZoomToLevel}
+          onZoomSelection={handleZoomToSelection}
           onQuickCreate={handleQuickCreate}
           onImportFile={handleImportFile}
           onImportFiles={handleImportFiles}

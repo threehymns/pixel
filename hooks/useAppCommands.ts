@@ -10,6 +10,10 @@ import {
   resetActiveToolSettings,
   resetAllToolSettings,
 } from '../components/tools/toolConfig';
+import {
+  updateViewportOverlaySettings,
+  useViewportOverlaySettings,
+} from '../components/viewport/viewportSettings';
 
 interface UseAppCommandsProps {
     state: ProjectState;
@@ -83,6 +87,15 @@ interface UseAppCommandsProps {
         deduplicateActivePalette?: () => void;
         removeUnusedPaletteColors?: () => void;
         extractPaletteFromCurrentSprite?: () => void;
+        updateGuides?: (guides: ProjectState['guides'] & {}, actionLabel?: string) => void;
+        openGuideDialog?: (opts?: { mode?: 'single' | 'layout' }) => void;
+    };
+    viewportActions?: {
+        zoomIn: () => void;
+        zoomOut: () => void;
+        zoomFit: () => void;
+        zoomToLevel: (zoom: number, centerSprite?: boolean) => void;
+        zoomToSelection: () => void;
     };
     fileSystemActions: {
         openFolder: () => void;
@@ -111,12 +124,14 @@ interface UseAppCommandsProps {
 export function useAppCommands({ 
     state, 
     updateState, 
-    projectActions, 
+    projectActions,
+    viewportActions,
     fileSystemActions,
     uiActions,
     openCmdPalette, 
     onOpenProject 
 }: UseAppCommandsProps) {
+    const overlaySettings = useViewportOverlaySettings();
     const lastRectTool = useRef<ToolType>('rect');
     const lastEllipseTool = useRef<ToolType>('ellipse');
     const lastMarqueeTool = useRef<ToolType>('rect-select');
@@ -126,6 +141,7 @@ export function useAppCommands({
         state,
         updateState,
         projectActions,
+        viewportActions,
         fileSystemActions,
         uiActions,
         openCmdPalette,
@@ -136,6 +152,7 @@ export function useAppCommands({
             state,
             updateState,
             projectActions,
+            viewportActions,
             fileSystemActions,
             uiActions,
             openCmdPalette,
@@ -363,12 +380,53 @@ export function useAppCommands({
             disabled: !hasSelection
         },
         { 
-            id: 'view.grid', label: 'Toggle Grid', category: 'View', hotkey: 'Shift+G', keys: ['Shift+G'],
+            id: 'view.rulers', label: 'Show Rulers', category: 'View', hotkey: 'Ctrl+R', keys: ['Control+r', 'Meta+r'],
+            perform: () => updateViewportOverlaySettings((prev) => ({ ...prev, showRulers: !prev.showRulers })),
+            checked: overlaySettings.showRulers
+        },
+        { 
+            id: 'view.guides', label: 'Show Guides', category: 'View', hotkey: 'Ctrl+;', keys: ['Control+;', 'Meta+;'],
+            perform: () => updateViewportOverlaySettings((prev) => ({ ...prev, showGuides: !prev.showGuides })),
+            checked: overlaySettings.showGuides
+        },
+        { 
+            id: 'view.lockGuides', label: 'Lock Guides', category: 'View', hotkey: 'Ctrl+Alt+;', keys: ['Control+Alt+;', 'Meta+Alt+;'],
+            perform: () => updateViewportOverlaySettings((prev) => ({ ...prev, lockGuides: !prev.lockGuides })),
+            checked: overlaySettings.lockGuides
+        },
+        {
+            id: 'view.newGuide', label: 'New Guide...', category: 'View',
+            perform: () => latestRef.current.projectActions.openGuideDialog?.({ mode: 'single' })
+        },
+        {
+            id: 'view.guideLayout', label: 'New Guide Layout...', category: 'View',
+            perform: () => latestRef.current.projectActions.openGuideDialog?.({ mode: 'layout' })
+        },
+        {
+            id: 'view.clearGuides', label: 'Clear All Guides', category: 'View',
+            disabled: !state.guides || state.guides.length === 0 || overlaySettings.lockGuides,
+            perform: () => {
+                if (!latestRef.current.state.guides?.length) return;
+                latestRef.current.projectActions.updateGuides?.([], 'Clear All Guides');
+            }
+        },
+        { 
+            id: 'view.grid', label: 'Pixel Grid', category: 'View', hotkey: 'Shift+G', keys: ['Shift+G'],
             perform: () => {
                 const s = latestRef.current.state;
                 latestRef.current.updateState({ ...s, showGrid: !s.showGrid });
             },
             checked: showGrid
+        },
+        { 
+            id: 'view.tileGrid', label: 'Tile Grid', category: 'View', hotkey: "Ctrl+'", keys: ["Control+'", "Meta+'"],
+            perform: () => updateViewportOverlaySettings((prev) => ({ ...prev, showTileGrid: !prev.showTileGrid })),
+            checked: overlaySettings.showTileGrid
+        },
+        { 
+            id: 'view.slicesOverlay', label: 'Slices Overlay', category: 'View',
+            perform: () => updateViewportOverlaySettings((prev) => ({ ...prev, showSlices: !prev.showSlices })),
+            checked: overlaySettings.showSlices
         },
         { 
             id: 'view.onion', label: 'Toggle Onion Skin', category: 'View', hotkey: 'Alt+O', keys: ['Alt+o', 'Alt+O'],
@@ -818,8 +876,12 @@ export function useAppCommands({
           }
         },
         {
-          id: 'view.zoomIn', label: 'Zoom In', category: 'View', hotkey: 'Ctrl++', keys: ['Control+=', 'Meta+='],
+          id: 'view.zoomIn', label: 'Zoom In', category: 'View', hotkey: 'Ctrl++', keys: ['Control+=', 'Meta+=', 'Control+Shift+=', 'Meta+Shift+='],
           perform: () => {
+            if (latestRef.current.viewportActions) {
+              latestRef.current.viewportActions.zoomIn();
+              return;
+            }
             const s = latestRef.current.state;
             latestRef.current.updateState({ ...s, zoom: Math.min(MAX_ZOOM, s.zoom * 2) });
           }
@@ -827,9 +889,42 @@ export function useAppCommands({
         {
           id: 'view.zoomOut', label: 'Zoom Out', category: 'View', hotkey: 'Ctrl+-', keys: ['Control+-', 'Meta+-'],
           perform: () => {
+            if (latestRef.current.viewportActions) {
+              latestRef.current.viewportActions.zoomOut();
+              return;
+            }
             const s = latestRef.current.state;
             latestRef.current.updateState({ ...s, zoom: Math.max(MIN_ZOOM, s.zoom / 2) });
           }
+        },
+        {
+          id: 'view.zoomFit', label: 'Fit to Screen', category: 'View', hotkey: 'Ctrl+0', keys: ['Control+0', 'Meta+0'],
+          perform: () => latestRef.current.viewportActions?.zoomFit()
+        },
+        {
+          id: 'view.zoomSelection', label: 'Zoom to Selection', category: 'View', hotkey: 'Ctrl+Alt+0', keys: ['Control+Alt+0', 'Meta+Alt+0'],
+          disabled: !hasSelection,
+          perform: () => {
+            if (!latestRef.current.state.selection?.size) return;
+            latestRef.current.viewportActions?.zoomToSelection();
+          }
+        },
+        {
+          id: 'view.zoom100', label: 'Actual Pixels (100%)', category: 'View', hotkey: 'Ctrl+1', keys: ['Control+1', 'Meta+1'],
+          perform: () => latestRef.current.viewportActions?.zoomToLevel(1, true)
+        },
+        {
+          id: 'view.zoom200', label: 'Zoom 200%', category: 'View', hotkey: 'Ctrl+2', keys: ['Control+2', 'Meta+2'],
+          perform: () => latestRef.current.viewportActions?.zoomToLevel(2)
+        },
+        {
+          id: 'view.zoom400', label: 'Zoom 400%', category: 'View', hotkey: 'Ctrl+3', keys: ['Control+3', 'Meta+3'],
+          perform: () => latestRef.current.viewportActions?.zoomToLevel(4)
+        },
+        {
+          id: 'view.integerZoomSnap', label: 'Integer Zoom Snap', category: 'View',
+          checked: overlaySettings.integerZoomSnap,
+          perform: () => updateViewportOverlaySettings((prev) => ({ ...prev, integerZoomSnap: !prev.integerZoomSnap }))
         },
         {
           id: 'app.commandPalette', label: 'Command Palette', category: 'View', hotkey: 'Ctrl+K', keys: ['Control+k', 'Meta+k', 'Control+p', 'Meta+p', 'F1'],

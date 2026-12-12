@@ -13,8 +13,19 @@ export interface CanvasViewportSnapshot {
 
 export type CanvasViewportCommand =
   | { type: 'center-on'; projectId: string; spriteX: number; spriteY: number; commit?: boolean }
-  | { type: 'set-zoom'; projectId: string; zoom: number; commit?: boolean }
-  | { type: 'fit'; projectId: string };
+  | {
+      type: 'set-zoom';
+      projectId: string;
+      zoom: number;
+      centerSprite?: boolean;
+      commit?: boolean;
+    }
+  | { type: 'fit'; projectId: string }
+  | {
+      type: 'fit-rect';
+      projectId: string;
+      rect: { x: number; y: number; w: number; h: number };
+    };
 
 type ViewportListener = () => void;
 type CommandListener = (command: CanvasViewportCommand) => void;
@@ -88,12 +99,13 @@ export const requestCanvasCenterOn = (
 export const requestCanvasZoom = (
   projectId: string,
   zoom: number,
-  options?: { commit?: boolean }
+  options?: { centerSprite?: boolean; commit?: boolean }
 ) => {
   dispatchCanvasViewportCommand({
     type: 'set-zoom',
     projectId,
     zoom,
+    ...(options?.centerSprite !== undefined ? { centerSprite: options.centerSprite } : {}),
     commit: options?.commit,
   });
 };
@@ -102,5 +114,16 @@ export const requestCanvasFit = (projectId: string) => {
   dispatchCanvasViewportCommand({
     type: 'fit',
     projectId,
+  });
+};
+
+export const requestCanvasFitRect = (
+  projectId: string,
+  rect: { x: number; y: number; w: number; h: number }
+) => {
+  dispatchCanvasViewportCommand({
+    type: 'fit-rect',
+    projectId,
+    rect,
   });
 };

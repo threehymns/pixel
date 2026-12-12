@@ -1,6 +1,6 @@
 
 import { useState, useEffect, useLayoutEffect, useRef } from 'react';
-import { ProjectState, Frame, Layer, FrameTag, SavedPalette, PixelGrid, HistoryEntry, HistorySettings, HistorySnapshot, PixelHistoryPatch, PixelLayerPatch, ToolType, RecentProject, FileSystemFileHandle, ProjectInstance, ColorMode, PixelValue, Slice, CropRect, SelectionMode } from '../types';
+import { ProjectState, Frame, Layer, FrameTag, SavedPalette, PixelGrid, HistoryEntry, HistorySettings, HistorySnapshot, PixelHistoryPatch, PixelLayerPatch, ToolType, RecentProject, FileSystemFileHandle, ProjectInstance, ColorMode, PixelValue, Slice, CropRect, SelectionMode, CanvasGuide } from '../types';
 import { INITIAL_STATE, DEFAULT_PALETTE, GAMEBOY_PALETTE, ENDESGA_64_PALETTE } from '../constants';
 import {
   EMPTY_PIXEL,
@@ -130,6 +130,7 @@ interface PersistedDocSignature {
   colorProfile?: ProjectState['colorProfile'];
   transparentIndex?: number;
   grid?: ProjectState['grid'];
+  guides?: CanvasGuide[];
   pixelRatio?: ProjectState['pixelRatio'];
   userData?: ProjectState['userData'];
 }
@@ -152,6 +153,7 @@ function makeDocSignature(s: ProjectState): PersistedDocSignature {
     colorProfile: s.colorProfile,
     transparentIndex: s.transparentIndex,
     grid: s.grid,
+    guides: s.guides,
     pixelRatio: s.pixelRatio,
     userData: s.userData,
   };
@@ -175,6 +177,7 @@ function isSameDocSignature(a: PersistedDocSignature, b: PersistedDocSignature):
     a.colorProfile === b.colorProfile &&
     a.transparentIndex === b.transparentIndex &&
     a.grid === b.grid &&
+    a.guides === b.guides &&
     a.pixelRatio === b.pixelRatio &&
     a.userData === b.userData
   );
@@ -886,6 +889,7 @@ export function useProject() {
     state.colorProfile,
     state.transparentIndex,
     state.grid,
+    state.guides,
     state.pixelRatio,
     state.userData,
   ]);
@@ -5489,6 +5493,13 @@ export function useProject() {
           }))
         : state.slices;
 
+      const nextGuides = state.guides
+        ? state.guides.map((g) => ({
+            ...g,
+            position: g.position - (g.orientation === 'vertical' ? box.x : box.y),
+          }))
+        : state.guides;
+
       const nextReferenceImage = state.referenceImage
         ? {
             ...state.referenceImage,
@@ -5507,6 +5518,7 @@ export function useProject() {
             height: box.h,
             frames: newFrames,
             slices: nextSlices,
+            guides: nextGuides,
             referenceImage: nextReferenceImage,
             selection: null,
             tool: nextTool,
@@ -5696,6 +5708,12 @@ export function useProject() {
     updateState({ ...state, slices }, { action: 'Update Slices' });
   };
 
+  const updateGuides = (guides: CanvasGuide[], actionLabel: string = 'Update Guides') => {
+    const { activeProjectId, state } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    updateState({ ...state, guides }, { action: actionLabel });
+  };
+
   const getActiveState = () => latestRef.current.state;
   const getActiveHistoryInfo = () => {
     const inst = latestRef.current.activeInstance;
@@ -5757,6 +5775,7 @@ export function useProject() {
     deleteTag,
     updateSpriteProperties,
     updateSlices,
+    updateGuides,
     addLayer,
     addLayersFromFiles,
     addGroupLayer,
@@ -5894,6 +5913,7 @@ export function useProject() {
     deleteTag,
     updateSpriteProperties,
     updateSlices,
+    updateGuides,
     addLayer,
     addLayersFromFiles,
     addGroupLayer,

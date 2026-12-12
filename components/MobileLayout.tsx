@@ -608,6 +608,11 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
           onCropCancel={cropSession?.cancelCrop}
           onCropFitContent={cropSession ? () => cropSession.fitToContent('all-frames') : undefined}
           onCropReset={cropSession?.resetToFullCanvas}
+          guides={state.guides}
+          onUpdateGuides={projectActions.updateGuides}
+          onOpenGuideDialog={projectActions.openGuideDialog}
+          gridConfig={state.grid}
+          slices={state.slices}
         />
 
         {/* Contextual Selection Bar */}

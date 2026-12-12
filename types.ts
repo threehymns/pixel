@@ -225,9 +225,22 @@ export interface ProjectState {
   userData?: UserData;
   mask?: { x: number; y: number; width: number; height: number; name?: string; bitmap?: Uint8Array };
 
+  // Guides
+  guides?: CanvasGuide[];
+
   // File System
   fileHandle?: FileSystemFileHandle;
 }
+
+export interface CanvasGuide {
+  id: string;
+  orientation: 'horizontal' | 'vertical';
+  position: number;
+  color?: string;
+}
+
+export type BackdropStyle = 'dark' | 'medium' | 'light' | 'white' | 'black';
+export type CheckerSize = 8 | 16 | 32;
 
 export interface RecentProject {
   id: string;
