@@ -298,13 +298,20 @@ export async function loadRecentProjectState(id: string): Promise<ProjectState |
     parsed.id = record.id;
     parsed.title = record.title;
 
-    // Restore original layer IDs and rewire frame.layerData
+    // Restore original layer IDs and rewire parentId & frame.layerData
     if (record.extra?.originalLayerIds && record.extra.originalLayerIds.length === parsed.layers.length) {
       const oldLayerIds = parsed.layers.map(l => l.id);
       const newLayerIds = record.extra.originalLayerIds;
+      const layerIdRemap = new Map<string, string>();
+      oldLayerIds.forEach((oldId, idx) => {
+        layerIdRemap.set(oldId, newLayerIds[idx]);
+      });
       
       parsed.layers.forEach((layer, idx) => {
         layer.id = newLayerIds[idx];
+        if (layer.parentId) {
+          layer.parentId = layerIdRemap.get(layer.parentId) ?? null;
+        }
       });
 
       parsed.frames.forEach(frame => {

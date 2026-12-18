@@ -701,7 +701,7 @@ export async function parseAseprite(buffer: ArrayBuffer, filename = 'imported'):
             id: layerId,
             name: name || `Layer ${layers.length + 1}`,
             visible: (lFlags & 1) !== 0,
-            locked: (lFlags & 2) === 0 ? false : true,
+            locked: (lFlags & 2) === 0,
             opacity: Math.round((opacityByte / 255) * 100),
             blendMode: ASEPRITE_BLEND_MODES[blendModeInt] || 'normal',
             type: lType === 1 ? 'group' : (lType === 2 ? 'tilemap' : 'normal'),
@@ -1042,7 +1042,7 @@ export async function parseAseprite(buffer: ArrayBuffer, filename = 'imported'):
 
             palette[p] = rgbToHex(r, g, b);
           }
-          lastReadObject = palette;
+          lastReadObject = null;
           break;
         }
 
@@ -1981,6 +1981,13 @@ export function encodeAseprite(
         numChunksInFrame++;
       }
 
+      // 3.5. Sprite User Data Chunk (0x2020) — written before layers so it binds to the sprite
+      if (userData) {
+        const uBytes = encodeUserDataChunk(userData);
+        frameChunksWriter.writeBytes(uBytes);
+        numChunksInFrame++;
+      }
+
       // 4. Layer Chunks (0x2004)
       for (let lIdx = 0; lIdx < asepriteLayers.length; lIdx++) {
         const layer = asepriteLayers[lIdx];
@@ -2182,7 +2189,7 @@ export function encodeAseprite(
         sWriter.writeString(slice.name);
 
         for (const key of slice.keys) {
-          sWriter.writeDword(key.frame || key.frameIndex || 0);
+          sWriter.writeDword(key.frame ?? key.frameIndex ?? 0);
           sWriter.writeLong(key.x);
           sWriter.writeLong(key.y);
           sWriter.writeDword(key.w);
@@ -2210,13 +2217,6 @@ export function encodeAseprite(
           frameChunksWriter.writeBytes(uBytes);
           numChunksInFrame++;
         }
-      }
-
-      // 8. Sprite User Data Chunk (0x2020)
-      if (userData) {
-        const uBytes = encodeUserDataChunk(userData);
-        frameChunksWriter.writeBytes(uBytes);
-        numChunksInFrame++;
       }
     }
 
