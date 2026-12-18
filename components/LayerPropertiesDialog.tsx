@@ -84,45 +84,11 @@ export const LayerPropertiesDialogContent: React.FC<{
   });
   const isCommittedRef = useRef(false);
   const hasPreviewedRef = useRef(false);
-  const onPreviewRef = useRef(onPreviewLayer);
   const onRevertRef = useRef(onRevertPreview);
 
   useLayoutEffect(() => {
-    onPreviewRef.current = onPreviewLayer;
     onRevertRef.current = onRevertPreview;
   });
-
-  // Reset form and capture a fresh snapshot only when switching to a different layer ID
-  useEffect(() => {
-    const nextOpacity = layer.opacity != null && !isNaN(layer.opacity) ? layer.opacity : 100;
-    snapshotRef.current = {
-      id: layer.id,
-      data: {
-        opacity: nextOpacity,
-        blendMode: layer.blendMode || 'normal',
-        visible: layer.visible ?? true,
-        colorTag: layer.colorTag,
-      },
-    };
-    isCommittedRef.current = false;
-    hasPreviewedRef.current = false;
-
-    setName(layer.name);
-    setOpacity(nextOpacity);
-    setBlendMode(layer.blendMode || 'normal');
-    setVisible(layer.visible ?? true);
-    setLocked(layer.locked ?? false);
-    setLockAlpha(layer.lockAlpha ?? false);
-    setLockMovement(layer.lockMovement ?? false);
-    setIsBackground(layer.isBackground ?? false);
-    setPreferLinkedCels(layer.preferLinkedCels ?? false);
-    setIsReference(layer.isReference ?? false);
-    setColorTag(layer.colorTag);
-    setUserText(layer.userData?.text || '');
-    setUserColor(rgbToHex(layer.userData?.color));
-    setHasUserColor(!!layer.userData?.color);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [layer.id]);
 
   // Revert uncommitted live preview if unmounted via backdrop/Escape/click-away
   useEffect(() => {
@@ -134,9 +100,14 @@ export const LayerPropertiesDialogContent: React.FC<{
   }, []);
 
   const emitPreview = (patch: Partial<Layer>) => {
-    if (!onPreviewRef.current) return;
+    if (!onPreviewLayer) return;
     hasPreviewedRef.current = true;
-    onPreviewRef.current(layer.id, patch);
+    onPreviewLayer(layer.id, patch);
+  };
+
+  const handleToggleVisible = (v: boolean) => {
+    setVisible(v);
+    emitPreview({ visible: v });
   };
 
   const handleCancel = () => {
@@ -243,7 +214,11 @@ export const LayerPropertiesDialogContent: React.FC<{
             <BlendModePicker
               value={blendMode}
               onPreview={(mode) => {
-                emitPreview({ blendMode: mode ?? blendMode });
+                if (mode !== null) {
+                  emitPreview({ blendMode: mode });
+                } else if (hasPreviewedRef.current) {
+                  onPreviewLayer?.(layer.id, { blendMode });
+                }
               }}
               onChange={(next) => {
                 setBlendMode(next);
@@ -337,63 +312,43 @@ export const LayerPropertiesDialogContent: React.FC<{
         <div className="flex flex-col gap-1.5 border-t border-border pt-2.5">
           <FieldLabel>Flags</FieldLabel>
           <div className="grid grid-cols-2 gap-1.5">
-            {(
-              [
-                {
-                  label: 'Visible',
-                  checked: visible,
-                  setter: (v: boolean) => {
-                    setVisible(v);
-                    emitPreview({ visible: v });
-                  },
-                  icon: <Eye size={12} />,
-                },
-                { label: 'Locked', checked: locked, setter: setLocked, icon: <Lock size={12} /> },
-                ...(layer.type !== 'group'
-                  ? [
-                      {
-                        label: 'Lock Alpha',
-                        checked: lockAlpha,
-                        setter: setLockAlpha,
-                        icon: <AlphaLockIcon size={12} />,
-                      },
-                    ]
-                  : []),
-                {
-                  label: 'Lock Motion',
-                  checked: lockMovement,
-                  setter: setLockMovement,
-                  icon: <ShieldAlert size={12} />,
-                },
-                {
-                  label: 'Background',
-                  checked: isBackground,
-                  setter: setIsBackground,
-                  icon: <Layers size={12} />,
-                },
-                {
-                  label: 'Linked Cels',
-                  checked: preferLinkedCels,
-                  setter: setPreferLinkedCels,
-                  icon: <LinkIcon size={12} />,
-                },
-                {
-                  label: 'Reference',
-                  checked: isReference,
-                  setter: setIsReference,
-                  icon: <ImageIcon size={12} />,
-                },
-              ] as const
-            ).map((flag) => (
-              <label
-                key={flag.label}
-                className="flex cursor-pointer items-center gap-2 rounded-md border border-border bg-background/50 p-1.5 transition-colors hover:bg-accent/60"
-              >
-                <CustomCheckbox checked={flag.checked} onCheckedChange={flag.setter} />
-                <span className="shrink-0 text-muted-foreground">{flag.icon}</span>
-                <span className="text-[11px] font-medium text-foreground">{flag.label}</span>
+            <label className="flex cursor-pointer items-center gap-2 rounded-md border border-border bg-background/50 p-1.5 transition-colors hover:bg-accent/60">
+              <CustomCheckbox checked={visible} onCheckedChange={handleToggleVisible} />
+              <span className="shrink-0 text-muted-foreground"><Eye size={12} /></span>
+              <span className="text-[11px] font-medium text-foreground">Visible</span>
+            </label>
+            <label className="flex cursor-pointer items-center gap-2 rounded-md border border-border bg-background/50 p-1.5 transition-colors hover:bg-accent/60">
+              <CustomCheckbox checked={locked} onCheckedChange={setLocked} />
+              <span className="shrink-0 text-muted-foreground"><Lock size={12} /></span>
+              <span className="text-[11px] font-medium text-foreground">Locked</span>
+            </label>
+            {layer.type !== 'group' && (
+              <label className="flex cursor-pointer items-center gap-2 rounded-md border border-border bg-background/50 p-1.5 transition-colors hover:bg-accent/60">
+                <CustomCheckbox checked={lockAlpha} onCheckedChange={setLockAlpha} />
+                <span className="shrink-0 text-muted-foreground"><AlphaLockIcon size={12} /></span>
+                <span className="text-[11px] font-medium text-foreground">Lock Alpha</span>
               </label>
-            ))}
+            )}
+            <label className="flex cursor-pointer items-center gap-2 rounded-md border border-border bg-background/50 p-1.5 transition-colors hover:bg-accent/60">
+              <CustomCheckbox checked={lockMovement} onCheckedChange={setLockMovement} />
+              <span className="shrink-0 text-muted-foreground"><ShieldAlert size={12} /></span>
+              <span className="text-[11px] font-medium text-foreground">Lock Motion</span>
+            </label>
+            <label className="flex cursor-pointer items-center gap-2 rounded-md border border-border bg-background/50 p-1.5 transition-colors hover:bg-accent/60">
+              <CustomCheckbox checked={isBackground} onCheckedChange={setIsBackground} />
+              <span className="shrink-0 text-muted-foreground"><Layers size={12} /></span>
+              <span className="text-[11px] font-medium text-foreground">Background</span>
+            </label>
+            <label className="flex cursor-pointer items-center gap-2 rounded-md border border-border bg-background/50 p-1.5 transition-colors hover:bg-accent/60">
+              <CustomCheckbox checked={preferLinkedCels} onCheckedChange={setPreferLinkedCels} />
+              <span className="shrink-0 text-muted-foreground"><LinkIcon size={12} /></span>
+              <span className="text-[11px] font-medium text-foreground">Linked Cels</span>
+            </label>
+            <label className="flex cursor-pointer items-center gap-2 rounded-md border border-border bg-background/50 p-1.5 transition-colors hover:bg-accent/60">
+              <CustomCheckbox checked={isReference} onCheckedChange={setIsReference} />
+              <span className="shrink-0 text-muted-foreground"><ImageIcon size={12} /></span>
+              <span className="text-[11px] font-medium text-foreground">Reference</span>
+            </label>
           </div>
         </div>
 
@@ -455,6 +410,7 @@ export const LayerPropertiesDialog: React.FC<LayerPropertiesDialogProps> = ({
     if (!isOpen || !layer) return null;
     return (
       <LayerPropertiesDialogContent
+        key={layer.id}
         layer={layer}
         onClose={onClose}
         onUpdateLayer={onUpdateLayer}
@@ -473,6 +429,7 @@ export const LayerPropertiesDialog: React.FC<LayerPropertiesDialogProps> = ({
     >
       {layer && (
         <LayerPropertiesDialogContent
+          key={layer.id}
           layer={layer}
           onClose={onClose}
           onUpdateLayer={onUpdateLayer}

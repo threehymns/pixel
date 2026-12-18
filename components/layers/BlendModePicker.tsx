@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { LayerBlendMode } from '../../types';
 import { cn } from '../../lib/utils';
 import {
@@ -11,6 +11,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '../ui/select';
+import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip';
 import {
   BLEND_MODE_GROUPS,
   BLEND_MODE_LIST,
@@ -23,13 +24,14 @@ export { BLEND_MODE_GROUPS, BLEND_MODE_LIST, getBlendModeLabel, getBlendModeShor
 
 export interface BlendModePickerProps {
   value: LayerBlendMode;
+  targetKey?: string;
   mixed?: boolean;
   disabled?: boolean;
   compact?: boolean;
   id?: string;
   ariaLabel?: string;
-  onPreview?: (mode: LayerBlendMode | null) => void;
-  onChange: (mode: LayerBlendMode) => void;
+  onPreview?: (mode: LayerBlendMode | null, targetKey?: string) => void;
+  onChange: (mode: LayerBlendMode, targetKey?: string) => void;
   className?: string;
 }
 
@@ -40,6 +42,7 @@ const SELECT_ITEMS = BLEND_MODE_LIST.map((m) => ({
 
 export const BlendModePicker: React.FC<BlendModePickerProps> = ({
   value,
+  targetKey,
   mixed = false,
   disabled = false,
   compact = false,
@@ -52,12 +55,34 @@ export const BlendModePicker: React.FC<BlendModePickerProps> = ({
   const [open, setOpen] = useState(false);
   const [wheelPreviewMode, setWheelPreviewMode] = useState<LayerBlendMode | null>(null);
   const committedInOpenRef = useRef(false);
+  const hasHighlightedRef = useRef(false);
   const wheelTimerRef = useRef<number | null>(null);
   const wheelPendingModeRef = useRef<LayerBlendMode | null>(null);
+  const wheelPendingTargetKeyRef = useRef<string | undefined>(undefined);
   const onChangeRef = useRef(onChange);
   const onPreviewRef = useRef(onPreview);
-  onChangeRef.current = onChange;
-  onPreviewRef.current = onPreview;
+
+  useLayoutEffect(() => {
+    onChangeRef.current = onChange;
+    onPreviewRef.current = onPreview;
+  });
+
+  // Flush any pending wheel-cycled mode to its original layer target before switching selection.
+  useEffect(() => {
+    if (wheelPendingModeRef.current === null) return;
+    if (wheelPendingTargetKeyRef.current === targetKey) return;
+    if (wheelTimerRef.current !== null) {
+      window.clearTimeout(wheelTimerRef.current);
+      wheelTimerRef.current = null;
+    }
+    const pending = wheelPendingModeRef.current;
+    const prevKey = wheelPendingTargetKeyRef.current;
+    wheelPendingModeRef.current = null;
+    wheelPendingTargetKeyRef.current = undefined;
+    setWheelPreviewMode(null);
+    onPreviewRef.current?.(null, prevKey);
+    onChangeRef.current(pending, prevKey);
+  }, [targetKey]);
 
   useEffect(() => {
     return () => {
@@ -67,9 +92,11 @@ export const BlendModePicker: React.FC<BlendModePickerProps> = ({
       }
       if (wheelPendingModeRef.current !== null) {
         const pending = wheelPendingModeRef.current;
+        const prevKey = wheelPendingTargetKeyRef.current;
         wheelPendingModeRef.current = null;
-        onPreviewRef.current?.(null);
-        onChangeRef.current(pending);
+        wheelPendingTargetKeyRef.current = undefined;
+        onPreviewRef.current?.(null, prevKey);
+        onChangeRef.current(pending, prevKey);
       }
     };
   }, []);
@@ -81,10 +108,12 @@ export const BlendModePicker: React.FC<BlendModePickerProps> = ({
     }
     const pending = wheelPendingModeRef.current;
     if (pending !== null) {
+      const prevKey = wheelPendingTargetKeyRef.current;
       wheelPendingModeRef.current = null;
+      wheelPendingTargetKeyRef.current = undefined;
       setWheelPreviewMode(null);
-      onPreview?.(null);
-      onChange(pending);
+      onPreview?.(null, prevKey);
+      onChange(pending, prevKey);
     }
   };
 
@@ -95,8 +124,10 @@ export const BlendModePicker: React.FC<BlendModePickerProps> = ({
     if (nextOpen) {
       flushPendingWheelCommit();
       committedInOpenRef.current = false;
-    } else if (!committedInOpenRef.current) {
-      onPreview?.(null);
+      hasHighlightedRef.current = false;
+    } else if (!committedInOpenRef.current && hasHighlightedRef.current) {
+      hasHighlightedRef.current = false;
+      onPreview?.(null, targetKey);
     }
     setOpen(nextOpen);
   };
@@ -105,11 +136,13 @@ export const BlendModePicker: React.FC<BlendModePickerProps> = ({
     if (disabled || open) return;
     if (Math.abs(e.deltaY) < 1) return;
     e.preventDefault();
-    const baseMode = wheelPendingModeRef.current ?? value;
+    const sameTarget = wheelPendingTargetKeyRef.current === targetKey;
+    const baseMode = sameTarget && wheelPendingModeRef.current ? wheelPendingModeRef.current : value;
     const nextMode = getNextBlendMode(baseMode, e.deltaY > 0 ? 1 : -1);
     wheelPendingModeRef.current = nextMode;
+    wheelPendingTargetKeyRef.current = targetKey;
     setWheelPreviewMode(nextMode);
-    onPreview?.(nextMode);
+    onPreview?.(nextMode, targetKey);
 
     if (wheelTimerRef.current !== null) {
       window.clearTimeout(wheelTimerRef.current);
@@ -117,19 +150,18 @@ export const BlendModePicker: React.FC<BlendModePickerProps> = ({
     wheelTimerRef.current = window.setTimeout(() => {
       wheelTimerRef.current = null;
       const modeToCommit = wheelPendingModeRef.current;
+      const keyToCommit = wheelPendingTargetKeyRef.current;
       wheelPendingModeRef.current = null;
+      wheelPendingTargetKeyRef.current = undefined;
       setWheelPreviewMode(null);
       if (modeToCommit) {
-        onPreview?.(null);
-        onChange(modeToCommit);
+        onPreviewRef.current?.(null, keyToCommit);
+        onChangeRef.current(modeToCommit, keyToCommit);
       }
     }, 320);
   };
 
-  const triggerTooltip = useMemo(() => {
-    const label = mixed && !wheelPreviewMode ? 'Mixed' : getBlendModeLabel(displayMode);
-    return `Blend Mode: ${label} (Scroll to cycle · Shift+= / Shift+-)`;
-  }, [displayMode, mixed, wheelPreviewMode]);
+  const triggerLabel = mixed && !wheelPreviewMode ? 'Mixed' : getBlendModeLabel(displayMode);
 
   return (
     <Select<LayerBlendMode>
@@ -140,34 +172,54 @@ export const BlendModePicker: React.FC<BlendModePickerProps> = ({
       onOpenChange={handleOpenChange}
       onHighlight={(highlighted) => {
         if (!open) return;
-        onPreview?.(highlighted ?? null);
+        if (highlighted) {
+          hasHighlightedRef.current = true;
+          onPreview?.(highlighted, targetKey);
+        } else if (hasHighlightedRef.current) {
+          hasHighlightedRef.current = false;
+          onPreview?.(null, targetKey);
+        }
       }}
       onValueChange={(next) => {
         if (next === null) return;
         committedInOpenRef.current = true;
-        onPreview?.(null);
-        onChange(next);
+        hasHighlightedRef.current = false;
+        onPreview?.(null, targetKey);
+        onChange(next, targetKey);
       }}
     >
-      <SelectTrigger
-        id={id}
-        aria-label={ariaLabel}
-        title={triggerTooltip}
-        onWheel={handleWheelOnTrigger}
-        className={cn(
-          compact ? 'h-9 text-xs' : 'h-7 text-[11px]',
-          'px-2 font-medium gap-1 bg-background/80',
-          wheelPreviewMode && 'border-primary/70 text-primary',
-          mixed && !wheelPreviewMode && 'text-muted-foreground italic',
-          className
-        )}
-      >
-        <SelectValue placeholder={mixed ? 'Mixed' : 'Normal'} />
-      </SelectTrigger>
+      <Tooltip open={open ? false : undefined}>
+        <TooltipTrigger
+          render={
+            <SelectTrigger
+              id={id}
+              aria-label={ariaLabel}
+              onWheel={handleWheelOnTrigger}
+              className={cn(
+                compact ? 'h-9 text-xs' : 'h-7 text-[11px]',
+                'px-2 font-medium gap-1 bg-background/80',
+                wheelPreviewMode && 'border-primary/70 text-primary',
+                mixed && !wheelPreviewMode && 'text-muted-foreground italic',
+                className
+              )}
+            />
+          }
+        >
+          <SelectValue placeholder={mixed ? 'Mixed' : 'Normal'} />
+        </TooltipTrigger>
+        <TooltipContent side="bottom">
+          Blend Mode: {triggerLabel} (Scroll to cycle · Shift+= / Shift+-)
+        </TooltipContent>
+      </Tooltip>
       <SelectContent
         sideOffset={4}
         collisionPadding={8}
-        onPointerLeave={() => onPreview?.(null)}
+        onPointerLeave={() => {
+          if (hasHighlightedRef.current) {
+            hasHighlightedRef.current = false;
+            onPreview?.(null, targetKey);
+          }
+        }}
         className="w-48 max-h-72 p-1"
       >
         {BLEND_MODE_GROUPS.map((group, groupIdx) => (

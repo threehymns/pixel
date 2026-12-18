@@ -535,3 +535,26 @@ export function computeTreeHierarchyMeta(
   }
   return meta;
 }
+
+export type LayerDropPosition = 'before' | 'after' | 'inside' | 'outside';
+
+export function computeLayerDropPosition(
+  targetLayer: Layer,
+  relY: number,
+  offsetX: number,
+  targetLevel: number
+): LayerDropPosition {
+  const isGroup = targetLayer.type === 'group';
+  const depth = Math.max(0, targetLevel - 1);
+  const indentEdgePx = 8 + depth * 14;
+  const wantsOutdent = depth > 0 && offsetX < indentEdgePx;
+
+  if (isGroup) {
+    if (relY < 0.25) return 'before';
+    if (relY > 0.75) return wantsOutdent ? 'outside' : 'after';
+    return 'inside';
+  }
+
+  if (relY < 0.5) return 'before';
+  return wantsOutdent ? 'outside' : 'after';
+}

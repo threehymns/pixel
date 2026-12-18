@@ -16,6 +16,7 @@ import { Button } from '../ui/button';
 import { Input, InputClear, InputGroup } from '../ui/input';
 import { Toggle } from '../ui/toggle';
 import { Toolbar, ToolbarGroup } from '../ui/toolbar';
+import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip';
 import {
   DEFAULT_LAYER_FILTER,
   isLayerFilterActive,
@@ -31,6 +32,7 @@ export interface LayerFilterBarProps {
   matchCount: number;
   isTouch?: boolean;
   inputRef?: React.RefObject<HTMLInputElement | null>;
+  onClose?: () => void;
 }
 
 const ATTRIBUTE_CHIPS: {
@@ -52,6 +54,7 @@ export const LayerFilterBar: React.FC<LayerFilterBarProps> = ({
   matchCount,
   isTouch = false,
   inputRef,
+  onClose,
 }) => {
   const [chipsOpen, setChipsOpen] = useState(false);
 
@@ -95,6 +98,18 @@ export const LayerFilterBar: React.FC<LayerFilterBarProps> = ({
             ref={inputRef}
             value={filter.query}
             onValueChange={(val) => onChange({ ...filter, query: val })}
+            onKeyDown={(e) => {
+              if (e.key !== 'Escape') return;
+              e.stopPropagation();
+              if (filter.query) {
+                e.preventDefault();
+                onChange({ ...filter, query: '' });
+              } else {
+                e.preventDefault();
+                e.currentTarget.blur();
+                onClose?.();
+              }
+            }}
             placeholder="Filter layers…"
             aria-label="Filter layers by name, blend mode, or tag"
             className="h-full border-0 bg-transparent px-0 text-[11px] focus-visible:ring-0 focus-visible:border-transparent"
@@ -102,40 +117,52 @@ export const LayerFilterBar: React.FC<LayerFilterBarProps> = ({
           {filter.query && <InputClear aria-label="Clear layer search" />}
         </InputGroup>
 
-        <Toggle
-          pressed={showChips}
-          onPressedChange={(pressed) => {
-            if (!pressed && chipCount > 0) {
-              onChange({ ...filter, kind: 'all', attributes: [], colorTag: null });
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Toggle
+                pressed={showChips}
+                onPressedChange={(pressed) => {
+                  if (!pressed && chipCount > 0) {
+                    onChange({ ...filter, kind: 'all', attributes: [], colorTag: null });
+                  }
+                  setChipsOpen(pressed);
+                }}
+                variant="tint"
+                size={isTouch ? 'sm' : 'xs'}
+                aria-label="Toggle layer attribute filters"
+                className={cn('px-1.5 gap-1', isTouch ? 'h-8' : 'h-6')}
+              />
             }
-            setChipsOpen(pressed);
-          }}
-          variant="tint"
-          size={isTouch ? 'sm' : 'xs'}
-          aria-label="Toggle layer attribute filters"
-          title="Filter by kind, state, or color tag"
-          className={cn('px-1.5 gap-1', isTouch ? 'h-8' : 'h-6')}
-        >
-          <Sliders className="w-3 h-3" aria-hidden="true" />
-          {chipCount > 0 && (
-            <span className="text-[10px] font-mono tabular-nums font-semibold">{chipCount}</span>
-          )}
-        </Toggle>
+          >
+            <Sliders className="w-3 h-3" aria-hidden="true" />
+            {chipCount > 0 && (
+              <span className="text-[10px] font-mono tabular-nums font-semibold">{chipCount}</span>
+            )}
+          </TooltipTrigger>
+          <TooltipContent side="bottom">Filter by kind, state, or color tag</TooltipContent>
+        </Tooltip>
 
         {filterActive && (
-          <Button
-            variant="ghost"
-            size="xs"
-            aria-label="Reset all layer filters"
-            title="Clear all active layer filters"
-            onClick={() => onChange(DEFAULT_LAYER_FILTER)}
-            className={cn(
-              'px-1.5 text-[10px] text-muted-foreground hover:text-foreground',
-              isTouch ? 'h-8' : 'h-6'
-            )}
-          >
-            <X className="w-3 h-3" aria-hidden="true" />
-          </Button>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  aria-label="Reset all layer filters"
+                  onClick={() => onChange(DEFAULT_LAYER_FILTER)}
+                  className={cn(
+                    'px-1.5 text-[10px] text-muted-foreground hover:text-foreground',
+                    isTouch ? 'h-8' : 'h-6'
+                  )}
+                />
+              }
+            >
+              <X className="w-3 h-3" aria-hidden="true" />
+            </TooltipTrigger>
+            <TooltipContent side="bottom">Clear all active layer filters</TooltipContent>
+          </Tooltip>
         )}
       </div>
 
@@ -169,19 +196,24 @@ export const LayerFilterBar: React.FC<LayerFilterBarProps> = ({
 
             <ToolbarGroup className="flex-wrap gap-1">
               {ATTRIBUTE_CHIPS.map(({ id, label, shortLabel, Icon }) => (
-                <Toggle
-                  key={id}
-                  pressed={filter.attributes.includes(id)}
-                  onPressedChange={() => toggleAttribute(id)}
-                  variant="tint"
-                  size="xs"
-                  aria-label={`Filter ${label}`}
-                  title={label}
-                  className="h-5 px-1.5 text-[10px] gap-1"
-                >
-                  <Icon className="w-2.5 h-2.5" aria-hidden="true" />
-                  <span>{shortLabel}</span>
-                </Toggle>
+                <Tooltip key={id}>
+                  <TooltipTrigger
+                    render={
+                      <Toggle
+                        pressed={filter.attributes.includes(id)}
+                        onPressedChange={() => toggleAttribute(id)}
+                        variant="tint"
+                        size="xs"
+                        aria-label={`Filter ${label}`}
+                        className="h-5 px-1.5 text-[10px] gap-1"
+                      />
+                    }
+                  >
+                    <Icon className="w-2.5 h-2.5" aria-hidden="true" />
+                    <span>{shortLabel}</span>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">{label}</TooltipContent>
+                </Tooltip>
               ))}
             </ToolbarGroup>
           </Toolbar>
@@ -191,25 +223,30 @@ export const LayerFilterBar: React.FC<LayerFilterBarProps> = ({
               {ENTITY_COLOR_TAGS.map((tag) => {
                 const pressed = filter.colorTag === tag.hex;
                 return (
-                  <Toggle
-                    key={tag.id}
-                    pressed={pressed}
-                    onPressedChange={() => toggleColorTag(tag.hex)}
-                    variant="tint"
-                    size="xs"
-                    aria-label={`Filter by ${tag.label} color tag`}
-                    title={`${tag.label} tag`}
-                    className={cn(
-                      'h-5 w-5 p-0 rounded-full',
-                      pressed && 'ring-1 ring-primary bg-primary/15'
-                    )}
-                  >
-                    <span
-                      className="w-2.5 h-2.5 rounded-full"
-                      style={{ backgroundColor: tag.hex }}
-                      aria-hidden="true"
-                    />
-                  </Toggle>
+                  <Tooltip key={tag.id}>
+                    <TooltipTrigger
+                      render={
+                        <Toggle
+                          pressed={pressed}
+                          onPressedChange={() => toggleColorTag(tag.hex)}
+                          variant="tint"
+                          size="xs"
+                          aria-label={`Filter by ${tag.label} color tag`}
+                          className={cn(
+                            'h-5 w-5 p-0 rounded-full',
+                            pressed && 'ring-1 ring-primary bg-primary/15'
+                          )}
+                        />
+                      }
+                    >
+                      <span
+                        className="w-2.5 h-2.5 rounded-full"
+                        style={{ backgroundColor: tag.hex }}
+                        aria-hidden="true"
+                      />
+                    </TooltipTrigger>
+                    <TooltipContent side="bottom">{tag.label} tag</TooltipContent>
+                  </Tooltip>
                 );
               })}
             </Toolbar>

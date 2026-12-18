@@ -1,11 +1,18 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Frame, Layer, LayerBlendMode, SelectionMode } from '../types';
+import { ENTITY_COLOR_TAGS } from '../constants';
 import {
   ArrowDown,
   ArrowUp,
+  BoxSelect,
+  Check,
   ChevronsUpDown,
   Copy,
+  Edit2,
+  Eraser,
   Eye,
+  EyeOff,
+  FolderOutput,
   FolderPlus,
   Layers as LayersIcon,
   Lock,
@@ -13,7 +20,9 @@ import {
   Plus,
   Search,
   Settings,
+  Tag,
   Trash2,
+  Unlock,
   Upload,
 } from './Icons';
 import { extractDroppedFiles, isFileDragEvent } from '../utils/fileDrop';
@@ -30,13 +39,23 @@ import {
 import { Button, IconButton } from './ui/button';
 import { Toggle } from './ui/toggle';
 import { Toolbar, ToolbarGroup, ToolbarSeparator } from './ui/toolbar';
-import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip';
 import {
+  createTooltipController,
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from './ui/tooltip';
+import {
+  createMenuController,
   Menu,
   MenuContent,
   MenuItem,
+  MenuItemIcon,
   MenuSeparator,
   MenuShortcut,
+  MenuSub,
+  MenuSubContent,
+  MenuSubTrigger,
   MenuTrigger,
 } from './ui/menu';
 import { Popover, PopoverArrow, PopoverContent, PopoverTrigger } from './ui/popover';
@@ -53,6 +72,7 @@ import { LayerFilterBar } from './layers/LayerFilterBar';
 import { DropPosition, LayerRow } from './layers/LayerRow';
 import { LayerTree } from './layers/layer-tree-react';
 import {
+  computeLayerDropPosition,
   computeQuickOpacity,
   computeTreeHierarchyMeta,
   DEFAULT_LAYER_FILTER,
@@ -102,6 +122,16 @@ interface SwipeState {
   field: 'visible' | 'locked';
   targetValue: boolean;
   visitedIds: Set<string>;
+}
+
+interface LayerMenuPayload {
+  layerId: string;
+}
+
+function parseTargetIds(targetKey: string | undefined, fallbackIds: string[]): string[] {
+  if (!targetKey) return fallbackIds;
+  const parsed = targetKey.split(',').filter(Boolean);
+  return parsed.length > 0 ? parsed : fallbackIds;
 }
 
 export interface LayersPanelProps {
@@ -203,7 +233,12 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
   const [viewPrefs, setViewPrefs] = useState<LayerViewPrefs>(() => readLayerViewPrefs());
   const [filter, setFilter] = useState<LayerFilterState>(DEFAULT_LAYER_FILTER);
   const [showFilterBar, setShowFilterBar] = useState(false);
+  const [viewOptionsOpen, setViewOptionsOpen] = useState(false);
+  const [propertiesAnchorEl, setPropertiesAnchorEl] = useState<HTMLElement | null>(null);
   const filterInputRef = useRef<HTMLInputElement>(null);
+
+  const [rowMenu] = useState(() => createMenuController<LayerMenuPayload>());
+  const [rowTooltip] = useState(() => createTooltipController<string>());
 
   const [dragState, setDragState] = useState<DragState | null>(null);
   const dragStateRef = useRef<DragState | null>(null);
@@ -221,10 +256,16 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
   const editInputRef = useRef<HTMLInputElement>(null);
 
   const swipeRef = useRef<SwipeState | null>(null);
+  const swipeCleanupRef = useRef<(() => void) | null>(null);
   const [swipeOverrides, setSwipeOverrides] = useState<Record<string, Partial<Layer>> | null>(null);
 
   // Preserve original blend modes during live hover/keyboard preview so multi-select reverts cleanly.
   const blendPreviewSnapshotRef = useRef<Map<string, LayerBlendMode> | null>(null);
+
+  const handleRowRef = useCallback((id: string, el: HTMLDivElement | null) => {
+    if (el) rowRefs.current.set(id, el);
+    else rowRefs.current.delete(id);
+  }, []);
 
   const activeLayer = useMemo(
     () => layers.find((l) => l.id === activeLayerId),
@@ -240,6 +281,27 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
     () => layers.filter((l) => selectedSet.has(l.id)),
     [layers, selectedSet]
   );
+
+  const effectiveSelectedIds = useMemo(
+    () => effectiveSelectedLayers.map((l) => l.id),
+    [effectiveSelectedLayers]
+  );
+
+  const selectionKey = effectiveSelectedIds.join(',');
+
+  const activePropertiesLayer = useMemo(() => {
+    if (!layerPropertiesState?.isOpen || !layerPropertiesState.layer) return null;
+    return layers.find((l) => l.id === layerPropertiesState.layer?.id) ?? layerPropertiesState.layer;
+  }, [layerPropertiesState, layers]);
+
+  // Keep properties popover anchor in state so render never reads refs directly (React Compiler safe).
+  useEffect(() => {
+    if (!activePropertiesLayer) {
+      setPropertiesAnchorEl(null);
+      return;
+    }
+    setPropertiesAnchorEl(rowRefs.current.get(activePropertiesLayer.id) ?? panelRef.current);
+  }, [activePropertiesLayer]);
 
   const updateViewPrefs = (patch: Partial<LayerViewPrefs>) => {
     setViewPrefs((prev) => {
@@ -263,6 +325,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
       if (dwellExpandTimerRef.current !== null) {
         window.clearTimeout(dwellExpandTimerRef.current);
       }
+      swipeCleanupRef.current?.();
     };
   }, []);
 
@@ -314,6 +377,15 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
     return counts;
   }, [layers]);
 
+  // Hoist effectiveLayers outside the row map so swipe previews stay O(N) instead of O(N^2).
+  const effectiveLayers = useMemo(
+    () =>
+      swipeOverrides
+        ? layers.map((l) => (swipeOverrides[l.id] ? { ...l, ...swipeOverrides[l.id] } : l))
+        : layers,
+    [layers, swipeOverrides]
+  );
+
   const filterActive = isLayerFilterActive(filter);
   const hasGroups = useMemo(() => layers.some((l) => l.type === 'group'), [layers]);
   const anyGroupExpanded = useMemo(
@@ -349,8 +421,8 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
     effectiveSelectedLayers.length > 0 && effectiveSelectedLayers.every((l) => l.locked);
 
   // 60fps canvas live blend mode preview on hover & keyboard navigation inside Select
-  const handleBlendPreview = (mode: LayerBlendMode | null) => {
-    const ids = effectiveSelectedLayers.map((l) => l.id);
+  const handleBlendPreview = (mode: LayerBlendMode | null, targetKey?: string) => {
+    const ids = parseTargetIds(targetKey, effectiveSelectedIds);
     if (ids.length === 0) return;
 
     if (mode === null) {
@@ -368,23 +440,23 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
     publishLiveLayerOpacity({ layerId: ids[0], layerIds: ids, blendMode: mode });
   };
 
-  const handleBlendCommit = (mode: LayerBlendMode) => {
+  const handleBlendCommit = (mode: LayerBlendMode, targetKey?: string) => {
     clearLiveLayerOpacity();
     blendPreviewSnapshotRef.current = null;
-    const ids = effectiveSelectedLayers.map((l) => l.id);
+    const ids = parseTargetIds(targetKey, effectiveSelectedIds);
     if (ids.length === 0) return;
     applyBatchUpdate(ids, { blendMode: mode }, ids.length > 1 ? `Blend Mode (${ids.length})` : undefined);
   };
 
-  const handleOpacityLive = (val: number) => {
-    const ids = effectiveSelectedLayers.map((l) => l.id);
+  const handleOpacityLive = (val: number, targetKey?: string) => {
+    const ids = parseTargetIds(targetKey, effectiveSelectedIds);
     if (ids.length === 0) return;
     publishLiveLayerOpacity({ layerId: ids[0], layerIds: ids, opacity: val });
   };
 
-  const handleOpacityCommit = (val: number) => {
+  const handleOpacityCommit = (val: number, targetKey?: string) => {
     clearLiveLayerOpacity();
-    const ids = effectiveSelectedLayers.map((l) => l.id);
+    const ids = parseTargetIds(targetKey, effectiveSelectedIds);
     if (ids.length === 0) return;
     applyBatchUpdate(ids, { opacity: val }, ids.length > 1 ? `Opacity ${val}% (${ids.length})` : undefined);
   };
@@ -397,10 +469,9 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
     const res = computeQuickOpacity(digit, quickOpacityBufferRef.current, Date.now());
     if (!res) return;
     quickOpacityBufferRef.current = res.nextBuffer;
-    const ids = effectiveSelectedLayers.map((l) => l.id);
-    if (ids.length === 0) return;
+    if (effectiveSelectedIds.length === 0) return;
     clearLiveLayerOpacity();
-    applyBatchUpdate(ids, { opacity: res.opacity }, `Opacity ${res.opacity}%`);
+    applyBatchUpdate(effectiveSelectedIds, { opacity: res.opacity }, `Opacity ${res.opacity}%`);
   };
 
   // Selection helpers
@@ -418,9 +489,23 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
     onSelectLayers(ids.slice(start, end + 1), toId);
   };
 
+  const toggleLayerInSelection = (layerId: string) => {
+    const next = new Set(effectiveSelectedIds);
+    if (next.has(layerId) && next.size > 1) {
+      next.delete(layerId);
+      const arr = Array.from(next);
+      const nextActive = layerId === activeLayerId ? arr[arr.length - 1] : activeLayerId;
+      onSelectLayers(arr, nextActive);
+    } else {
+      next.add(layerId);
+      onSelectLayers(Array.from(next), layerId);
+    }
+    selectionAnchorRef.current = layerId;
+  };
+
   const handleRowClick = (e: React.MouseEvent, layer: Layer) => {
     if (editingId && editingId !== layer.id) {
-      commitRename(0);
+      commitRename(0, false);
     }
 
     if (e.shiftKey) {
@@ -429,22 +514,21 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
     }
 
     if (e.ctrlKey || e.metaKey) {
-      const next = new Set(selectedSet);
-      if (next.has(layer.id) && next.size > 1) {
-        next.delete(layer.id);
-        const arr = Array.from(next);
-        const nextActive = layer.id === activeLayerId ? arr[arr.length - 1] : activeLayerId;
-        onSelectLayers(arr, nextActive);
-      } else {
-        next.add(layer.id);
-        onSelectLayers(Array.from(next), layer.id);
-      }
-      selectionAnchorRef.current = layer.id;
+      toggleLayerInSelection(layer.id);
       return;
     }
 
     selectionAnchorRef.current = layer.id;
     onSelectLayers([layer.id], layer.id);
+  };
+
+  const handleOpenContextMenu = (e: React.MouseEvent, layer: Layer) => {
+    e.preventDefault();
+    e.stopPropagation();
+    rowMenu.open({
+      payload: { layerId: layer.id },
+      anchor: { x: e.clientX, y: e.clientY },
+    });
   };
 
   const handleTreeSelectLayer = (
@@ -453,6 +537,10 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
   ) => {
     if (modifiers.shift) {
       selectRange(selectionAnchorRef.current || activeLayerId, id);
+      return;
+    }
+    if (modifiers.ctrlOrMeta) {
+      toggleLayerInSelection(id);
       return;
     }
     selectionAnchorRef.current = id;
@@ -486,7 +574,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
     setEditName(layer.name);
   };
 
-  const commitRename = (stepDelta: -1 | 0 | 1 = 0) => {
+  const commitRename = (stepDelta: -1 | 0 | 1 = 0, restoreFocus = true) => {
     const currentId = editingId;
     if (!currentId) return;
     const layer = layers.find((l) => l.id === currentId);
@@ -510,9 +598,11 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
 
     setEditingId(null);
     setEditName('');
-    requestAnimationFrame(() => {
-      rowRefs.current.get(currentId)?.focus();
-    });
+    if (restoreFocus) {
+      requestAnimationFrame(() => {
+        rowRefs.current.get(currentId)?.focus();
+      });
+    }
   };
 
   const cancelRename = () => {
@@ -533,6 +623,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
     field: 'visible' | 'locked'
   ) => {
     e.stopPropagation();
+    swipeCleanupRef.current?.();
     const targetValue = !layer[field];
     const visited = new Set<string>([layer.id]);
     swipeRef.current = { field, targetValue, visitedIds: visited };
@@ -552,11 +643,15 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
       }));
     };
 
-    const finishSwipe = () => {
+    const removeListeners = () => {
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', finishSwipe);
       window.removeEventListener('pointercancel', finishSwipe);
+      swipeCleanupRef.current = null;
+    };
 
+    const finishSwipe = () => {
+      removeListeners();
       const swipe = swipeRef.current;
       swipeRef.current = null;
       setSwipeOverrides(null);
@@ -581,6 +676,11 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
       applyBatchUpdate(ids, { [swipe.field]: swipe.targetValue }, actionLabel);
     };
 
+    swipeCleanupRef.current = () => {
+      removeListeners();
+      swipeRef.current = null;
+    };
+
     window.addEventListener('pointermove', handlePointerMove);
     window.addEventListener('pointerup', finishSwipe);
     window.addEventListener('pointercancel', finishSwipe);
@@ -598,7 +698,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
     onUpdateLayer(layer.id, { [field]: !layer[field] });
   };
 
-  // Drag & Drop with Alt+Drag duplicate + hover-dwell auto-expand on collapsed groups
+  // Drag & Drop with Alt+Drag duplicate, left-outdent out of groups, and hover-dwell auto-expand
   const clearDwellTimer = () => {
     if (dwellExpandTimerRef.current !== null) {
       window.clearTimeout(dwellExpandTimerRef.current);
@@ -608,7 +708,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
   };
 
   const handleDragStart = (e: React.DragEvent, layer: Layer) => {
-    const draggedIds: string[] = selectedSet.has(layer.id) ? Array.from(selectedSet) : [layer.id];
+    const draggedIds: string[] = selectedSet.has(layer.id) ? effectiveSelectedIds : [layer.id];
     e.dataTransfer.effectAllowed = 'copyMove';
     try {
       e.dataTransfer.setData('application/x-pixelforge-layers', JSON.stringify(draggedIds));
@@ -635,6 +735,11 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
     );
     if (isSelfOrDescendant) {
       clearDwellTimer();
+      if (current.targetId !== null || current.position !== null) {
+        const cleared: DragState = { ...current, targetId: null, position: null };
+        dragStateRef.current = cleared;
+        setDragState(cleared);
+      }
       return;
     }
 
@@ -645,21 +750,12 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
 
     const rect = e.currentTarget.getBoundingClientRect();
     const relY = (e.clientY - rect.top) / Math.max(1, rect.height);
-    const isGroup = targetLayer.type === 'group';
-
-    let position: DropPosition;
-    if (isGroup) {
-      if (relY < 0.25) position = 'before';
-      else if (relY > 0.75) position = 'after';
-      else position = 'inside';
-    } else if (relY < 0.5) {
-      position = 'before';
-    } else {
-      position = 'after';
-    }
+    const offsetX = e.clientX - rect.left;
+    const targetLevel = hierarchyMetaMap.get(targetLayer.id)?.level ?? 1;
+    const position = computeLayerDropPosition(targetLayer, relY, offsetX, targetLevel);
 
     // Hover-dwell auto-expand collapsed groups when dragging inside them
-    if (isGroup && targetLayer.collapsed && position === 'inside') {
+    if (targetLayer.type === 'group' && targetLayer.collapsed && position === 'inside') {
       if (dwellGroupIdRef.current !== targetLayer.id) {
         clearDwellTimer();
         dwellGroupIdRef.current = targetLayer.id;
@@ -755,16 +851,11 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
   );
   const canDeleteSelected =
     layers.length > 1 &&
-    (selectedSet.size < layers.length || nonGroupCount > 1);
+    (effectiveSelectedLayers.length < layers.length || nonGroupCount > 1);
 
   const soloTargetLayer = soloTargetId
     ? layers.find((l) => l.id === soloTargetId)
     : undefined;
-
-  const activePropertiesLayer = useMemo(() => {
-    if (!layerPropertiesState?.isOpen || !layerPropertiesState.layer) return null;
-    return layers.find((l) => l.id === layerPropertiesState.layer?.id) ?? layerPropertiesState.layer;
-  }, [layerPropertiesState, layers]);
 
   return (
     <div
@@ -786,6 +877,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
         <div className="flex items-center gap-1.5">
           <BlendModePicker
             value={headerBlendMode}
+            targetKey={selectionKey}
             mixed={isMixedBlend}
             disabled={!activeLayer}
             compact={isTouch}
@@ -795,6 +887,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
           />
           <ScrubbyOpacity
             value={headerOpacity}
+            targetKey={selectionKey}
             mixed={isMixedOpacity}
             disabled={!activeLayer}
             compact={isTouch}
@@ -804,20 +897,26 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
             className="flex-1 min-w-[82px] max-w-[116px]"
           />
 
-          <Popover>
-            <PopoverTrigger
-              render={
-                <IconButton
-                  variant="ghost"
-                  size={isTouch ? 'md' : 'xs'}
-                  aria-label="Layer panel view options"
-                  title="Thumbnail size & bounds"
-                  className={cn('text-muted-foreground hover:text-foreground', !isTouch && 'h-7 w-7')}
-                />
-              }
-            >
-              <Settings className="w-3.5 h-3.5" aria-hidden="true" />
-            </PopoverTrigger>
+          <Popover open={viewOptionsOpen} onOpenChange={setViewOptionsOpen}>
+            <Tooltip open={viewOptionsOpen ? false : undefined}>
+              <TooltipTrigger
+                render={
+                  <PopoverTrigger
+                    render={
+                      <IconButton
+                        variant="ghost"
+                        size={isTouch ? 'md' : 'xs'}
+                        aria-label="Layer panel view options"
+                        className={cn('text-muted-foreground hover:text-foreground', !isTouch && 'h-7 w-7')}
+                      />
+                    }
+                  />
+                }
+              >
+                <Settings className="w-3.5 h-3.5" aria-hidden="true" />
+              </TooltipTrigger>
+              <TooltipContent side="bottom">Thumbnail size & bounds</TooltipContent>
+            </Tooltip>
             <PopoverContent side="bottom" align="end" sideOffset={6} className="w-56 p-3 space-y-3">
               <div className="space-y-1.5">
                 <span className="text-[11px] font-medium text-muted-foreground block">
@@ -897,7 +996,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
                     disabled={effectiveSelectedLayers.length === 0}
                     onPressedChange={() =>
                       applyBatchUpdate(
-                        effectiveSelectedLayers.map((l) => l.id),
+                        effectiveSelectedIds,
                         { lockMovement: !allMoveLocked },
                         !allMoveLocked ? 'Lock Movement' : 'Unlock Movement'
                       )
@@ -922,7 +1021,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
                     disabled={effectiveSelectedLayers.length === 0}
                     onPressedChange={() =>
                       applyBatchUpdate(
-                        effectiveSelectedLayers.map((l) => l.id),
+                        effectiveSelectedIds,
                         { locked: !allLocked },
                         !allLocked ? 'Lock Layer' : 'Unlock Layer'
                       )
@@ -942,32 +1041,46 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
 
           <div className="flex items-center gap-1">
             {soloTargetLayer ? (
-              <Button
-                variant="secondary"
-                size="xs"
-                aria-label="Restore visibility from solo mode"
-                title={`Restores visibility saved before soloing "${soloTargetLayer.name}"`}
-                onClick={() => {
-                  if (onRestoreSolo) onRestoreSolo();
-                  else onSoloLayer(soloTargetLayer.id);
-                }}
-                className="h-5 px-1.5 text-[10px] border-amber-500/50 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25"
-              >
-                <Eye className="w-3 h-3" aria-hidden="true" />
-                <span>Unsolo</span>
-              </Button>
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      aria-label="Restore visibility from solo mode"
+                      onClick={() => {
+                        if (onRestoreSolo) onRestoreSolo();
+                        else onSoloLayer(soloTargetLayer.id);
+                      }}
+                      className="h-5 px-1.5 text-[10px] border-amber-500/50 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25"
+                    />
+                  }
+                >
+                  <Eye className="w-3 h-3" aria-hidden="true" />
+                  <span>Unsolo</span>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">
+                  Restore visibility saved before soloing &ldquo;{soloTargetLayer.name}&rdquo;
+                </TooltipContent>
+              </Tooltip>
             ) : hasHiddenLayer ? (
-              <Button
-                variant="ghost"
-                size="xs"
-                aria-label="Show all hidden layers"
-                title="Make every layer visible"
-                onClick={onShowAllLayers}
-                className="h-5 px-1.5 text-[10px] text-muted-foreground hover:text-foreground"
-              >
-                <Eye className="w-3 h-3" aria-hidden="true" />
-                <span>Show All</span>
-              </Button>
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      aria-label="Show all hidden layers"
+                      onClick={onShowAllLayers}
+                      className="h-5 px-1.5 text-[10px] text-muted-foreground hover:text-foreground"
+                    />
+                  }
+                >
+                  <Eye className="w-3 h-3" aria-hidden="true" />
+                  <span>Show All</span>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">Make every layer visible</TooltipContent>
+              </Tooltip>
             ) : null}
 
             {hasGroups && (
@@ -1028,13 +1141,19 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
           matchCount={directMatchCount}
           isTouch={isTouch}
           inputRef={filterInputRef}
+          onClose={() => {
+            setShowFilterBar(false);
+            requestAnimationFrame(() => {
+              rowRefs.current.get(activeLayerId)?.focus();
+            });
+          }}
         />
       )}
 
       {/* Multi-selection summary strip */}
-      {selectedSet.size > 1 && (
+      {effectiveSelectedLayers.length > 1 && (
         <div className="flex items-center justify-between px-2.5 py-1 bg-primary/10 border-b border-primary/25 text-[10px] text-primary shrink-0">
-          <span className="font-medium">{selectedSet.size} layers selected</span>
+          <span className="font-medium">{effectiveSelectedLayers.length} layers selected</span>
           <div className="flex items-center gap-1">
             <Button
               variant="ghost"
@@ -1110,9 +1229,6 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
               const override = swipeOverrides?.[layer.id];
               const displayVisible = override?.visible ?? layer.visible;
               const displayLocked = override?.locked ?? layer.locked;
-              const effectiveLayers = swipeOverrides
-                ? layers.map((l) => (swipeOverrides[l.id] ? { ...l, ...swipeOverrides[l.id] } : l))
-                : layers;
               const effectivelyVisible = isLayerVisible(layer, effectiveLayers, parentMap);
               const effectivelyLocked = isLayerEffectivelyLocked(layer, effectiveLayers, parentMap);
               const meta = hierarchyMetaMap.get(layer.id) ?? {
@@ -1138,7 +1254,6 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
                   meta={meta}
                   isActive={layer.id === activeLayerId}
                   isSelected={selectedSet.has(layer.id)}
-                  selectedLayerIds={Array.from(selectedSet)}
                   isSoloTarget={soloTargetId === layer.id}
                   isAncestorContext={ancestorContextIds.has(layer.id)}
                   displayVisible={displayVisible}
@@ -1155,12 +1270,10 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
                   isDragging={Boolean(dragState?.draggedIds.includes(layer.id))}
                   dropPosition={isRowDropTarget ? (dragState?.position as DropPosition) : null}
                   isCopyDrop={Boolean(dragState?.copy)}
-                  canDelete={canDeleteSelected}
-                  onRowRef={(id, el) => {
-                    if (el) rowRefs.current.set(id, el);
-                    else rowRefs.current.delete(id);
-                  }}
+                  tooltipController={rowTooltip}
+                  onRowRef={handleRowRef}
                   onRowClick={handleRowClick}
+                  onOpenContextMenu={handleOpenContextMenu}
                   onToggleGroupCollapse={handleToggleGroupCollapse}
                   onStartRename={startRename}
                   onEditNameChange={setEditName}
@@ -1171,23 +1284,6 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
                   onSoloLayer={onSoloLayer}
                   onSelectLayerPixels={onSelectLayerPixels}
                   onOpenProperties={onOpenLayerProperties}
-                  onBatchUpdate={applyBatchUpdate}
-                  onAddLayer={onAddLayer}
-                  onAddLayerToGroup={onAddLayerToGroup}
-                  onGroupSelected={onGroupSelectedLayers}
-                  onUngroupSelected={onUngroupSelectedLayers}
-                  onDuplicateLayer={onDuplicateLayer}
-                  onDuplicateSelected={onDuplicateSelectedLayers}
-                  onDeleteLayer={onDeleteLayer}
-                  onDeleteSelected={onDeleteSelectedLayers}
-                  onToggleAlphaLock={onToggleAlphaLock}
-                  onMergeDown={onMergeDown}
-                  onMergeSelected={onMergeSelected}
-                  onMergeVisible={onMergeVisible}
-                  onStampVisible={onStampVisible}
-                  onFlattenImage={onFlattenImage}
-                  onClearLayer={onClearLayer}
-                  onMoveLayerInStack={onMoveLayerInStack}
                   onDragStart={handleDragStart}
                   onDragOver={handleDragOver}
                   onDragLeave={handleDragLeave}
@@ -1203,6 +1299,7 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
         <div
           onDragOver={(e) => {
             if (isFileDragEvent(e) || !dragStateRef.current) return;
+            clearDwellTimer();
             e.preventDefault();
             const copy = e.altKey;
             e.dataTransfer.dropEffect = copy ? 'copy' : 'move';
@@ -1328,26 +1425,32 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
           </Tooltip>
 
           <Menu>
-            <MenuTrigger
-              render={
-                <IconButton
-                  variant="ghost"
-                  size={isTouch ? 'md' : 'xs'}
-                  aria-label="Layer merge and group options"
-                  title="Merge & Flatten operations"
-                  className={cn(!isTouch && 'h-6 w-6')}
-                />
-              }
-            >
-              <LayersIcon className="w-3.5 h-3.5" aria-hidden="true" />
-            </MenuTrigger>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <MenuTrigger
+                    render={
+                      <IconButton
+                        variant="ghost"
+                        size={isTouch ? 'md' : 'xs'}
+                        aria-label="Layer merge and group options"
+                        className={cn(!isTouch && 'h-6 w-6')}
+                      />
+                    }
+                  />
+                }
+              >
+                <LayersIcon className="w-3.5 h-3.5" aria-hidden="true" />
+              </TooltipTrigger>
+              <TooltipContent side="top">Merge & Flatten operations</TooltipContent>
+            </Tooltip>
             <MenuContent side="top" align="start" className="w-56">
               <MenuItem onSelect={() => onMergeDown()}>
                 {activeLayer?.type === 'group' ? 'Merge Group' : 'Merge Down'}
                 <MenuShortcut>Ctrl+M</MenuShortcut>
               </MenuItem>
               <MenuItem
-                disabled={selectedSet.size < 2 && activeLayer?.type !== 'group'}
+                disabled={effectiveSelectedLayers.length < 2 && activeLayer?.type !== 'group'}
                 onSelect={onMergeSelected}
               >
                 Merge Selected
@@ -1400,11 +1503,343 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
         </Tooltip>
       </Toolbar>
 
+      {/* Shared tooltip instance for all layer row inline controls */}
+      <Tooltip controller={rowTooltip}>
+        <TooltipContent side="top">
+          {(state: { payload?: unknown }) =>
+            typeof state.payload === 'string' ? state.payload : null
+          }
+        </TooltipContent>
+      </Tooltip>
+
+      {/* Shared context menu instance for all layer rows */}
+      <Menu controller={rowMenu}>
+        <MenuContent<LayerMenuPayload> align="start" className="w-56">
+          {(menuState) => {
+            const ctxLayerId = menuState.payload?.layerId;
+            const layer = ctxLayerId ? layers.find((l) => l.id === ctxLayerId) : undefined;
+            if (!layer) return null;
+
+            const isGroup = layer.type === 'group';
+            const isSoloTarget = soloTargetId === layer.id;
+            const targetLayers =
+              selectedSet.has(layer.id) && effectiveSelectedLayers.length > 1
+                ? effectiveSelectedLayers
+                : [layer];
+            const batchTargetIds = targetLayers.map((l) => l.id);
+            const batchCount = batchTargetIds.length;
+            const batchSuffix = batchCount > 1 ? ` (${batchCount})` : '';
+
+            const allTargetsLocked = targetLayers.every((l) => l.locked);
+            const allTargetsMoveLocked = targetLayers.every((l) => l.lockMovement);
+            const allTargetsVisible = targetLayers.every((l) => l.visible);
+            const pixelTargets = targetLayers.filter((l) => l.type !== 'group');
+            const hasPixelTarget = pixelTargets.length > 0;
+            const allPixelTargetsAlphaLocked =
+              hasPixelTarget && pixelTargets.every((l) => l.lockAlpha);
+
+            return (
+              <>
+                <MenuItem onSelect={() => startRename(layer)}>
+                  <MenuItemIcon>
+                    <Edit2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  </MenuItemIcon>
+                  <span>Rename Layer</span>
+                  <MenuShortcut>F2</MenuShortcut>
+                </MenuItem>
+
+                {onOpenLayerProperties && (
+                  <MenuItem onSelect={() => onOpenLayerProperties(layer)}>
+                    <MenuItemIcon>
+                      <Settings className="w-3.5 h-3.5" aria-hidden="true" />
+                    </MenuItemIcon>
+                    <span>Layer Properties…</span>
+                    <MenuShortcut>Alt+Enter</MenuShortcut>
+                  </MenuItem>
+                )}
+
+                <MenuSeparator />
+
+                <MenuItem
+                  onSelect={() => {
+                    if (batchCount > 1) onDuplicateSelectedLayers();
+                    else onDuplicateLayer(layer.id);
+                  }}
+                >
+                  <MenuItemIcon>
+                    <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                  </MenuItemIcon>
+                  <span>Duplicate{batchSuffix}</span>
+                  <MenuShortcut>Ctrl+J</MenuShortcut>
+                </MenuItem>
+
+                {isGroup ? (
+                  <MenuItem onSelect={() => onAddLayerToGroup(layer.id)}>
+                    <MenuItemIcon>
+                      <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                    </MenuItemIcon>
+                    <span>New Layer Inside Group</span>
+                  </MenuItem>
+                ) : (
+                  <MenuItem onSelect={onAddLayer}>
+                    <MenuItemIcon>
+                      <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                    </MenuItemIcon>
+                    <span>New Layer Above</span>
+                    <MenuShortcut>Shift+N</MenuShortcut>
+                  </MenuItem>
+                )}
+
+                <MenuItem onSelect={onGroupSelectedLayers}>
+                  <MenuItemIcon>
+                    <FolderPlus className="w-3.5 h-3.5" aria-hidden="true" />
+                  </MenuItemIcon>
+                  <span>Group Selected{batchSuffix}</span>
+                  <MenuShortcut>Ctrl+G</MenuShortcut>
+                </MenuItem>
+
+                {isGroup && (
+                  <MenuItem onSelect={onUngroupSelectedLayers}>
+                    <MenuItemIcon>
+                      <FolderOutput className="w-3.5 h-3.5" aria-hidden="true" />
+                    </MenuItemIcon>
+                    <span>Ungroup</span>
+                    <MenuShortcut>Ctrl+Shift+G</MenuShortcut>
+                  </MenuItem>
+                )}
+
+                <MenuSeparator />
+
+                <MenuItem onSelect={() => onSoloLayer(layer.id)}>
+                  <MenuItemIcon>
+                    <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                  </MenuItemIcon>
+                  <span>{isSoloTarget ? 'Restore Visibility (Unsolo)' : 'Solo Layer'}</span>
+                  <MenuShortcut>Alt+Click</MenuShortcut>
+                </MenuItem>
+
+                <MenuItem
+                  onSelect={() =>
+                    applyBatchUpdate(
+                      batchTargetIds,
+                      { visible: !allTargetsVisible },
+                      allTargetsVisible
+                        ? `Hide${batchSuffix || ' Layer'}`
+                        : `Show${batchSuffix || ' Layer'}`
+                    )
+                  }
+                >
+                  <MenuItemIcon>
+                    {allTargetsVisible ? (
+                      <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+                    ) : (
+                      <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                  </MenuItemIcon>
+                  <span>{allTargetsVisible ? `Hide${batchSuffix}` : `Show${batchSuffix}`}</span>
+                </MenuItem>
+
+                {onSelectLayerPixels && (
+                  <MenuItem onSelect={() => onSelectLayerPixels(layer.id, 'replace')}>
+                    <MenuItemIcon>
+                      <BoxSelect className="w-3.5 h-3.5" aria-hidden="true" />
+                    </MenuItemIcon>
+                    <span>{isGroup ? 'Select Group Pixels' : 'Select Layer Pixels'}</span>
+                    <MenuShortcut>Ctrl+Click</MenuShortcut>
+                  </MenuItem>
+                )}
+
+                <MenuSeparator />
+
+                {hasPixelTarget && (
+                  <MenuItem onSelect={() => onToggleAlphaLock(batchTargetIds)}>
+                    <MenuItemIcon>
+                      <AlphaLockIcon size={14} />
+                    </MenuItemIcon>
+                    <span>
+                      {allPixelTargetsAlphaLocked
+                        ? `Unlock Alpha${batchSuffix}`
+                        : `Lock Transparent Pixels${batchSuffix}`}
+                    </span>
+                    <MenuShortcut>/</MenuShortcut>
+                  </MenuItem>
+                )}
+
+                <MenuItem
+                  onSelect={() =>
+                    applyBatchUpdate(
+                      batchTargetIds,
+                      { lockMovement: !allTargetsMoveLocked },
+                      !allTargetsMoveLocked
+                        ? `Lock Movement${batchSuffix}`
+                        : `Unlock Movement${batchSuffix}`
+                    )
+                  }
+                >
+                  <MenuItemIcon>
+                    <Move className="w-3.5 h-3.5" aria-hidden="true" />
+                  </MenuItemIcon>
+                  <span>
+                    {allTargetsMoveLocked
+                      ? `Unlock Movement${batchSuffix}`
+                      : `Lock Movement${batchSuffix}`}
+                  </span>
+                </MenuItem>
+
+                <MenuItem
+                  onSelect={() =>
+                    applyBatchUpdate(
+                      batchTargetIds,
+                      { locked: !allTargetsLocked },
+                      !allTargetsLocked
+                        ? `Lock Layer${batchSuffix}`
+                        : `Unlock Layer${batchSuffix}`
+                    )
+                  }
+                >
+                  <MenuItemIcon>
+                    {allTargetsLocked ? (
+                      <Unlock className="w-3.5 h-3.5" aria-hidden="true" />
+                    ) : (
+                      <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                  </MenuItemIcon>
+                  <span>{allTargetsLocked ? `Unlock${batchSuffix}` : `Lock${batchSuffix}`}</span>
+                </MenuItem>
+
+                <MenuSub>
+                  <MenuSubTrigger>
+                    <Tag className="w-3.5 h-3.5 text-muted-foreground" aria-hidden="true" />
+                    <span>Color Tag{batchSuffix}</span>
+                  </MenuSubTrigger>
+                  <MenuSubContent className="w-40">
+                    <MenuItem
+                      onSelect={() =>
+                        applyBatchUpdate(
+                          batchTargetIds,
+                          { colorTag: undefined },
+                          `Clear Color Tag${batchSuffix}`
+                        )
+                      }
+                    >
+                      <span className="w-3 h-3 rounded-full border border-border inline-block shrink-0" />
+                      <span>None</span>
+                      {!layer.colorTag && (
+                        <Check className="w-3 h-3 ml-auto text-primary" aria-hidden="true" />
+                      )}
+                    </MenuItem>
+                    <MenuSeparator />
+                    {ENTITY_COLOR_TAGS.map((tag) => {
+                      const activeTag = layer.colorTag === tag.id || layer.colorTag === tag.hex;
+                      return (
+                        <MenuItem
+                          key={tag.id}
+                          onSelect={() =>
+                            applyBatchUpdate(
+                              batchTargetIds,
+                              { colorTag: tag.id },
+                              `Tag ${tag.label}${batchSuffix}`
+                            )
+                          }
+                        >
+                          <span
+                            className="w-3 h-3 rounded-full inline-block shrink-0"
+                            style={{ backgroundColor: tag.hex }}
+                          />
+                          <span>{tag.label}</span>
+                          {activeTag && (
+                            <Check className="w-3 h-3 ml-auto text-primary" aria-hidden="true" />
+                          )}
+                        </MenuItem>
+                      );
+                    })}
+                  </MenuSubContent>
+                </MenuSub>
+
+                <MenuSeparator />
+
+                <MenuSub>
+                  <MenuSubTrigger>
+                    <LayersIcon className="w-3.5 h-3.5 text-muted-foreground" aria-hidden="true" />
+                    <span>Merge & Stack</span>
+                  </MenuSubTrigger>
+                  <MenuSubContent className="w-52">
+                    <MenuItem onSelect={() => onMergeDown(layer.id)}>
+                      <span>{isGroup ? 'Merge Group' : 'Merge Down'}</span>
+                      <MenuShortcut>Ctrl+M</MenuShortcut>
+                    </MenuItem>
+                    <MenuItem
+                      disabled={effectiveSelectedLayers.length < 2 && !isGroup}
+                      onSelect={onMergeSelected}
+                    >
+                      <span>Merge Selected</span>
+                      <MenuShortcut>Ctrl+Shift+M</MenuShortcut>
+                    </MenuItem>
+                    <MenuItem onSelect={onMergeVisible}>
+                      <span>Merge Visible</span>
+                      <MenuShortcut>Ctrl+Shift+E</MenuShortcut>
+                    </MenuItem>
+                    <MenuItem onSelect={onStampVisible}>
+                      <span>Stamp Visible</span>
+                      <MenuShortcut>Ctrl+Alt+Shift+E</MenuShortcut>
+                    </MenuItem>
+                    <MenuItem onSelect={onFlattenImage}>
+                      <span>Flatten Image</span>
+                    </MenuItem>
+                    <MenuSeparator />
+                    <MenuItem onSelect={() => onMoveLayerInStack('top')}>
+                      <MenuItemIcon>
+                        <ArrowUp className="w-3.5 h-3.5" aria-hidden="true" />
+                      </MenuItemIcon>
+                      <span>Bring to Top</span>
+                      <MenuShortcut>Ctrl+Shift+]</MenuShortcut>
+                    </MenuItem>
+                    <MenuItem onSelect={() => onMoveLayerInStack('bottom')}>
+                      <MenuItemIcon>
+                        <ArrowDown className="w-3.5 h-3.5" aria-hidden="true" />
+                      </MenuItemIcon>
+                      <span>Send to Bottom</span>
+                      <MenuShortcut>Ctrl+Shift+[</MenuShortcut>
+                    </MenuItem>
+                  </MenuSubContent>
+                </MenuSub>
+
+                {hasPixelTarget && (
+                  <MenuItem onSelect={() => onClearLayer(batchCount === 1 ? layer.id : undefined)}>
+                    <MenuItemIcon>
+                      <Eraser className="w-3.5 h-3.5" aria-hidden="true" />
+                    </MenuItemIcon>
+                    <span>Clear Pixels{batchSuffix}</span>
+                  </MenuItem>
+                )}
+
+                <MenuSeparator />
+
+                <MenuItem
+                  destructive
+                  disabled={!canDeleteSelected}
+                  onSelect={() => {
+                    if (batchCount > 1) onDeleteSelectedLayers();
+                    else onDeleteLayer(layer.id);
+                  }}
+                >
+                  <MenuItemIcon>
+                    <Trash2 className="w-3.5 h-3.5 text-destructive" aria-hidden="true" />
+                  </MenuItemIcon>
+                  <span>Delete{batchSuffix}</span>
+                  <MenuShortcut>Del</MenuShortcut>
+                </MenuItem>
+              </>
+            );
+          }}
+        </MenuContent>
+      </Menu>
+
       {/* Embedded Layer Properties Popover */}
       {activePropertiesLayer && onCloseLayerProperties && (
         <Popover
           open={Boolean(layerPropertiesState?.isOpen && activePropertiesLayer)}
-          anchor={rowRefs.current.get(activePropertiesLayer.id) ?? panelRef.current}
+          anchor={propertiesAnchorEl}
           onOpenChange={(open) => {
             if (!open) onCloseLayerProperties();
           }}

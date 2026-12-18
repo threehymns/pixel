@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowLeftRight, ChevronDown } from '../Icons';
 import { cn } from '../../lib/utils';
 import { Button, IconButton } from '../ui/button';
@@ -11,15 +11,17 @@ import {
 } from '../ui/number-input';
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
 import { CustomSlider } from '../ui/slider';
+import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip';
 
 export interface ScrubbyOpacityProps {
   value: number;
+  targetKey?: string;
   mixed?: boolean;
   disabled?: boolean;
   compact?: boolean;
   ariaLabel?: string;
-  onLiveChange: (val: number) => void;
-  onCommit: (val: number) => void;
+  onLiveChange: (val: number, targetKey?: string) => void;
+  onCommit: (val: number, targetKey?: string) => void;
   onCancel?: () => void;
   className?: string;
 }
@@ -30,6 +32,7 @@ const clampOpacity = (v: number): number => Math.max(0, Math.min(100, Math.round
 
 export const ScrubbyOpacity: React.FC<ScrubbyOpacityProps> = ({
   value,
+  targetKey,
   mixed = false,
   disabled = false,
   compact = false,
@@ -45,10 +48,37 @@ export const ScrubbyOpacity: React.FC<ScrubbyOpacityProps> = ({
 
   const preScrubValueRef = useRef<number>(clampOpacity(value));
   const cancelledScrubRef = useRef(false);
+  const cancelResetTimerRef = useRef<number | null>(null);
   const wheelTimerRef = useRef<number | null>(null);
   const wheelPendingRef = useRef<number | null>(null);
+  const wheelPendingTargetKeyRef = useRef<string | undefined>(undefined);
   const onCommitRef = useRef(onCommit);
-  onCommitRef.current = onCommit;
+  const onLiveChangeRef = useRef(onLiveChange);
+  const onCancelRef = useRef(onCancel);
+
+  useLayoutEffect(() => {
+    onCommitRef.current = onCommit;
+    onLiveChangeRef.current = onLiveChange;
+    onCancelRef.current = onCancel;
+  });
+
+  // Flush pending debounced wheel commit to its original layer target before selection changes.
+  useEffect(() => {
+    if (wheelPendingRef.current !== null && wheelPendingTargetKeyRef.current !== targetKey) {
+      if (wheelTimerRef.current !== null) {
+        window.clearTimeout(wheelTimerRef.current);
+        wheelTimerRef.current = null;
+      }
+      const pending = wheelPendingRef.current;
+      const prevKey = wheelPendingTargetKeyRef.current;
+      wheelPendingRef.current = null;
+      wheelPendingTargetKeyRef.current = undefined;
+      onCommitRef.current(pending, prevKey);
+    }
+    cancelledScrubRef.current = false;
+    setIsScrubbing(false);
+    setDraft(mixed ? null : clampOpacity(value));
+  }, [targetKey, mixed, value]);
 
   useEffect(() => {
     if (!isScrubbing && wheelPendingRef.current === null) {
@@ -58,19 +88,25 @@ export const ScrubbyOpacity: React.FC<ScrubbyOpacityProps> = ({
 
   useEffect(() => {
     return () => {
+      if (cancelResetTimerRef.current !== null) {
+        window.clearTimeout(cancelResetTimerRef.current);
+        cancelResetTimerRef.current = null;
+      }
       if (wheelTimerRef.current !== null) {
         window.clearTimeout(wheelTimerRef.current);
         wheelTimerRef.current = null;
       }
       if (wheelPendingRef.current !== null) {
         const pending = wheelPendingRef.current;
+        const prevKey = wheelPendingTargetKeyRef.current;
         wheelPendingRef.current = null;
-        onCommitRef.current(pending);
+        wheelPendingTargetKeyRef.current = undefined;
+        onCommitRef.current(pending, prevKey);
       }
     };
   }, []);
 
-  // Allow Escape mid-scrub to restore the pre-scrub opacity without committing an undo step.
+  // Allow Escape mid-scrub to restore pre-scrub opacity without committing an undo step.
   useEffect(() => {
     if (!isScrubbing) return;
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -81,11 +117,28 @@ export const ScrubbyOpacity: React.FC<ScrubbyOpacityProps> = ({
       const revertVal = preScrubValueRef.current;
       setDraft(mixed ? null : revertVal);
       setIsScrubbing(false);
-      onLiveChange(revertVal);
-      onCancel?.();
+      onLiveChangeRef.current(revertVal, targetKey);
+      onCancelRef.current?.();
+      if (cancelResetTimerRef.current !== null) {
+        window.clearTimeout(cancelResetTimerRef.current);
+      }
+      // Reset after any synchronous commit triggered by releasing the cancelled scrub pointer.
+      cancelResetTimerRef.current = window.setTimeout(() => {
+        cancelResetTimerRef.current = null;
+        cancelledScrubRef.current = false;
+      }, 0);
     };
     const handlePointerUp = () => {
       setIsScrubbing(false);
+      if (cancelledScrubRef.current) {
+        if (cancelResetTimerRef.current !== null) {
+          window.clearTimeout(cancelResetTimerRef.current);
+        }
+        cancelResetTimerRef.current = window.setTimeout(() => {
+          cancelResetTimerRef.current = null;
+          cancelledScrubRef.current = false;
+        }, 0);
+      }
     };
     window.addEventListener('keydown', handleKeyDown, true);
     window.addEventListener('pointerup', handlePointerUp, true);
@@ -95,7 +148,7 @@ export const ScrubbyOpacity: React.FC<ScrubbyOpacityProps> = ({
       window.removeEventListener('pointerup', handlePointerUp, true);
       window.removeEventListener('pointercancel', handlePointerUp, true);
     };
-  }, [isScrubbing, mixed, onCancel, onLiveChange]);
+  }, [isScrubbing, mixed, targetKey]);
 
   const clearPendingWheel = () => {
     if (wheelTimerRef.current !== null) {
@@ -103,6 +156,7 @@ export const ScrubbyOpacity: React.FC<ScrubbyOpacityProps> = ({
       wheelTimerRef.current = null;
     }
     wheelPendingRef.current = null;
+    wheelPendingTargetKeyRef.current = undefined;
   };
 
   const displayPercent = draft ?? clampOpacity(value);
@@ -119,34 +173,41 @@ export const ScrubbyOpacity: React.FC<ScrubbyOpacityProps> = ({
         disabled={disabled}
         wheel
         onValueChange={(next, details) => {
-          if (cancelledScrubRef.current) return;
+          if (cancelledScrubRef.current) {
+            if (details.reason === 'scrub') return;
+            cancelledScrubRef.current = false;
+          }
           setDraft(next);
           if (next === null || Number.isNaN(next)) return;
           const clamped = clampOpacity(next);
-          onLiveChange(clamped);
+          onLiveChange(clamped, targetKey);
 
           if (details.reason === 'wheel') {
             wheelPendingRef.current = clamped;
+            wheelPendingTargetKeyRef.current = targetKey;
             if (wheelTimerRef.current !== null) {
               window.clearTimeout(wheelTimerRef.current);
             }
             wheelTimerRef.current = window.setTimeout(() => {
               wheelTimerRef.current = null;
               const pending = wheelPendingRef.current;
+              const keyToCommit = wheelPendingTargetKeyRef.current;
               wheelPendingRef.current = null;
+              wheelPendingTargetKeyRef.current = undefined;
               if (pending !== null) {
-                onCommit(pending);
+                onCommitRef.current(pending, keyToCommit);
               }
             }, 300);
           }
         }}
         onValueCommit={(next, details) => {
+          if (details.reason === 'wheel') return;
           clearPendingWheel();
-          if (cancelledScrubRef.current) {
+          if (cancelledScrubRef.current && details.reason === 'scrub') {
             cancelledScrubRef.current = false;
             return;
           }
-          if (details.reason === 'wheel') return;
+          cancelledScrubRef.current = false;
           if (next === null || Number.isNaN(next)) {
             const fallback = clampOpacity(value);
             setDraft(mixed ? null : fallback);
@@ -155,7 +216,7 @@ export const ScrubbyOpacity: React.FC<ScrubbyOpacityProps> = ({
           }
           const clamped = clampOpacity(next);
           setDraft(clamped);
-          onCommit(clamped);
+          onCommit(clamped, targetKey);
         }}
         className="w-full min-w-0"
       >
@@ -174,25 +235,37 @@ export const ScrubbyOpacity: React.FC<ScrubbyOpacityProps> = ({
             />
           )}
 
-          <NumberInputScrubArea
-            pixelsPerStep={2}
-            onPointerDown={() => {
-              if (disabled) return;
-              cancelledScrubRef.current = false;
-              preScrubValueRef.current = clampOpacity(value);
-              if (draft === null) {
-                setDraft(preScrubValueRef.current);
+          <Tooltip open={isScrubbing ? false : undefined}>
+            <TooltipTrigger
+              render={
+                <NumberInputScrubArea
+                  pixelsPerStep={2}
+                  onPointerDown={() => {
+                    if (disabled) return;
+                    if (cancelResetTimerRef.current !== null) {
+                      window.clearTimeout(cancelResetTimerRef.current);
+                      cancelResetTimerRef.current = null;
+                    }
+                    cancelledScrubRef.current = false;
+                    preScrubValueRef.current = clampOpacity(value);
+                    if (draft === null) {
+                      setDraft(preScrubValueRef.current);
+                    }
+                    setIsScrubbing(true);
+                  }}
+                  className="relative z-10 flex shrink-0 items-center pl-2 pr-1 text-[10px] font-medium text-muted-foreground select-none cursor-ew-resize hover:text-foreground"
+                />
               }
-              setIsScrubbing(true);
-            }}
-            title="Drag horizontally to scrub opacity (Shift: 10% · Esc: cancel)"
-            className="relative z-10 flex shrink-0 items-center pl-2 pr-1 text-[10px] font-medium text-muted-foreground select-none cursor-ew-resize hover:text-foreground"
-          >
-            <span>Op</span>
-            <NumberInputScrubAreaCursor className="pointer-events-none fixed z-[100] -ml-2 -mt-2 flex h-4 w-4 items-center justify-center rounded-full bg-popover text-foreground shadow-md ring-1 ring-border">
-              <ArrowLeftRight className="h-3 w-3" aria-hidden="true" />
-            </NumberInputScrubAreaCursor>
-          </NumberInputScrubArea>
+            >
+              <span>Op</span>
+              <NumberInputScrubAreaCursor className="pointer-events-none fixed z-[100] -ml-2 -mt-2 flex h-4 w-4 items-center justify-center rounded-full bg-popover text-foreground shadow-md ring-1 ring-border">
+                <ArrowLeftRight className="h-3 w-3" aria-hidden="true" />
+              </NumberInputScrubAreaCursor>
+            </TooltipTrigger>
+            <TooltipContent side="bottom">
+              Drag horizontally to scrub opacity (Shift: 10% · Esc: cancel)
+            </TooltipContent>
+          </Tooltip>
 
           <NumberInputControl
             aria-label={ariaLabel}
@@ -220,23 +293,29 @@ export const ScrubbyOpacity: React.FC<ScrubbyOpacityProps> = ({
               setPopoverOpen(nextOpen);
             }}
           >
-            <PopoverTrigger
-              render={
-                <IconButton
-                  variant="ghost"
-                  size="xs"
-                  disabled={disabled}
-                  aria-label="Open opacity slider"
-                  title="Opacity slider & presets"
-                  className={cn(
-                    'relative z-10 h-full w-5 rounded-none border-l border-border/60 text-muted-foreground hover:text-foreground',
-                    compact && 'w-7'
-                  )}
-                />
-              }
-            >
-              <ChevronDown className="h-3 w-3" aria-hidden="true" />
-            </PopoverTrigger>
+            <Tooltip open={popoverOpen ? false : undefined}>
+              <TooltipTrigger
+                render={
+                  <PopoverTrigger
+                    render={
+                      <IconButton
+                        variant="ghost"
+                        size="xs"
+                        disabled={disabled}
+                        aria-label="Open opacity slider"
+                        className={cn(
+                          'relative z-10 h-full w-5 rounded-none border-l border-border/60 text-muted-foreground hover:text-foreground',
+                          compact && 'w-7'
+                        )}
+                      />
+                    }
+                  />
+                }
+              >
+                <ChevronDown className="h-3 w-3" aria-hidden="true" />
+              </TooltipTrigger>
+              <TooltipContent side="bottom">Opacity slider & presets</TooltipContent>
+            </Tooltip>
             <PopoverContent
               side="bottom"
               align="end"
@@ -259,12 +338,12 @@ export const ScrubbyOpacity: React.FC<ScrubbyOpacityProps> = ({
                 onValueChange={(v) => {
                   const clamped = clampOpacity(v);
                   setDraft(clamped);
-                  onLiveChange(clamped);
+                  onLiveChange(clamped, targetKey);
                 }}
                 onValueCommit={(v) => {
                   const clamped = clampOpacity(v);
                   setDraft(clamped);
-                  onCommit(clamped);
+                  onCommit(clamped, targetKey);
                 }}
               />
               <div className="grid grid-cols-5 gap-1 pt-0.5">
@@ -278,8 +357,8 @@ export const ScrubbyOpacity: React.FC<ScrubbyOpacityProps> = ({
                       aria-label={`Set opacity to ${preset}%`}
                       onClick={() => {
                         setDraft(preset);
-                        onLiveChange(preset);
-                        onCommit(preset);
+                        onLiveChange(preset, targetKey);
+                        onCommit(preset, targetKey);
                       }}
                       className="h-6 px-0 font-mono text-[10px] tabular-nums"
                     >

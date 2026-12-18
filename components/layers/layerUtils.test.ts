@@ -4,6 +4,7 @@ import type { Layer } from "../../types";
 import {
   computeAdjacentLayerSelection,
   computeLayerContentBounds,
+  computeLayerDropPosition,
   computeQuickOpacity,
   computeStackMoveTarget,
   computeTreeHierarchyMeta,
@@ -259,5 +260,33 @@ describe("quick opacity, blend cycling, group subtree & hierarchy meta", () => {
     assert.deepEqual(meta.get("root"), { level: 1, posInSet: 1, setSize: 1, parentId: undefined });
     assert.deepEqual(meta.get("sub"), { level: 2, posInSet: 1, setSize: 1, parentId: "root" });
     assert.deepEqual(meta.get("leaf"), { level: 3, posInSet: 1, setSize: 1, parentId: "sub" });
+  });
+});
+
+describe("computeLayerDropPosition", () => {
+  const pixelLayer = makeLayer({ id: "p1", name: "Pixel" });
+  const groupLayer = makeLayer({ id: "g1", name: "Group", type: "group" });
+
+  it("maps top/bottom halves of root pixel rows to before/after", () => {
+    assert.equal(computeLayerDropPosition(pixelLayer, 0.2, 4, 1), "before");
+    assert.equal(computeLayerDropPosition(pixelLayer, 0.8, 4, 1), "after");
+  });
+
+  it("maps group row vertical zones to before/inside/after", () => {
+    assert.equal(computeLayerDropPosition(groupLayer, 0.15, 60, 1), "before");
+    assert.equal(computeLayerDropPosition(groupLayer, 0.5, 60, 1), "inside");
+    assert.equal(computeLayerDropPosition(groupLayer, 0.9, 60, 1), "after");
+  });
+
+  it("returns outside when dragging left into the indent zone on the bottom of a nested layer or group", () => {
+    // level 2 => depth 1 => indentEdgePx = 8 + 14 = 22
+    assert.equal(computeLayerDropPosition(pixelLayer, 0.8, 12, 2), "outside");
+    assert.equal(computeLayerDropPosition(pixelLayer, 0.8, 30, 2), "after");
+    assert.equal(computeLayerDropPosition(pixelLayer, 0.2, 12, 2), "before");
+
+    // nested group at level 3 => depth 2 => indentEdgePx = 8 + 28 = 36
+    assert.equal(computeLayerDropPosition(groupLayer, 0.85, 20, 3), "outside");
+    assert.equal(computeLayerDropPosition(groupLayer, 0.85, 50, 3), "after");
+    assert.equal(computeLayerDropPosition(groupLayer, 0.5, 20, 3), "inside");
   });
 });
