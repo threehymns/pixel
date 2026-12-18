@@ -1,8 +1,13 @@
 import { useCallback, useLayoutEffect, useMemo, useRef } from 'react';
 import { Command, ProjectState, ToolType, ColorMode, FrameTag, Layer } from '../types';
-import { MIN_BRUSH_SIZE, MAX_BRUSH_SIZE, MIN_ZOOM, MAX_ZOOM } from '../constants';
+import {
+  MIN_BRUSH_SIZE,
+  MAX_BRUSH_SIZE,
+  MIN_ZOOM,
+  MAX_ZOOM,
+  TIMELINE_PLAYBACK_TOGGLE_EVENT,
+} from '../constants';
 import { SelectionMask } from '../utils';
-import { TIMELINE_PLAYBACK_TOGGLE_EVENT } from '../components/Timeline';
 import { BUILT_IN_PRESETS } from '../components/workspace/workspacePresets';
 import { UiVisibilityMode } from '../components/workspace/workspaceTypes';
 import {

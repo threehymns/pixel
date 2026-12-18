@@ -11,14 +11,21 @@ import { Command, Position, ProjectState, SelectionMask, ToolType } from '../typ
 import { MAX_BRUSH_SIZE, SELECTION_TOOLS } from '../constants';
 import { CropSessionController } from '../hooks/useCropSession';
 import { CROP_ASPECT_PRESETS } from '../utils/crop';
-import { Canvas } from './Canvas';
-import { Palette } from './Palette';
-import { LayersPanel } from './LayersPanel';
-import { Timeline } from './Timeline';
-import { HistoryPanel } from './HistoryPanel';
-import { Preview } from './Preview';
-import { ColorPicker } from './ColorPicker';
 import { Home } from './Home';
+import {
+  LazyChunkBoundary,
+  PanelLoadingFallback,
+  lazyWithRetry,
+  scheduleIdlePrefetch,
+} from '../utils/lazyLoad';
+
+const Canvas = lazyWithRetry(() => import('./Canvas'), 'Canvas');
+const Palette = lazyWithRetry(() => import('./Palette'), 'Palette');
+const LayersPanel = lazyWithRetry(() => import('./LayersPanel'), 'LayersPanel');
+const Timeline = lazyWithRetry(() => import('./Timeline'), 'Timeline');
+const HistoryPanel = lazyWithRetry(() => import('./HistoryPanel'), 'HistoryPanel');
+const Preview = lazyWithRetry(() => import('./Preview'), 'Preview');
+const ColorPicker = lazyWithRetry(() => import('./ColorPicker'), 'ColorPicker');
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover';
 import {
   Drawer,
@@ -559,61 +566,66 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
 
       {/* Unobstructed Central Canvas Stage */}
       <div className="relative z-10 flex min-h-0 flex-1 flex-col overflow-hidden bg-canvas">
-        <Canvas
-          projectId={state.id}
-          frames={state.frames}
-          activeFrameIndex={state.activeFrameIndex}
-          layers={state.layers}
-          activeLayerId={state.activeLayerId}
-          selectedLayerIds={state.selectedLayerIds}
-          palette={state.palette}
-          colorMode={state.colorMode}
-          width={state.width}
-          height={state.height}
-          zoom={state.zoom}
-          tool={state.tool}
-          brushSize={state.brushSize}
-          brushShape={state.brushShape}
-          showGrid={state.showGrid}
-          onionSkin={state.onionSkin}
-          tiled={state.tiled}
-          symmetryX={state.symmetry.x}
-          symmetryY={state.symmetry.y}
-          selection={state.selection}
-          selectionMode={state.selectionMode}
-          fillContiguous={state.fillContiguous}
-          wandTolerance={state.wandTolerance ?? 0}
-          wandSampleAllLayers={state.wandSampleAllLayers ?? false}
-          rotationAlgorithm={state.rotationAlgorithm}
-          referenceImage={state.referenceImage}
-          onDrawStart={handleCanvasDrawStart}
-          onDraw={canvasTools.handleDraw}
-          onDrawEnd={handleCanvasDrawEnd}
-          onDrawCancel={handleCanvasDrawCancel}
-          onSelectionUpdate={handleCanvasSelectionUpdate}
-          onMovePixels={canvasTools.handleMovePixels}
-          onRotatePixels={canvasTools.handleRotatePixels}
-          onScalePixels={onScalePixels}
-          onZoom={handleCanvasZoom}
-          onMousePosUpdate={setMousePos}
-          fitTrigger={fitTrigger}
-          onDropImageFiles={onAddImageLayers}
-          cropRect={cropSession?.cropRect}
-          cropAspectPreset={cropSession?.aspectPreset}
-          cropGuideMode={cropSession?.guideMode}
-          cropSnapEnabled={cropSession?.snapEnabled}
-          cropContentBounds={cropSession?.contentBounds}
-          onCropRectChange={cropSession?.setCropRect}
-          onCropApply={cropSession?.applyCrop}
-          onCropCancel={cropSession?.cancelCrop}
-          onCropFitContent={cropSession ? () => cropSession.fitToContent('all-frames') : undefined}
-          onCropReset={cropSession?.resetToFullCanvas}
-          guides={state.guides}
-          onUpdateGuides={projectActions.updateGuides}
-          onOpenGuideDialog={projectActions.openGuideDialog}
-          gridConfig={state.grid}
-          slices={state.slices}
-        />
+        <LazyChunkBoundary
+          label="Canvas"
+          fallback={<PanelLoadingFallback label="Loading canvas…" delayMs={80} />}
+        >
+          <Canvas
+            projectId={state.id}
+            frames={state.frames}
+            activeFrameIndex={state.activeFrameIndex}
+            layers={state.layers}
+            activeLayerId={state.activeLayerId}
+            selectedLayerIds={state.selectedLayerIds}
+            palette={state.palette}
+            colorMode={state.colorMode}
+            width={state.width}
+            height={state.height}
+            zoom={state.zoom}
+            tool={state.tool}
+            brushSize={state.brushSize}
+            brushShape={state.brushShape}
+            showGrid={state.showGrid}
+            onionSkin={state.onionSkin}
+            tiled={state.tiled}
+            symmetryX={state.symmetry.x}
+            symmetryY={state.symmetry.y}
+            selection={state.selection}
+            selectionMode={state.selectionMode}
+            fillContiguous={state.fillContiguous}
+            wandTolerance={state.wandTolerance ?? 0}
+            wandSampleAllLayers={state.wandSampleAllLayers ?? false}
+            rotationAlgorithm={state.rotationAlgorithm}
+            referenceImage={state.referenceImage}
+            onDrawStart={handleCanvasDrawStart}
+            onDraw={canvasTools.handleDraw}
+            onDrawEnd={handleCanvasDrawEnd}
+            onDrawCancel={handleCanvasDrawCancel}
+            onSelectionUpdate={handleCanvasSelectionUpdate}
+            onMovePixels={canvasTools.handleMovePixels}
+            onRotatePixels={canvasTools.handleRotatePixels}
+            onScalePixels={onScalePixels}
+            onZoom={handleCanvasZoom}
+            onMousePosUpdate={setMousePos}
+            fitTrigger={fitTrigger}
+            onDropImageFiles={onAddImageLayers}
+            cropRect={cropSession?.cropRect}
+            cropAspectPreset={cropSession?.aspectPreset}
+            cropGuideMode={cropSession?.guideMode}
+            cropSnapEnabled={cropSession?.snapEnabled}
+            cropContentBounds={cropSession?.contentBounds}
+            onCropRectChange={cropSession?.setCropRect}
+            onCropApply={cropSession?.applyCrop}
+            onCropCancel={cropSession?.cancelCrop}
+            onCropFitContent={cropSession ? () => cropSession.fitToContent('all-frames') : undefined}
+            onCropReset={cropSession?.resetToFullCanvas}
+            guides={state.guides}
+            onUpdateGuides={projectActions.updateGuides}
+            onOpenGuideDialog={projectActions.openGuideDialog}
+            gridConfig={state.grid}
+            slices={state.slices}
+          />
+        </LazyChunkBoundary>
 
         {/* Contextual Selection Bar */}
         <AnimatePresence>
@@ -1366,16 +1378,21 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
                 )}
               </PopoverTrigger>
               <PopoverContent side="top" align="start" sideOffset={10} className="w-auto p-3">
-                <ColorPicker
-                  color={state.primaryColor}
-                  onChange={(c) => updateState((prev) => ({ ...prev, primaryColor: c }))}
-                  palette={state.palette}
-                  colorMode={state.colorMode}
-                  onAddToPalette={projectActions.addPaletteColor}
-                  onSetShadingRamp={(selectedColors) =>
-                    updateState((prev) => ({ ...prev, shades: selectedColors, inkType: 'shading' }))
-                  }
-                />
+                <LazyChunkBoundary
+                  label="Color Picker"
+                  fallback={<PanelLoadingFallback label="Loading picker…" delayMs={80} />}
+                >
+                  <ColorPicker
+                    color={state.primaryColor}
+                    onChange={(c) => updateState((prev) => ({ ...prev, primaryColor: c }))}
+                    palette={state.palette}
+                    colorMode={state.colorMode}
+                    onAddToPalette={projectActions.addPaletteColor}
+                    onSetShadingRamp={(selectedColors) =>
+                      updateState((prev) => ({ ...prev, shades: selectedColors, inkType: 'shading' }))
+                    }
+                  />
+                </LazyChunkBoundary>
               </PopoverContent>
             </Popover>
 
@@ -1392,16 +1409,21 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
                 }
               />
               <PopoverContent side="top" align="start" sideOffset={10} className="w-auto p-3">
-                <ColorPicker
-                  color={state.secondaryColor}
-                  onChange={(c) => updateState((prev) => ({ ...prev, secondaryColor: c }))}
-                  palette={state.palette}
-                  colorMode={state.colorMode}
-                  onAddToPalette={projectActions.addPaletteColor}
-                  onSetShadingRamp={(selectedColors) =>
-                    updateState((prev) => ({ ...prev, shades: selectedColors, inkType: 'shading' }))
-                  }
-                />
+                <LazyChunkBoundary
+                  label="Color Picker"
+                  fallback={<PanelLoadingFallback label="Loading picker…" delayMs={80} />}
+                >
+                  <ColorPicker
+                    color={state.secondaryColor}
+                    onChange={(c) => updateState((prev) => ({ ...prev, secondaryColor: c }))}
+                    palette={state.palette}
+                    colorMode={state.colorMode}
+                    onAddToPalette={projectActions.addPaletteColor}
+                    onSetShadingRamp={(selectedColors) =>
+                      updateState((prev) => ({ ...prev, shades: selectedColors, inkType: 'shading' }))
+                    }
+                  />
+                </LazyChunkBoundary>
               </PopoverContent>
             </Popover>
 
@@ -1512,239 +1534,269 @@ const MobileWorkspace: React.FC<Omit<MobileLayoutProps, 'handleFileChange'>> = (
 
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden pb-safe">
             {activePanel === 'palette' && (
-              <Palette
-                density="touch"
-                width={0}
-                colors={state.palette}
-                palettes={state.paletteLibrary}
-                activePaletteId={state.activePaletteId}
-                primaryColor={state.primaryColor}
-                secondaryColor={state.secondaryColor}
-                frames={state.frames}
-                colorMode={state.colorMode}
-                paletteNames={state.paletteNames}
-                shadingRamp={state.shades}
-                onColorSelect={(c, p) =>
-                  updateState((prev) =>
-                    p ? { ...prev, primaryColor: c } : { ...prev, secondaryColor: c }
-                  )
-                }
-                onAddColor={projectActions.addPaletteColor}
-                onSelectPalette={projectActions.selectPalette}
-                onImportPalette={projectActions.importPalette}
-                onResizeStart={NOOP}
-                onColorsSelected={(selectedColors) => {
-                  updateState((prev) => ({ ...prev, shades: selectedColors, inkType: 'shading' }));
-                }}
-                onPreviewPaletteColor={projectActions.previewPaletteColor}
-                onRevertPalettePreview={projectActions.revertPalettePreview}
-                onEditPaletteColor={projectActions.editPaletteColor}
-                onInsertPaletteColorAt={projectActions.insertPaletteColorAt}
-                onDeletePaletteColors={projectActions.deletePaletteColors}
-                onReorderPaletteColors={projectActions.reorderPaletteColors}
-                onSortPalette={projectActions.sortPalette}
-                onDeduplicatePalette={projectActions.deduplicateActivePalette}
-                onRemoveUnusedColors={projectActions.removeUnusedPaletteColors}
-                onExtractPaletteFromSprite={projectActions.extractPaletteFromCurrentSprite}
-                onApplyPaletteGradient={projectActions.applyPaletteGradient}
-                onAppendPaletteColors={projectActions.appendPaletteColors}
-                onCreatePalette={projectActions.createNewPalette}
-                onDuplicatePalette={projectActions.duplicateActivePalette}
-                onRenamePalette={projectActions.renameActivePalette}
-                onDeletePalette={projectActions.deleteSavedPalette}
-              />
+              <LazyChunkBoundary
+                label="Palette panel"
+                resetKey={activePanel}
+                fallback={<PanelLoadingFallback label="Loading palette…" />}
+              >
+                <Palette
+                  density="touch"
+                  width={0}
+                  colors={state.palette}
+                  palettes={state.paletteLibrary}
+                  activePaletteId={state.activePaletteId}
+                  primaryColor={state.primaryColor}
+                  secondaryColor={state.secondaryColor}
+                  frames={state.frames}
+                  colorMode={state.colorMode}
+                  paletteNames={state.paletteNames}
+                  shadingRamp={state.shades}
+                  onColorSelect={(c, p) =>
+                    updateState((prev) =>
+                      p ? { ...prev, primaryColor: c } : { ...prev, secondaryColor: c }
+                    )
+                  }
+                  onAddColor={projectActions.addPaletteColor}
+                  onSelectPalette={projectActions.selectPalette}
+                  onImportPalette={projectActions.importPalette}
+                  onResizeStart={NOOP}
+                  onColorsSelected={(selectedColors) => {
+                    updateState((prev) => ({ ...prev, shades: selectedColors, inkType: 'shading' }));
+                  }}
+                  onPreviewPaletteColor={projectActions.previewPaletteColor}
+                  onRevertPalettePreview={projectActions.revertPalettePreview}
+                  onEditPaletteColor={projectActions.editPaletteColor}
+                  onInsertPaletteColorAt={projectActions.insertPaletteColorAt}
+                  onDeletePaletteColors={projectActions.deletePaletteColors}
+                  onReorderPaletteColors={projectActions.reorderPaletteColors}
+                  onSortPalette={projectActions.sortPalette}
+                  onDeduplicatePalette={projectActions.deduplicateActivePalette}
+                  onRemoveUnusedColors={projectActions.removeUnusedPaletteColors}
+                  onExtractPaletteFromSprite={projectActions.extractPaletteFromCurrentSprite}
+                  onApplyPaletteGradient={projectActions.applyPaletteGradient}
+                  onAppendPaletteColors={projectActions.appendPaletteColors}
+                  onCreatePalette={projectActions.createNewPalette}
+                  onDuplicatePalette={projectActions.duplicateActivePalette}
+                  onRenamePalette={projectActions.renameActivePalette}
+                  onDeletePalette={projectActions.deleteSavedPalette}
+                />
+              </LazyChunkBoundary>
             )}
 
             {activePanel === 'layers' && (
-              <LayersPanel
-                density="touch"
-                layers={state.layers}
-                activeFrame={state.frames[state.activeFrameIndex]}
-                activeLayerId={state.activeLayerId}
-                selectedLayerIds={state.selectedLayerIds}
-                palette={state.palette}
-                width={state.width}
-                height={state.height}
-                onSelectLayers={(ids, active) =>
-                  updateState((prev) => ({ ...prev, selectedLayerIds: ids, activeLayerId: active }))
-                }
-                onUpdateLayer={projectActions.updateLayer}
-                onUpdateLayers={projectActions.updateLayers}
-                onPreviewLayer={onPreviewLayer}
-                onRevertLayerPreview={onRevertLayerPreview}
-                onAddLayer={projectActions.addLayer}
-                onAddGroupLayer={projectActions.addGroupLayer}
-                onGroupSelectedLayers={projectActions.groupSelectedLayers}
-                onUngroupSelectedLayers={projectActions.ungroupSelectedLayers}
-                onAddLayerToGroup={projectActions.addLayerToGroup}
-                onToggleCollapseAllGroups={projectActions.toggleCollapseAllGroups}
-                onToggleAlphaLock={projectActions.toggleAlphaLock}
-                soloTargetId={projectActions.soloTargetId}
-                onSoloLayer={projectActions.soloLayer}
-                onRestoreSolo={projectActions.restoreSolo}
-                onShowAllLayers={projectActions.showAllLayers}
-                onMergeDown={projectActions.mergeDown}
-                onMergeSelected={projectActions.mergeSelectedLayers}
-                onMergeVisible={projectActions.mergeVisibleLayers}
-                onStampVisible={projectActions.stampVisibleLayer}
-                onFlattenImage={projectActions.flattenImage}
-                onClearLayer={projectActions.clearLayer}
-                onMoveLayerInStack={projectActions.moveLayerInStack}
-                onDuplicateLayer={projectActions.duplicateLayer}
-                onDeleteLayer={projectActions.deleteLayer}
-                onDuplicateSelectedLayers={projectActions.duplicateSelectedLayers}
-                onDeleteSelectedLayers={projectActions.deleteSelectedLayers}
-                onReorderLayers={projectActions.reorderLayers}
-                onOpenLayerProperties={projectActions.openLayerPropertiesDialog}
-                onSelectLayerPixels={projectActions.selectLayerPixels}
-                layerPropertiesState={layerPropertiesState}
-                onCloseLayerProperties={onCloseLayerProperties}
-                onDropImageFiles={onAddImageLayers}
-                className="h-full w-full flex-1"
-              />
+              <LazyChunkBoundary
+                label="Layers panel"
+                resetKey={activePanel}
+                fallback={<PanelLoadingFallback label="Loading layers…" />}
+              >
+                <LayersPanel
+                  density="touch"
+                  layers={state.layers}
+                  activeFrame={state.frames[state.activeFrameIndex]}
+                  activeLayerId={state.activeLayerId}
+                  selectedLayerIds={state.selectedLayerIds}
+                  palette={state.palette}
+                  width={state.width}
+                  height={state.height}
+                  onSelectLayers={(ids, active) =>
+                    updateState((prev) => ({ ...prev, selectedLayerIds: ids, activeLayerId: active }))
+                  }
+                  onUpdateLayer={projectActions.updateLayer}
+                  onUpdateLayers={projectActions.updateLayers}
+                  onPreviewLayer={onPreviewLayer}
+                  onRevertLayerPreview={onRevertLayerPreview}
+                  onAddLayer={projectActions.addLayer}
+                  onAddGroupLayer={projectActions.addGroupLayer}
+                  onGroupSelectedLayers={projectActions.groupSelectedLayers}
+                  onUngroupSelectedLayers={projectActions.ungroupSelectedLayers}
+                  onAddLayerToGroup={projectActions.addLayerToGroup}
+                  onToggleCollapseAllGroups={projectActions.toggleCollapseAllGroups}
+                  onToggleAlphaLock={projectActions.toggleAlphaLock}
+                  soloTargetId={projectActions.soloTargetId}
+                  onSoloLayer={projectActions.soloLayer}
+                  onRestoreSolo={projectActions.restoreSolo}
+                  onShowAllLayers={projectActions.showAllLayers}
+                  onMergeDown={projectActions.mergeDown}
+                  onMergeSelected={projectActions.mergeSelectedLayers}
+                  onMergeVisible={projectActions.mergeVisibleLayers}
+                  onStampVisible={projectActions.stampVisibleLayer}
+                  onFlattenImage={projectActions.flattenImage}
+                  onClearLayer={projectActions.clearLayer}
+                  onMoveLayerInStack={projectActions.moveLayerInStack}
+                  onDuplicateLayer={projectActions.duplicateLayer}
+                  onDeleteLayer={projectActions.deleteLayer}
+                  onDuplicateSelectedLayers={projectActions.duplicateSelectedLayers}
+                  onDeleteSelectedLayers={projectActions.deleteSelectedLayers}
+                  onReorderLayers={projectActions.reorderLayers}
+                  onOpenLayerProperties={projectActions.openLayerPropertiesDialog}
+                  onSelectLayerPixels={projectActions.selectLayerPixels}
+                  layerPropertiesState={layerPropertiesState}
+                  onCloseLayerProperties={onCloseLayerProperties}
+                  onDropImageFiles={onAddImageLayers}
+                  className="h-full w-full flex-1"
+                />
+              </LazyChunkBoundary>
             )}
 
             {activePanel === 'timeline' && (
-              <Timeline
-                density="touch"
-                layers={state.layers}
-                frames={state.frames}
-                activeFrameIndex={state.activeFrameIndex}
-                activeLayerId={state.activeLayerId}
-                selectedFrameIndices={state.selectedFrameIndices}
-                selectedLayerIds={state.selectedLayerIds}
-                tags={state.tags}
-                onSelectFrames={(indices, active, layerId) => {
-                  updateState((prev) => ({
-                    ...prev,
-                    selectedFrameIndices: indices,
-                    activeFrameIndex: active,
-                    ...(layerId ? { activeLayerId: layerId, selectedLayerIds: [layerId] } : {}),
-                  }));
-                }}
-                onSelectLayers={(ids, activeId) => {
-                  updateState((prev) => ({
-                    ...prev,
-                    selectedLayerIds: ids,
-                    activeLayerId: activeId,
-                  }));
-                }}
-                onAddFrame={projectActions.addFrame}
-                onDuplicateFrame={projectActions.duplicateFrame}
-                onDeleteFrame={projectActions.deleteFrame}
-                onDuplicateSelectedFrames={projectActions.duplicateSelectedFrames}
-                onDeleteSelectedFrames={projectActions.deleteSelectedFrames}
-                onInsertFrame={projectActions.insertFrame}
-                onTweenFrames={projectActions.tweenFrames}
-                onSetFrameDuration={projectActions.setFrameDuration}
-                onSetFramesDuration={projectActions.setFramesDuration}
-                onAddTag={projectActions.addTag}
-                onSaveTag={projectActions.saveTag}
-                onDeleteTag={projectActions.deleteTag}
-                onOpenTagProperties={projectActions.openTagPropertiesDialog}
-                activeTagPopover={activeTagPopover}
-                onCloseTagPopover={onCloseTagPopover}
-                onPreviewTag={onPreviewTag}
-                onRevertTagPreview={onRevertTagPreview}
-                onSelectLayer={(id) =>
-                  updateState((prev) => ({ ...prev, activeLayerId: id, selectedLayerIds: [id] }))
-                }
-                onAddLayer={projectActions.addLayer}
-                onAddGroupLayer={projectActions.addGroupLayer}
-                onUpdateLayer={projectActions.updateLayer}
-                onToggleLayerVisibility={(id) =>
-                  updateState((prev) => ({
-                    ...prev,
-                    layers: prev.layers.map((l) =>
-                      l.id === id ? { ...l, visible: !l.visible } : l
-                    ),
-                  }))
-                }
-                onToggleLayerLock={(id) =>
-                  updateState((prev) => ({
-                    ...prev,
-                    layers: prev.layers.map((l) =>
-                      l.id === id ? { ...l, locked: !l.locked } : l
-                    ),
-                  }))
-                }
-                onSoloLayer={projectActions.soloLayer}
-                onShowAllLayers={projectActions.showAllLayers}
-                onToggleAlphaLock={(id) => projectActions.toggleAlphaLock([id])}
-                onDuplicateLayer={projectActions.duplicateLayer}
-                onDeleteLayer={projectActions.deleteLayer}
-                onOpenLayerProperties={(id) => {
-                  const layer = state.layers.find((l) => l.id === id);
-                  if (layer) projectActions.openLayerPropertiesDialog?.(layer);
-                }}
-                onReorderLayers={projectActions.reorderLayers}
-                onReorderFrames={projectActions.reorderFrames}
-                onReorderFrameBlock={projectActions.reorderFrameBlock}
-                onReverseFrames={projectActions.reverseSelectedFrames}
-                onClearCels={projectActions.clearCels}
-                onTransferCels={projectActions.transferCels}
-                onDuplicateCelToNext={projectActions.duplicateCelToNextFrame}
-                onCopyCels={projectActions.copyCels}
-                onPasteCels={projectActions.pasteCels}
-                hasCelClipboard={projectActions.hasCelClipboard}
-                onionSkin={state.onionSkin}
-                onToggleOnionSkin={() =>
-                  updateState((prev) => ({ ...prev, onionSkin: !prev.onionSkin }))
-                }
-                onDropImageFiles={onAddImageLayers}
-              />
+              <LazyChunkBoundary
+                label="Timeline panel"
+                resetKey={activePanel}
+                fallback={<PanelLoadingFallback label="Loading timeline…" />}
+              >
+                <Timeline
+                  density="touch"
+                  layers={state.layers}
+                  frames={state.frames}
+                  activeFrameIndex={state.activeFrameIndex}
+                  activeLayerId={state.activeLayerId}
+                  selectedFrameIndices={state.selectedFrameIndices}
+                  selectedLayerIds={state.selectedLayerIds}
+                  tags={state.tags}
+                  onSelectFrames={(indices, active, layerId) => {
+                    updateState((prev) => ({
+                      ...prev,
+                      selectedFrameIndices: indices,
+                      activeFrameIndex: active,
+                      ...(layerId ? { activeLayerId: layerId, selectedLayerIds: [layerId] } : {}),
+                    }));
+                  }}
+                  onSelectLayers={(ids, activeId) => {
+                    updateState((prev) => ({
+                      ...prev,
+                      selectedLayerIds: ids,
+                      activeLayerId: activeId,
+                    }));
+                  }}
+                  onAddFrame={projectActions.addFrame}
+                  onDuplicateFrame={projectActions.duplicateFrame}
+                  onDeleteFrame={projectActions.deleteFrame}
+                  onDuplicateSelectedFrames={projectActions.duplicateSelectedFrames}
+                  onDeleteSelectedFrames={projectActions.deleteSelectedFrames}
+                  onInsertFrame={projectActions.insertFrame}
+                  onTweenFrames={projectActions.tweenFrames}
+                  onSetFrameDuration={projectActions.setFrameDuration}
+                  onSetFramesDuration={projectActions.setFramesDuration}
+                  onAddTag={projectActions.addTag}
+                  onSaveTag={projectActions.saveTag}
+                  onDeleteTag={projectActions.deleteTag}
+                  onOpenTagProperties={projectActions.openTagPropertiesDialog}
+                  activeTagPopover={activeTagPopover}
+                  onCloseTagPopover={onCloseTagPopover}
+                  onPreviewTag={onPreviewTag}
+                  onRevertTagPreview={onRevertTagPreview}
+                  onSelectLayer={(id) =>
+                    updateState((prev) => ({ ...prev, activeLayerId: id, selectedLayerIds: [id] }))
+                  }
+                  onAddLayer={projectActions.addLayer}
+                  onAddGroupLayer={projectActions.addGroupLayer}
+                  onUpdateLayer={projectActions.updateLayer}
+                  onToggleLayerVisibility={(id) =>
+                    updateState((prev) => ({
+                      ...prev,
+                      layers: prev.layers.map((l) =>
+                        l.id === id ? { ...l, visible: !l.visible } : l
+                      ),
+                    }))
+                  }
+                  onToggleLayerLock={(id) =>
+                    updateState((prev) => ({
+                      ...prev,
+                      layers: prev.layers.map((l) =>
+                        l.id === id ? { ...l, locked: !l.locked } : l
+                      ),
+                    }))
+                  }
+                  onSoloLayer={projectActions.soloLayer}
+                  onShowAllLayers={projectActions.showAllLayers}
+                  onToggleAlphaLock={(id) => projectActions.toggleAlphaLock([id])}
+                  onDuplicateLayer={projectActions.duplicateLayer}
+                  onDeleteLayer={projectActions.deleteLayer}
+                  onOpenLayerProperties={(id) => {
+                    const layer = state.layers.find((l) => l.id === id);
+                    if (layer) projectActions.openLayerPropertiesDialog?.(layer);
+                  }}
+                  onReorderLayers={projectActions.reorderLayers}
+                  onReorderFrames={projectActions.reorderFrames}
+                  onReorderFrameBlock={projectActions.reorderFrameBlock}
+                  onReverseFrames={projectActions.reverseSelectedFrames}
+                  onClearCels={projectActions.clearCels}
+                  onTransferCels={projectActions.transferCels}
+                  onDuplicateCelToNext={projectActions.duplicateCelToNextFrame}
+                  onCopyCels={projectActions.copyCels}
+                  onPasteCels={projectActions.pasteCels}
+                  hasCelClipboard={projectActions.hasCelClipboard}
+                  onionSkin={state.onionSkin}
+                  onToggleOnionSkin={() =>
+                    updateState((prev) => ({ ...prev, onionSkin: !prev.onionSkin }))
+                  }
+                  onDropImageFiles={onAddImageLayers}
+                />
+              </LazyChunkBoundary>
             )}
 
             {activePanel === 'history' && (
-              <HistoryPanel
-                density="touch"
-                history={history}
-                historyIndex={historyIndex}
-                lastSavedHistoryIndex={lastSavedHistoryIndex}
-                snapshots={snapshots}
-                comparingSnapshotId={comparingSnapshotId}
-                historyBytes={historyBytes}
-                historySettings={historySettings}
-                onJumpToHistory={projectActions.jumpToHistory}
-                onCreateSnapshot={projectActions.createSnapshot}
-                onRestoreSnapshot={projectActions.restoreSnapshot}
-                onPreviewSnapshot={projectActions.previewSnapshot}
-                onRenameSnapshot={projectActions.renameSnapshot}
-                onDeleteSnapshot={projectActions.deleteSnapshot}
-                onSwitchHistoryBranch={projectActions.switchHistoryBranch}
-                onDeleteHistoryBranch={projectActions.deleteHistoryBranch}
-                onPurgeFutureHistory={projectActions.purgeFutureHistory}
-                onClearHistory={projectActions.clearHistory}
-                onJumpToLastSaved={projectActions.jumpToLastSaved}
-                onUpdateHistorySettings={projectActions.updateHistorySettings}
-                className="h-full w-full flex-1"
-              />
+              <LazyChunkBoundary
+                label="History panel"
+                resetKey={activePanel}
+                fallback={<PanelLoadingFallback label="Loading history…" />}
+              >
+                <HistoryPanel
+                  density="touch"
+                  history={history}
+                  historyIndex={historyIndex}
+                  lastSavedHistoryIndex={lastSavedHistoryIndex}
+                  snapshots={snapshots}
+                  comparingSnapshotId={comparingSnapshotId}
+                  historyBytes={historyBytes}
+                  historySettings={historySettings}
+                  onJumpToHistory={projectActions.jumpToHistory}
+                  onCreateSnapshot={projectActions.createSnapshot}
+                  onRestoreSnapshot={projectActions.restoreSnapshot}
+                  onPreviewSnapshot={projectActions.previewSnapshot}
+                  onRenameSnapshot={projectActions.renameSnapshot}
+                  onDeleteSnapshot={projectActions.deleteSnapshot}
+                  onSwitchHistoryBranch={projectActions.switchHistoryBranch}
+                  onDeleteHistoryBranch={projectActions.deleteHistoryBranch}
+                  onPurgeFutureHistory={projectActions.purgeFutureHistory}
+                  onClearHistory={projectActions.clearHistory}
+                  onJumpToLastSaved={projectActions.jumpToLastSaved}
+                  onUpdateHistorySettings={projectActions.updateHistorySettings}
+                  className="h-full w-full flex-1"
+                />
+              </LazyChunkBoundary>
             )}
 
             {activePanel === 'preview' && (
-              <Preview
-                density="touch"
-                projectId={state.id}
-                frames={state.frames}
-                layers={state.layers}
-                tags={state.tags}
-                palette={state.palette}
-                colorMode={state.colorMode}
-                spriteWidth={state.width}
-                spriteHeight={state.height}
-                activeFrameIndex={state.activeFrameIndex}
-                zoom={state.zoom}
-                onZoom={(nextZoom) => updateState((prev) => ({ ...prev, zoom: nextZoom }))}
-                onZoomFit={onZoomFit}
-                onSelectFrame={(frameIndex) =>
-                  updateState((prev) => ({
-                    ...prev,
-                    activeFrameIndex: frameIndex,
-                    selectedFrameIndices: [frameIndex],
-                  }))
-                }
-                width={0}
-              />
+              <LazyChunkBoundary
+                label="Preview panel"
+                resetKey={activePanel}
+                fallback={<PanelLoadingFallback label="Loading preview…" />}
+              >
+                <Preview
+                  density="touch"
+                  projectId={state.id}
+                  frames={state.frames}
+                  layers={state.layers}
+                  tags={state.tags}
+                  palette={state.palette}
+                  colorMode={state.colorMode}
+                  spriteWidth={state.width}
+                  spriteHeight={state.height}
+                  activeFrameIndex={state.activeFrameIndex}
+                  zoom={state.zoom}
+                  onZoom={(nextZoom) => updateState((prev) => ({ ...prev, zoom: nextZoom }))}
+                  onZoomFit={onZoomFit}
+                  onSelectFrame={(frameIndex) =>
+                    updateState((prev) => ({
+                      ...prev,
+                      activeFrameIndex: frameIndex,
+                      selectedFrameIndices: [frameIndex],
+                    }))
+                  }
+                  width={0}
+                />
+              </LazyChunkBoundary>
             )}
 
             {activePanel === 'projects' && (
@@ -2213,6 +2265,12 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
   const handleImportProject = () => {
     fileInputRef.current?.click();
   };
+
+  // Warm Canvas while user browses Home so opening a sprite feels immediate.
+  useEffect(() => {
+    if (!isHome) return;
+    return scheduleIdlePrefetch([Canvas], 900);
+  }, [isHome]);
 
   return (
     <div

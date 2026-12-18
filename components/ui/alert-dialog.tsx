@@ -1,72 +1,9 @@
 import * as React from "react";
 import {
-  AlertDialog as PrimitiveAlertDialog,
-  AlertDialogBackdrop as PrimitiveAlertDialogBackdrop,
-  AlertDialogClose as PrimitiveAlertDialogClose,
-  AlertDialogContent as PrimitiveAlertDialogContent,
-  AlertDialogDescription as PrimitiveAlertDialogDescription,
-  AlertDialogTitle as PrimitiveAlertDialogTitle,
-  AlertDialogTrigger as PrimitiveAlertDialogTrigger,
-  createAlertDialogController,
-  createConfirm,
-} from "@ui-sdk/react/alert-dialog";
-import { Button } from "./button";
-import { cn } from "../../lib/utils";
-
-const AlertDialog = PrimitiveAlertDialog;
-const AlertDialogTrigger = PrimitiveAlertDialogTrigger;
-const AlertDialogClose = PrimitiveAlertDialogClose;
-
-const AlertDialogBackdrop = React.forwardRef<
-  HTMLDivElement,
-  React.ComponentPropsWithoutRef<typeof PrimitiveAlertDialogBackdrop>
->(({ className, ...props }, ref) => (
-  <PrimitiveAlertDialogBackdrop
-    ref={ref}
-    className={cn("fixed inset-0 z-50 bg-black/70 backdrop-blur-[1px]", className)}
-    {...props}
-  />
-));
-AlertDialogBackdrop.displayName = "AlertDialogBackdrop";
-
-const AlertDialogContent = React.forwardRef<
-  HTMLDivElement,
-  React.ComponentPropsWithoutRef<typeof PrimitiveAlertDialogContent>
->(({ className, ...props }, ref) => (
-  <PrimitiveAlertDialogContent
-    ref={ref}
-    className={cn(
-      "fixed left-1/2 top-1/2 z-50 m-0 flex w-[calc(100vw-2rem)] max-w-sm -translate-x-1/2 -translate-y-1/2 flex-col gap-4 rounded-lg border border-border-strong bg-card p-5 text-card-foreground shadow-2xl outline-none",
-      className
-    )}
-    {...props}
-  />
-));
-AlertDialogContent.displayName = "AlertDialogContent";
-
-const AlertDialogTitle = React.forwardRef<
-  HTMLHeadingElement,
-  React.ComponentPropsWithoutRef<typeof PrimitiveAlertDialogTitle>
->(({ className, ...props }, ref) => (
-  <PrimitiveAlertDialogTitle
-    ref={ref}
-    className={cn("text-sm font-semibold tracking-tight text-foreground", className)}
-    {...props}
-  />
-));
-AlertDialogTitle.displayName = "AlertDialogTitle";
-
-const AlertDialogDescription = React.forwardRef<
-  HTMLParagraphElement,
-  React.ComponentPropsWithoutRef<typeof PrimitiveAlertDialogDescription>
->(({ className, ...props }, ref) => (
-  <PrimitiveAlertDialogDescription
-    ref={ref}
-    className={cn("text-xs leading-relaxed text-muted-foreground", className)}
-    {...props}
-  />
-));
-AlertDialogDescription.displayName = "AlertDialogDescription";
+  DialogLoadingFallback,
+  LazyChunkBoundary,
+  lazyWithRetry,
+} from "../../utils/lazyLoad";
 
 export interface StudioConfirmOptions {
   title: string;
@@ -77,57 +14,90 @@ export interface StudioConfirmOptions {
   agentConfirm?: string;
 }
 
-export const studioConfirm = createConfirm<StudioConfirmOptions>();
+export interface ConfirmRequest {
+  id: number;
+  options: StudioConfirmOptions;
+}
 
-export const StudioConfirmHost: React.FC = () => (
-  <AlertDialog controller={studioConfirm.controller}>
-    <AlertDialogBackdrop />
-    <PrimitiveAlertDialogContent<StudioConfirmOptions>
-      className="fixed left-1/2 top-1/2 z-50 m-0 flex w-[calc(100vw-2rem)] max-w-sm -translate-x-1/2 -translate-y-1/2 flex-col gap-4 rounded-lg border border-border-strong bg-card p-5 text-card-foreground shadow-2xl outline-none"
-    >
-      {(state) => (
-        <>
-          <div className="flex flex-col gap-1.5">
-            <AlertDialogTitle>
-              {state.payload?.title ?? "Confirm action"}
-            </AlertDialogTitle>
-            {state.payload?.description && (
-              <AlertDialogDescription>
-                {state.payload.description}
-              </AlertDialogDescription>
-            )}
-          </div>
-          <div className="flex items-center justify-end gap-2 pt-1">
-            <AlertDialogClose render={<Button variant="secondary" size="md" />}>
-              {state.payload?.cancelLabel ?? "Cancel"}
-            </AlertDialogClose>
-            <AlertDialogClose
-              value="confirm"
-              render={
-                <Button
-                  variant={state.payload?.destructive ? "destructive" : "primary"}
-                  size="md"
-                  data-agent-confirm={state.payload?.agentConfirm}
-                />
-              }
-            >
-              {state.payload?.confirmLabel ?? "Confirm"}
-            </AlertDialogClose>
-          </div>
-        </>
-      )}
-    </PrimitiveAlertDialogContent>
-  </AlertDialog>
+interface InternalConfirmRequest extends ConfirmRequest {
+  resolve: (confirmed: boolean) => void;
+}
+
+const LazyConfirmHostImpl = lazyWithRetry(
+  () => import("./alert-dialog-impl"),
+  "StudioConfirmHostImpl"
 );
 
-export {
-  AlertDialog,
-  AlertDialogBackdrop,
-  AlertDialogClose,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-  createAlertDialogController,
-  createConfirm,
+let nextConfirmId = 1;
+const queue: InternalConfirmRequest[] = [];
+let hasActivated = false;
+const listeners = new Set<() => void>();
+
+function notify() {
+  listeners.forEach((listener) => listener());
+}
+
+/**
+ * Opens the studio confirmation alert dialog lazily on first call.
+ * Keeps `@ui-sdk/react/alert-dialog` out of the initial entry bundle.
+ */
+export function studioConfirm(options: StudioConfirmOptions): Promise<boolean> {
+  hasActivated = true;
+  return new Promise<boolean>((resolve) => {
+    queue.push({ id: nextConfirmId++, options, resolve });
+    notify();
+  });
+}
+
+function resolveRequest(id: number, confirmed: boolean) {
+  const idx = queue.findIndex((item) => item.id === id);
+  if (idx === -1) return;
+  const [entry] = queue.splice(idx, 1);
+  notify();
+  entry.resolve(confirmed);
+}
+
+/**
+ * Lightweight host mounted at the app root. Renders nothing (and fetches no chunk)
+ * until `studioConfirm()` is invoked.
+ */
+export const StudioConfirmHost: React.FC = () => {
+  const [, forceUpdate] = React.useReducer((n: number) => n + 1, 0);
+
+  React.useEffect(() => {
+    listeners.add(forceUpdate);
+    return () => {
+      listeners.delete(forceUpdate);
+    };
+  }, []);
+
+  const current = queue[0] ?? null;
+  const handleResolve = React.useCallback((id: number, confirmed: boolean) => {
+    resolveRequest(id, confirmed);
+  }, []);
+
+  const handleDismissError = React.useCallback(() => {
+    if (queue[0]) {
+      resolveRequest(queue[0].id, false);
+    }
+  }, []);
+
+  if (!hasActivated) {
+    return null;
+  }
+
+  return (
+    <LazyChunkBoundary
+      label="Confirmation dialog"
+      variant="overlay"
+      resetKey={current?.id ?? 0}
+      onDismiss={handleDismissError}
+      fallback={<DialogLoadingFallback label="Loading confirmation…" />}
+    >
+      <LazyConfirmHostImpl
+        request={current ? { id: current.id, options: current.options } : null}
+        onResolve={handleResolve}
+      />
+    </LazyChunkBoundary>
+  );
 };

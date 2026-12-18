@@ -130,6 +130,8 @@ export const ENTITY_COLOR_TAGS: EntityColorTag[] = [
   { id: 'gray', label: 'Gray', hex: '#71717a', dotClass: 'bg-zinc-500', borderClass: 'border-zinc-500' },
 ];
 
+export const TIMELINE_PLAYBACK_TOGGLE_EVENT = 'pixelforge:toggle-timeline-playback';
+
 export function resolveEntityColorHex(colorTag?: string): string | undefined {
   if (!colorTag) return undefined;
   const preset = ENTITY_COLOR_TAGS.find((c) => c.id === colorTag || c.hex.toLowerCase() === colorTag.toLowerCase());

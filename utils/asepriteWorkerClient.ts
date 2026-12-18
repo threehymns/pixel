@@ -1,7 +1,5 @@
 import { ColorMode, Frame, Layer, PixelGrid, ProjectState } from '../types';
-import {
-  encodeAseprite,
-  parseAseprite,
+import type {
   AsepriteEncodeInput,
   AsepriteCompressionLevel,
 } from './aseprite';
@@ -10,9 +8,8 @@ import {
   getPixelGridDeltaEntry,
   markPixelGridDelta,
 } from './pixelBuffer';
-import { encodeGifFromRgbaFrames } from './gifEncoder';
 import { convertFramesColorMode } from './colorMode';
-import { applyOutlineEffect, OutlineOptions, OutlineOutputMode } from './outline';
+import type { OutlineOptions, OutlineOutputMode } from './outline';
 import { SelectionMask } from './selectionMask';
 import type { WorkerGridPatch } from './aseprite.worker';
 
@@ -299,6 +296,7 @@ export async function encodeAsepriteAsync(
   const compressionLevel: AsepriteCompressionLevel = options?.compressionLevel ?? 6;
   const worker = getWorker();
   if (!worker) {
+    const { encodeAseprite } = await import('./aseprite');
     return encodeAseprite(state, { compressionLevel });
   }
 
@@ -335,6 +333,7 @@ export async function encodeAsepriteAsync(
   } catch {
     knownWorkerCelCache.clear();
     knownWorkerRawGridIds.clear();
+    const { encodeAseprite } = await import('./aseprite');
     return encodeAseprite(state, { compressionLevel });
   }
 }
@@ -349,6 +348,7 @@ export async function parseAsepriteAsync(
 ): Promise<ProjectState> {
   const worker = getWorker();
   if (!worker) {
+    const { parseAseprite } = await import('./aseprite');
     return parseAseprite(buffer, filename);
   }
 
@@ -364,6 +364,7 @@ export async function parseAsepriteAsync(
     if (options?.transfer) {
       throw new Error('Failed to parse Aseprite buffer in worker');
     }
+    const { parseAseprite } = await import('./aseprite');
     return parseAseprite(buffer, filename);
   }
 }
@@ -402,6 +403,7 @@ export async function encodeGifAsync(
 ): Promise<Uint8Array> {
   const worker = getWorker();
   if (!worker) {
+    const { encodeGifFromRgbaFrames } = await import('./gifEncoder');
     return encodeGifFromRgbaFrames(width, height, frames, loop, allowTransparency, onProgress);
   }
 
@@ -433,6 +435,7 @@ export async function encodeGifAsync(
       );
     });
   } catch {
+    const { encodeGifFromRgbaFrames } = await import('./gifEncoder');
     return encodeGifFromRgbaFrames(width, height, frames, loop, allowTransparency, onProgress);
   }
 }
@@ -515,6 +518,7 @@ export async function applyOutlineEffectAsync(
   const totalPixels = width * height;
   const worker = totalPixels >= 262_144 ? getWorker() : null;
   if (!worker) {
+    const { applyOutlineEffect } = await import('./outline');
     return applyOutlineEffect(state, options);
   }
 
@@ -530,6 +534,7 @@ export async function applyOutlineEffectAsync(
   }
 
   if (workerLayers.length === 0) {
+    const { applyOutlineEffect } = await import('./outline');
     return applyOutlineEffect(state, options);
   }
 
@@ -637,6 +642,7 @@ export async function applyOutlineEffectAsync(
       actionSummary,
     };
   } catch {
+    const { applyOutlineEffect } = await import('./outline');
     return applyOutlineEffect(state, options);
   }
 }

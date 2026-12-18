@@ -13,19 +13,26 @@ import {
 } from '../hooks/useLayout';
 import { ProjectStateUpdater } from '../hooks/useProject';
 import { CropSessionController } from '../hooks/useCropSession';
-import { Canvas } from './Canvas';
-import { Palette } from './Palette';
-import { Timeline } from './Timeline';
-import { Preview } from './Preview';
-import { HistoryPanel } from './HistoryPanel';
-import { LayersPanel } from './LayersPanel';
 import { Menubar } from './Menubar';
 import { TabStrip } from './TabStrip';
 import { Home } from './Home';
-import { FileTree } from './FileTree';
 import { StatusBar } from './StatusBar';
-import { ToolRail } from './tools/ToolRail';
-import { ToolOptionsBar } from './tools/ToolOptionsBar';
+import {
+  LazyChunkBoundary,
+  PanelLoadingFallback,
+  lazyWithRetry,
+  scheduleIdlePrefetch,
+} from '../utils/lazyLoad';
+
+const Canvas = lazyWithRetry(() => import('./Canvas'), 'Canvas');
+const Palette = lazyWithRetry(() => import('./Palette'), 'Palette');
+const Timeline = lazyWithRetry(() => import('./Timeline'), 'Timeline');
+const Preview = lazyWithRetry(() => import('./Preview'), 'Preview');
+const HistoryPanel = lazyWithRetry(() => import('./HistoryPanel'), 'HistoryPanel');
+const LayersPanel = lazyWithRetry(() => import('./LayersPanel'), 'LayersPanel');
+const FileTree = lazyWithRetry(() => import('./FileTree'), 'FileTree');
+const ToolRail = lazyWithRetry(() => import('./tools/ToolRail'), 'ToolRail');
+const ToolOptionsBar = lazyWithRetry(() => import('./tools/ToolOptionsBar'), 'ToolOptionsBar');
 import { DockSlot } from './workspace/DockSlot';
 import { CollapsedDockRail } from './workspace/CollapsedDockRail';
 import { FloatingPanelWindow } from './workspace/FloatingPanelWindow';
@@ -198,17 +205,65 @@ const resolvePaneElement = (
 ): React.ReactNode => {
   switch (paneId) {
     case 'file-tree':
-      return fileTreeEl;
+      return (
+        <LazyChunkBoundary
+          label="Files panel"
+          resetKey={paneId}
+          fallback={<PanelLoadingFallback label="Loading files…" />}
+        >
+          {fileTreeEl}
+        </LazyChunkBoundary>
+      );
     case 'palette':
-      return paletteEl;
+      return (
+        <LazyChunkBoundary
+          label="Palette panel"
+          resetKey={paneId}
+          fallback={<PanelLoadingFallback label="Loading palette…" />}
+        >
+          {paletteEl}
+        </LazyChunkBoundary>
+      );
     case 'layers':
-      return layersEl;
+      return (
+        <LazyChunkBoundary
+          label="Layers panel"
+          resetKey={paneId}
+          fallback={<PanelLoadingFallback label="Loading layers…" />}
+        >
+          {layersEl}
+        </LazyChunkBoundary>
+      );
     case 'history':
-      return historyEl;
+      return (
+        <LazyChunkBoundary
+          label="History panel"
+          resetKey={paneId}
+          fallback={<PanelLoadingFallback label="Loading history…" />}
+        >
+          {historyEl}
+        </LazyChunkBoundary>
+      );
     case 'timeline':
-      return timelineEl;
+      return (
+        <LazyChunkBoundary
+          label="Timeline panel"
+          resetKey={paneId}
+          fallback={<PanelLoadingFallback label="Loading timeline…" />}
+        >
+          {timelineEl}
+        </LazyChunkBoundary>
+      );
     case 'preview':
-      return previewEl;
+      return (
+        <LazyChunkBoundary
+          label="Preview panel"
+          resetKey={paneId}
+          fallback={<PanelLoadingFallback label="Loading preview…" />}
+        >
+          {previewEl}
+        </LazyChunkBoundary>
+      );
     default:
       return null;
   }
@@ -868,7 +923,8 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
   return (
     <>
       {showTools && (
-        <ToolOptionsBar
+        <LazyChunkBoundary label="Tool Options" fallback={<div className="h-9 shrink-0 border-b border-border bg-card" />}>
+          <ToolOptionsBar
           tool={state.tool}
           colorMode={state.colorMode}
           inkType={state.inkType}
@@ -923,7 +979,8 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
           togglePaneVisibility={layoutActions.togglePaneVisibility}
           hasSelection={Boolean(state.selection && state.selection.size > 0)}
           cropSession={cropSession}
-        />
+          />
+        </LazyChunkBoundary>
       )}
 
       <div
@@ -1057,9 +1114,21 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
 
                   <ResizablePanel id="workspace-stage" minSize={30}>
                     <div className="relative flex h-full w-full min-w-0 overflow-hidden bg-canvas">
-                      {showTools && toolRailElement}
+                      {showTools && (
+                        <LazyChunkBoundary
+                          label="Tools"
+                          fallback={<div className="h-full w-10 shrink-0 border-r border-border bg-card" />}
+                        >
+                          {toolRailElement}
+                        </LazyChunkBoundary>
+                      )}
                       <div className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-canvas">
-                        {canvasElement}
+                        <LazyChunkBoundary
+                          label="Canvas"
+                          fallback={<PanelLoadingFallback label="Loading canvas…" delayMs={80} />}
+                        >
+                          {canvasElement}
+                        </LazyChunkBoundary>
                         {uiVisibilityMode !== 'full' && (
                           <div className="pointer-events-auto absolute top-2.5 right-2.5 z-30">
                             <Button
@@ -1275,6 +1344,16 @@ export const DesktopLayout: React.FC<DesktopLayoutProps> = ({
 
   const isHome = activeProjectId === 'home';
   const activeLayerName = state.layers.find((l) => l.id === state.activeLayerId)?.name;
+
+  // Prefetch the core editor workspace chunks while the user is browsing the Home screen.
+  // Secondary/tabbed panels (FileTree, HistoryPanel, Preview) stay purely on-demand.
+  useEffect(() => {
+    if (!isHome) return;
+    return scheduleIdlePrefetch(
+      [Canvas, ToolRail, ToolOptionsBar, Palette, LayersPanel, Timeline],
+      900
+    );
+  }, [isHome]);
 
   const dockIconForSlot = (targetSlot: DockSlotId) => {
     if (targetSlot === 'left') return <PanelLeft size={13} aria-hidden="true" />;

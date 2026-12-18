@@ -64,7 +64,12 @@ import {
   SegmentedControlIndicator,
   SegmentedControlItem,
 } from './ui/segmented-control';
-import { LayerPropertiesDialog } from './LayerPropertiesDialog';
+import { LazyChunkBoundary, PanelLoadingFallback, lazyWithRetry } from '../utils/lazyLoad';
+
+const LayerPropertiesDialog = lazyWithRetry(
+  () => import('./LayerPropertiesDialog'),
+  'LayerPropertiesDialog'
+);
 import { AlphaLockIcon } from './layers/AlphaLockIcon';
 import { BlendModePicker } from './layers/BlendModePicker';
 import { ScrubbyOpacity } from './layers/ScrubbyOpacity';
@@ -1851,15 +1856,20 @@ export const LayersPanel: React.FC<LayersPanelProps> = ({
             className="w-auto p-3"
           >
             <PopoverArrow />
-            <LayerPropertiesDialog
-              isOpen
-              isEmbedded
-              layer={activePropertiesLayer}
-              onClose={onCloseLayerProperties}
-              onUpdateLayer={onUpdateLayer}
-              onPreviewLayer={onPreviewLayer}
-              onRevertPreview={onRevertLayerPreview}
-            />
+            <LazyChunkBoundary
+              label="Layer Properties"
+              fallback={<PanelLoadingFallback label="Loading properties…" delayMs={80} />}
+            >
+              <LayerPropertiesDialog
+                isOpen
+                isEmbedded
+                layer={activePropertiesLayer}
+                onClose={onCloseLayerProperties}
+                onUpdateLayer={onUpdateLayer}
+                onPreviewLayer={onPreviewLayer}
+                onRevertPreview={onRevertLayerPreview}
+              />
+            </LazyChunkBoundary>
           </PopoverContent>
         </Popover>
       )}

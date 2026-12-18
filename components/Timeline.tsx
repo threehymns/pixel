@@ -11,7 +11,15 @@ import {
   getFrameDurationMs,
 } from "../utils/timelineUtils";
 import { Tag } from "./Icons";
-import { AnimationTagPopover, TAG_PRESET_COLORS } from "./AnimationTagPopover";
+import { ENTITY_COLOR_TAGS, TIMELINE_PLAYBACK_TOGGLE_EVENT } from "../constants";
+export { TIMELINE_PLAYBACK_TOGGLE_EVENT };
+import { LazyChunkBoundary, PanelLoadingFallback, lazyWithRetry } from "../utils/lazyLoad";
+
+const TAG_PRESET_COLORS = ENTITY_COLOR_TAGS.map((t) => t.hex);
+const AnimationTagPopover = lazyWithRetry(
+  () => import("./AnimationTagPopover"),
+  "AnimationTagPopover"
+);
 import { Popover, PopoverContent } from "./ui/popover";
 import { Resizable, ResizableHandle, ResizablePanel } from "./ui/resizable";
 import { TimelineDopeSheet, TrackTag } from "./timeline/TimelineDopeSheet";
@@ -21,8 +29,6 @@ import {
 } from "./timeline/TimelineLayerSidebar";
 import { TimelineTransportBar } from "./timeline/TimelineTransportBar";
 import { TimelineCelCoord } from "./timeline/timeline-grid-react";
-
-export const TIMELINE_PLAYBACK_TOGGLE_EVENT = "pixelforge:toggle-timeline-playback";
 
 interface TimelineProps {
   frames: Frame[];
@@ -899,25 +905,30 @@ export const Timeline: React.FC<TimelineProps> = ({
             sideOffset={10}
             className="w-[336px] max-w-[calc(100vw-24px)] p-0"
           >
-            <AnimationTagPopover
-              isOpen={tagPopover.isOpen}
-              tag={tagPopover.tag}
-              isNew={tagPopover.isNew}
-              totalFrames={frames.length}
-              frames={frames}
-              onSave={(updatedTag) => {
-                onSaveTag(updatedTag);
-                handleCloseTagEditor();
-              }}
-              onDelete={(tagId) => {
-                onDeleteTag?.(tagId);
-                handleCloseTagEditor();
-              }}
-              onClose={handleCloseTagEditor}
-              onPreviewTag={onPreviewTag}
-              onRevertPreview={onRevertTagPreview}
-              showArrow
-            />
+            <LazyChunkBoundary
+              label="Tag editor"
+              fallback={<PanelLoadingFallback label="Loading tag editor…" delayMs={80} />}
+            >
+              <AnimationTagPopover
+                isOpen={tagPopover.isOpen}
+                tag={tagPopover.tag}
+                isNew={tagPopover.isNew}
+                totalFrames={frames.length}
+                frames={frames}
+                onSave={(updatedTag) => {
+                  onSaveTag(updatedTag);
+                  handleCloseTagEditor();
+                }}
+                onDelete={(tagId) => {
+                  onDeleteTag?.(tagId);
+                  handleCloseTagEditor();
+                }}
+                onClose={handleCloseTagEditor}
+                onPreviewTag={onPreviewTag}
+                onRevertPreview={onRevertTagPreview}
+                showArrow
+              />
+            </LazyChunkBoundary>
           </PopoverContent>
         </Popover>
       )}

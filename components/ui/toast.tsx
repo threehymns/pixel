@@ -1,72 +1,128 @@
 import * as React from "react";
-import {
-  Toast,
-  ToastAction,
-  ToastClose,
-  ToastDescription,
-  ToastRegion,
-  ToastTitle,
-  toast,
-} from "@ui-sdk/react/toast";
-import {
-  AlertCircle,
-  AlertTriangle,
-  CheckCircle2,
-  Info,
-  Loader2,
-  X,
-} from "../Icons";
+import { lazyWithRetry } from "../../utils/lazyLoad";
 
-const ToastTypeIcon: React.FC<{ type?: string }> = ({ type }) => {
-  switch (type) {
-    case "success":
-      return <CheckCircle2 className="h-4 w-4 shrink-0 text-success" aria-hidden="true" />;
-    case "warning":
-      return <AlertTriangle className="h-4 w-4 shrink-0 text-warning" aria-hidden="true" />;
-    case "error":
-      return <AlertCircle className="h-4 w-4 shrink-0 text-destructive" aria-hidden="true" />;
-    case "loading":
-      return <Loader2 className="h-4 w-4 shrink-0 animate-spin text-primary" aria-hidden="true" />;
-    case "info":
-      return <Info className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />;
-    default:
-      return null;
+type ToastMethod = "show" | "success" | "info" | "warning" | "error" | "loading" | "dismiss";
+
+interface QueuedToast {
+  method: ToastMethod;
+  args: any[];
+}
+
+const LazyToasterImpl = lazyWithRetry(
+  () => import("./toast-impl"),
+  "StudioToasterImpl"
+);
+
+let realToastImpl: Record<string, any> | null = null;
+const pendingQueue: QueuedToast[] = [];
+let hasActivated = false;
+const listeners = new Set<() => void>();
+
+function notify() {
+  listeners.forEach((listener) => listener());
+}
+
+function enqueueOrDispatch(method: ToastMethod, args: any[]) {
+  if (realToastImpl) {
+    if (method === "show") {
+      return (realToastImpl as unknown as (...a: any[]) => any)(...args);
+    }
+    return realToastImpl[method]?.(...args);
   }
-};
+  hasActivated = true;
+  pendingQueue.push({ method, args });
+  notify();
+  return undefined;
+}
 
+function flushQueue(impl: Record<string, any>) {
+  realToastImpl = impl;
+  while (pendingQueue.length > 0) {
+    const item = pendingQueue.shift()!;
+    try {
+      if (item.method === "show") {
+        (impl as unknown as (...a: any[]) => any)(...item.args);
+      } else {
+        impl[item.method]?.(...item.args);
+      }
+    } catch {
+      // Ignore individual queued toast failures so remaining notifications still display.
+    }
+  }
+}
+
+export interface LazyToastApi {
+  (message: any, options?: any): any;
+  success: (message: any, options?: any) => any;
+  info: (message: any, options?: any) => any;
+  warning: (message: any, options?: any) => any;
+  error: (message: any, options?: any) => any;
+  loading: (message: any, options?: any) => any;
+  dismiss: (id?: any) => any;
+}
+
+/**
+ * Lightweight imperative toast proxy that lazily loads `@ui-sdk/react/toast`
+ * on the first notification while preserving call order via a small queue.
+ */
+export const toast: LazyToastApi = Object.assign(
+  (message: any, options?: any) => enqueueOrDispatch("show", [message, options]),
+  {
+    success: (message: any, options?: any) => enqueueOrDispatch("success", [message, options]),
+    info: (message: any, options?: any) => enqueueOrDispatch("info", [message, options]),
+    warning: (message: any, options?: any) => enqueueOrDispatch("warning", [message, options]),
+    error: (message: any, options?: any) => enqueueOrDispatch("error", [message, options]),
+    loading: (message: any, options?: any) => enqueueOrDispatch("loading", [message, options]),
+    dismiss: (id?: any) => enqueueOrDispatch("dismiss", [id]),
+  }
+);
+
+/**
+ * Lightweight host mounted at the app root. Renders nothing (and fetches no chunk)
+ * until a toast notification is dispatched.
+ */
 export const StudioToaster: React.FC<{
   side?: "top" | "bottom";
   align?: "start" | "center" | "end";
-}> = ({ side = "bottom" as const, align = "end" as const }) => (
-  <ToastRegion
-    side={side as "top" | "bottom"}
-    align={align as "start" | "center" | "end"}
-    maxVisible={3}
-    aria-label="Notifications"
-  >
-    {(item) => (
-      <Toast className="flex items-start gap-2.5 rounded-lg border border-border-strong bg-popover px-3.5 py-2.5 text-popover-foreground shadow-2xl select-none">
-        <div className="mt-0.5">
-          <ToastTypeIcon type={item.type} />
-        </div>
-        <div className="min-w-0 flex-1">
-          <ToastTitle className="text-xs font-semibold text-foreground leading-snug" />
-          {item.description && (
-            <ToastDescription className="mt-0.5 text-[11px] text-muted-foreground leading-snug" />
-          )}
-        </div>
-        {item.action && (
-          <ToastAction className="shrink-0 rounded-md bg-primary px-2.5 py-1 text-[11px] font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer" />
-        )}
-        <ToastClose
-          aria-label="Dismiss notification"
-          className="flex h-5 w-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer"
-        >
-          <X className="h-3 w-3" />
-        </ToastClose>
-      </Toast>
-    )}
-  </ToastRegion>
-);
+}> = ({ side = "bottom", align = "end" }) => {
+  const [, forceUpdate] = React.useReducer((n: number) => n + 1, 0);
 
-export { toast };
+  React.useEffect(() => {
+    listeners.add(forceUpdate);
+    return () => {
+      listeners.delete(forceUpdate);
+    };
+  }, []);
+
+  const handleReady = React.useCallback((impl: any) => {
+    flushQueue(impl);
+  }, []);
+
+  if (!hasActivated) {
+    return null;
+  }
+
+  return (
+    <ToastChunkErrorBoundary>
+      <React.Suspense fallback={null}>
+        <LazyToasterImpl side={side} align={align} onReady={handleReady} />
+      </React.Suspense>
+    </ToastChunkErrorBoundary>
+  );
+};
+
+class ToastChunkErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { failed: boolean }
+> {
+  declare props: { children: React.ReactNode };
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    return this.state.failed ? null : this.props.children;
+  }
+}

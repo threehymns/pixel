@@ -1,27 +1,80 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { CommandPalette, CommandPaletteContext } from './components/CommandPalette';
-import { KeyboardShortcutsDialog } from './components/commands/KeyboardShortcutsDialog';
-import { NewProjectDialog } from './components/NewProjectDialog';
-import { CanvasResizeDialog, SizingDialogMode } from './components/CanvasResizeDialog';
-import { ReferenceImageDialog, ReferenceImageConfig } from './components/ReferenceImageDialog';
-import { ExportDialog, ExportFormat } from './components/ExportDialog';
-import {
-  SpritePropertiesDialog,
-  SpritePropertiesUpdate,
-} from './components/SpritePropertiesDialog';
-import { LayerPropertiesDialog } from './components/LayerPropertiesDialog';
-import { AnimationTagDialog } from './components/AnimationTagPopover';
-import { SlicesDialog } from './components/SlicesDialog';
-import { OutlineDialog } from './components/OutlineDialog';
-import { GuideLayoutDialog } from './components/viewport/GuideLayoutDialog';
+import type { CommandPaletteContext } from './components/CommandPalette';
+import type { SizingDialogMode } from './components/CanvasResizeDialog';
+import type { ReferenceImageConfig } from './components/ReferenceImageDialog';
+import type { ExportFormat } from './components/ExportDialog';
+import type { SpritePropertiesUpdate } from './components/SpritePropertiesDialog';
 import { StudioToaster, toast } from './components/ui/toast';
 import { StudioConfirmHost } from './components/ui/alert-dialog';
 import { Layer, FrameTag, ProjectState, ColorMode, Slice, PixelHistoryPatch, ToolType, CanvasGuide } from './types';
 import { MAX_ZOOM, MIN_ZOOM } from './constants';
+import {
+  AppShellLoadingFallback,
+  DialogLoadingFallback,
+  LazyChunkBoundary,
+  lazyWithRetry,
+  scheduleIdlePrefetch,
+} from './utils/lazyLoad';
 
-// Layouts
-import { DesktopLayout } from './components/DesktopLayout';
-import { MobileLayout } from './components/MobileLayout';
+// Lazy Layouts (prevents desktop from downloading motion/react mobile UI and vice versa)
+const DesktopLayout = lazyWithRetry(
+  () => import('./components/DesktopLayout'),
+  'DesktopLayout'
+);
+const MobileLayout = lazyWithRetry(
+  () => import('./components/MobileLayout'),
+  'MobileLayout'
+);
+
+// Lazy Dialogs (loaded on demand when opened)
+const CommandPalette = lazyWithRetry(
+  () => import('./components/CommandPalette'),
+  'CommandPalette'
+);
+const KeyboardShortcutsDialog = lazyWithRetry(
+  () => import('./components/commands/KeyboardShortcutsDialog'),
+  'KeyboardShortcutsDialog'
+);
+const NewProjectDialog = lazyWithRetry(
+  () => import('./components/NewProjectDialog'),
+  'NewProjectDialog'
+);
+const CanvasResizeDialog = lazyWithRetry(
+  () => import('./components/CanvasResizeDialog'),
+  'CanvasResizeDialog'
+);
+const ReferenceImageDialog = lazyWithRetry(
+  () => import('./components/ReferenceImageDialog'),
+  'ReferenceImageDialog'
+);
+const ExportDialog = lazyWithRetry(
+  () => import('./components/ExportDialog'),
+  'ExportDialog'
+);
+const SpritePropertiesDialog = lazyWithRetry(
+  () => import('./components/SpritePropertiesDialog'),
+  'SpritePropertiesDialog'
+);
+const LayerPropertiesDialog = lazyWithRetry(
+  () => import('./components/LayerPropertiesDialog'),
+  'LayerPropertiesDialog'
+);
+const AnimationTagDialog = lazyWithRetry(
+  () => import('./components/AnimationTagPopover'),
+  'AnimationTagDialog'
+);
+const SlicesDialog = lazyWithRetry(
+  () => import('./components/SlicesDialog'),
+  'SlicesDialog'
+);
+const OutlineDialog = lazyWithRetry(
+  () => import('./components/OutlineDialog'),
+  'OutlineDialog'
+);
+const GuideLayoutDialog = lazyWithRetry(
+  () => import('./components/viewport/GuideLayoutDialog'),
+  'GuideLayoutDialog'
+);
 
 // Hooks
 import { useProject, ProjectStateUpdater } from './hooks/useProject';
@@ -173,140 +226,236 @@ const AppDialogs: React.FC<AppDialogsProps> = ({
   return (
     <>
       {isCmdPaletteOpen && (
-        <CommandPalette
-          isOpen={isCmdPaletteOpen}
-          onClose={onCloseCmdPalette}
-          commands={commands}
-          context={commandPaletteContext}
-        />
+        <LazyChunkBoundary
+          label="Command Palette"
+          variant="overlay"
+          resetKey={isCmdPaletteOpen}
+          onDismiss={onCloseCmdPalette}
+          fallback={<DialogLoadingFallback label="Loading commands…" />}
+        >
+          <CommandPalette
+            isOpen={isCmdPaletteOpen}
+            onClose={onCloseCmdPalette}
+            commands={commands}
+            context={commandPaletteContext}
+          />
+        </LazyChunkBoundary>
       )}
 
       {isShortcutsDialogOpen && (
-        <KeyboardShortcutsDialog
-          isOpen={isShortcutsDialogOpen}
-          onClose={onCloseShortcutsDialog}
-          commands={commands}
-        />
+        <LazyChunkBoundary
+          label="Keyboard Shortcuts"
+          variant="overlay"
+          resetKey={isShortcutsDialogOpen}
+          onDismiss={onCloseShortcutsDialog}
+          fallback={<DialogLoadingFallback label="Loading shortcuts…" />}
+        >
+          <KeyboardShortcutsDialog
+            isOpen={isShortcutsDialogOpen}
+            onClose={onCloseShortcutsDialog}
+            commands={commands}
+          />
+        </LazyChunkBoundary>
       )}
 
       {isNewProjectDialogOpen && (
-        <NewProjectDialog
-          isOpen={isNewProjectDialogOpen}
-          onClose={onCloseNewProjectDialog}
-          onCreate={onCreateProject}
-          existingProjectCount={existingProjectCount}
-        />
+        <LazyChunkBoundary
+          label="New Project dialog"
+          variant="overlay"
+          resetKey={isNewProjectDialogOpen}
+          onDismiss={onCloseNewProjectDialog}
+          fallback={<DialogLoadingFallback label="Loading dialog…" />}
+        >
+          <NewProjectDialog
+            isOpen={isNewProjectDialogOpen}
+            onClose={onCloseNewProjectDialog}
+            onCreate={onCreateProject}
+            existingProjectCount={existingProjectCount}
+          />
+        </LazyChunkBoundary>
       )}
 
       {isResizeCanvasDialogOpen && dialogState && (
-        <CanvasResizeDialog
-          isOpen={isResizeCanvasDialogOpen}
-          onClose={onCloseResizeCanvasDialog}
-          currentWidth={dialogState.width}
-          currentHeight={dialogState.height}
-          state={dialogState}
-          initialMode={resizeDialogMode}
-          onResize={onResizeCanvas}
-          onResample={onResampleSprite}
-        />
+        <LazyChunkBoundary
+          label="Resize dialog"
+          variant="overlay"
+          resetKey={isResizeCanvasDialogOpen}
+          onDismiss={onCloseResizeCanvasDialog}
+          fallback={<DialogLoadingFallback label="Loading resize dialog…" />}
+        >
+          <CanvasResizeDialog
+            isOpen={isResizeCanvasDialogOpen}
+            onClose={onCloseResizeCanvasDialog}
+            currentWidth={dialogState.width}
+            currentHeight={dialogState.height}
+            state={dialogState}
+            initialMode={resizeDialogMode}
+            onResize={onResizeCanvas}
+            onResample={onResampleSprite}
+          />
+        </LazyChunkBoundary>
       )}
 
       {isReferenceImageDialogOpen && dialogState && (
-        <ReferenceImageDialog
-          isOpen={isReferenceImageDialogOpen}
-          onClose={onCloseReferenceImageDialog}
-          referenceImage={dialogState.referenceImage}
-          onUpdate={onSetReferenceImage}
-          onPreview={onPreviewReferenceImage}
-          onRevertPreview={onRevertReferenceImage}
-        />
+        <LazyChunkBoundary
+          label="Reference Image dialog"
+          variant="overlay"
+          resetKey={isReferenceImageDialogOpen}
+          onDismiss={onCloseReferenceImageDialog}
+          fallback={<DialogLoadingFallback label="Loading dialog…" />}
+        >
+          <ReferenceImageDialog
+            isOpen={isReferenceImageDialogOpen}
+            onClose={onCloseReferenceImageDialog}
+            referenceImage={dialogState.referenceImage}
+            onUpdate={onSetReferenceImage}
+            onPreview={onPreviewReferenceImage}
+            onRevertPreview={onRevertReferenceImage}
+          />
+        </LazyChunkBoundary>
       )}
 
       {exportDialog.isOpen && dialogState && (
-        <ExportDialog
-          isOpen={exportDialog.isOpen}
-          onClose={onCloseExportDialog}
-          state={dialogState}
-          initialFormat={exportDialog.initialFormat}
-        />
+        <LazyChunkBoundary
+          label="Export dialog"
+          variant="overlay"
+          resetKey={exportDialog.isOpen}
+          onDismiss={onCloseExportDialog}
+          fallback={<DialogLoadingFallback label="Loading exporter…" />}
+        >
+          <ExportDialog
+            isOpen={exportDialog.isOpen}
+            onClose={onCloseExportDialog}
+            state={dialogState}
+            initialFormat={exportDialog.initialFormat}
+          />
+        </LazyChunkBoundary>
       )}
 
       {isSpritePropertiesOpen && dialogState && (
-        <SpritePropertiesDialog
-          isOpen={isSpritePropertiesOpen}
-          onClose={onCloseSpriteProperties}
-          state={dialogState}
-          onUpdateSpriteProperties={onUpdateSpriteProperties}
-          onPreviewSpriteProperties={onPreviewSpriteProperties}
-          onRevertPreview={onRevertSpriteProperties}
-        />
+        <LazyChunkBoundary
+          label="Sprite Properties"
+          variant="overlay"
+          resetKey={isSpritePropertiesOpen}
+          onDismiss={onCloseSpriteProperties}
+          fallback={<DialogLoadingFallback label="Loading properties…" />}
+        >
+          <SpritePropertiesDialog
+            isOpen={isSpritePropertiesOpen}
+            onClose={onCloseSpriteProperties}
+            state={dialogState}
+            onUpdateSpriteProperties={onUpdateSpriteProperties}
+            onPreviewSpriteProperties={onPreviewSpriteProperties}
+            onRevertPreview={onRevertSpriteProperties}
+          />
+        </LazyChunkBoundary>
       )}
 
       {isSlicesOpen && dialogState && (
-        <SlicesDialog
-          isOpen={isSlicesOpen}
-          onClose={onCloseSlices}
-          state={dialogState}
-          onUpdateSlices={onUpdateSlices}
-          onPreviewSlices={onPreviewSlices}
-          onRevertPreview={onRevertSlices}
-        />
+        <LazyChunkBoundary
+          label="Slices dialog"
+          variant="overlay"
+          resetKey={isSlicesOpen}
+          onDismiss={onCloseSlices}
+          fallback={<DialogLoadingFallback label="Loading slices…" />}
+        >
+          <SlicesDialog
+            isOpen={isSlicesOpen}
+            onClose={onCloseSlices}
+            state={dialogState}
+            onUpdateSlices={onUpdateSlices}
+            onPreviewSlices={onPreviewSlices}
+            onRevertPreview={onRevertSlices}
+          />
+        </LazyChunkBoundary>
       )}
 
       {isOutlineDialogOpen && dialogState && (
-        <OutlineDialog
-          isOpen={isOutlineDialogOpen}
-          onClose={onCloseOutlineDialog}
-          state={dialogState}
-          onPreview={onOutlinePreview}
-          onConfirm={onOutlineConfirm}
-          onCancel={onOutlineCancel}
-        />
+        <LazyChunkBoundary
+          label="Outline dialog"
+          variant="overlay"
+          resetKey={isOutlineDialogOpen}
+          onDismiss={onCloseOutlineDialog}
+          fallback={<DialogLoadingFallback label="Loading outline tool…" />}
+        >
+          <OutlineDialog
+            isOpen={isOutlineDialogOpen}
+            onClose={onCloseOutlineDialog}
+            state={dialogState}
+            onPreview={onOutlinePreview}
+            onConfirm={onOutlineConfirm}
+            onCancel={onOutlineCancel}
+          />
+        </LazyChunkBoundary>
       )}
 
       {showModalLayerProperties && layerPropertiesLayer && (
-        <LayerPropertiesDialog
-          isOpen={showModalLayerProperties}
-          onClose={onCloseLayerProperties}
-          layer={layerPropertiesLayer}
-          onUpdateLayer={onUpdateLayer}
-          onPreviewLayer={onPreviewLayer}
-          onRevertPreview={onRevertLayerPreview}
-        />
+        <LazyChunkBoundary
+          label="Layer Properties"
+          variant="overlay"
+          resetKey={showModalLayerProperties}
+          onDismiss={onCloseLayerProperties}
+          fallback={<DialogLoadingFallback label="Loading properties…" />}
+        >
+          <LayerPropertiesDialog
+            isOpen={showModalLayerProperties}
+            onClose={onCloseLayerProperties}
+            layer={layerPropertiesLayer}
+            onUpdateLayer={onUpdateLayer}
+            onPreviewLayer={onPreviewLayer}
+            onRevertPreview={onRevertLayerPreview}
+          />
+        </LazyChunkBoundary>
       )}
 
       {showModalTagProperties && tagPropertiesTag && dialogState && (
-        <AnimationTagDialog
-          isOpen={showModalTagProperties}
-          tag={tagPropertiesTag}
-          isNew={tagPropertiesIsNew}
-          totalFrames={dialogState.frames.length}
-          frames={dialogState.frames}
-          onSave={onSaveTag}
-          onClose={onCloseTagProperties}
-          onDelete={onDeleteTag}
-          onPreviewTag={onPreviewTag}
-          onRevertPreview={onRevertTagPreview}
-        />
+        <LazyChunkBoundary
+          label="Tag Properties"
+          variant="overlay"
+          resetKey={showModalTagProperties}
+          onDismiss={onCloseTagProperties}
+          fallback={<DialogLoadingFallback label="Loading tag editor…" />}
+        >
+          <AnimationTagDialog
+            isOpen={showModalTagProperties}
+            tag={tagPropertiesTag}
+            isNew={tagPropertiesIsNew}
+            totalFrames={dialogState.frames.length}
+            frames={dialogState.frames}
+            onSave={onSaveTag}
+            onClose={onCloseTagProperties}
+            onDelete={onDeleteTag}
+            onPreviewTag={onPreviewTag}
+            onRevertPreview={onRevertTagPreview}
+          />
+        </LazyChunkBoundary>
       )}
 
       {guideDialog.isOpen && dialogState && (
-        <GuideLayoutDialog
-          isOpen={guideDialog.isOpen}
-          onClose={onCloseGuideDialog}
-          spriteWidth={dialogState.width}
-          spriteHeight={dialogState.height}
-          existingGuides={dialogState.guides ?? []}
-          initialMode={guideDialog.mode}
-          editingGuide={
-            guideDialog.editGuideId
-              ? (dialogState.guides ?? []).find((g) => g.id === guideDialog.editGuideId) ?? null
-              : null
-          }
-          defaultOrientation={guideDialog.defaultOrientation}
-          defaultPosition={guideDialog.defaultPosition}
-          onApplyGuides={onUpdateGuides}
-        />
+        <LazyChunkBoundary
+          label="Guide Layout dialog"
+          variant="overlay"
+          resetKey={guideDialog.isOpen}
+          onDismiss={onCloseGuideDialog}
+          fallback={<DialogLoadingFallback label="Loading guides…" />}
+        >
+          <GuideLayoutDialog
+            isOpen={guideDialog.isOpen}
+            onClose={onCloseGuideDialog}
+            spriteWidth={dialogState.width}
+            spriteHeight={dialogState.height}
+            existingGuides={dialogState.guides ?? []}
+            initialMode={guideDialog.mode}
+            editingGuide={
+              guideDialog.editGuideId
+                ? (dialogState.guides ?? []).find((g) => g.id === guideDialog.editGuideId) ?? null
+                : null
+            }
+            defaultOrientation={guideDialog.defaultOrientation}
+            defaultPosition={guideDialog.defaultPosition}
+            onApplyGuides={onUpdateGuides}
+          />
+        </LazyChunkBoundary>
       )}
     </>
   );
@@ -427,6 +576,11 @@ export default function App() {
       window.removeEventListener('dragover', preventFileDropDefault);
       window.removeEventListener('drop', preventFileDropDefault);
     };
+  }, []);
+
+  // Warm the most frequently opened dialogs once initial paint completes and browser is idle.
+  useEffect(() => {
+    return scheduleIdlePrefetch([NewProjectDialog, CommandPalette, ExportDialog], 2000);
   }, []);
 
   const handleOpenFile = () => {
@@ -1073,112 +1227,119 @@ export default function App() {
         dialogState={hasStateDialogOpen ? state : null}
       />
 
-      {isMobile ? (
-        <MobileLayout
-          state={state}
-          updateState={updateState}
-          commands={commands}
-          projectActions={layoutProjectActions}
-          activeProjectId={activeProjectId}
-          tabs={tabs}
-          recentProjects={recentProjects}
-          history={history}
-          historyIndex={historyIndex}
-          lastSavedHistoryIndex={lastSavedHistoryIndex}
-          snapshots={snapshots}
-          comparingSnapshotId={comparingSnapshotId}
-          historyBytes={historyBytes}
-          historySettings={historySettings}
-          canUndo={canUndo}
-          canRedo={canRedo}
-          activeTagPopover={CLOSED_TAG_PROPS}
-          onCloseTagPopover={closeTagPopover}
-          layerPropertiesState={CLOSED_LAYER_PROPS}
-          onCloseLayerProperties={closeLayerProperties}
-          canvasTools={canvasTools}
-          handleFileChange={handleFileChange}
-          fileInputRef={fileInputRef}
-          setMousePos={setCursorMousePos}
-          setDragStartPos={setCursorDragStartPos}
-          selectionSize={selectionSize}
-          onScalePixels={canvasTools.handleScalePixels}
-          fitTrigger={fitTrigger}
-          onZoomIn={handleZoomIn}
-          onZoomOut={handleZoomOut}
-          onZoomReset={handleZoomReset}
-          onZoomFit={handleZoomFit}
-          onQuickCreate={handleQuickCreate}
-          onImportFile={handleImportFile}
-          onImportFiles={handleImportFiles}
-          onAddImageLayers={handleAddImageLayers}
-          onPreviewLayer={handlePreviewLayer}
-          onRevertLayerPreview={handleRevertLayerPreview}
-          onPreviewTag={handlePreviewTag}
-          onRevertTagPreview={handleRevertTagPreview}
-          cropSession={cropSession}
-        />
-      ) : (
-        <DesktopLayout
-          state={state}
-          updateState={updateState}
-          commands={commands}
-          projectActions={layoutProjectActions}
-          activeProjectId={activeProjectId}
-          tabs={tabs}
-          recentProjects={recentProjects}
-          history={history}
-          historyIndex={historyIndex}
-          lastSavedHistoryIndex={lastSavedHistoryIndex}
-          snapshots={snapshots}
-          comparingSnapshotId={comparingSnapshotId}
-          historyBytes={historyBytes}
-          historySettings={historySettings}
-          canUndo={canUndo}
-          canRedo={canRedo}
-          onOpenCommandPalette={openCmdPalette}
-          onOpenShortcutsDialog={openShortcutsDialog}
-          activeTagPopover={isTimelinePaneVisible ? tagPropertiesState : CLOSED_TAG_PROPS}
-          onCloseTagPopover={closeTagPopover}
-          layerPropertiesState={isLayersPaneVisible ? layerPropertiesState : CLOSED_LAYER_PROPS}
-          onCloseLayerProperties={closeLayerProperties}
-          canvasTools={canvasTools}
-          fileSystem={fileSystem}
-          handleFileChange={handleFileChange}
-          fileInputRef={fileInputRef}
-          setMousePos={setCursorMousePos}
-          setDragStartPos={setCursorDragStartPos}
-          selectionSize={selectionSize}
-          layoutActions={layoutActions}
-          slots={layout.slots}
-          floatingPanes={layout.floatingPanes}
-          activePresetId={layout.activePresetId}
-          customPresets={layout.customPresets}
-          workspaceLocked={layout.workspaceLocked}
-          uiVisibilityMode={layout.uiVisibilityMode}
-          layoutVersion={layout.layoutVersion}
-          draggedPane={layout.draggedPane}
-          dragOverSlot={layout.dragOverSlot}
-          dragOverIndex={layout.dragOverIndex}
-          dragOverZone={layout.dragOverZone}
-          onScalePixels={canvasTools.handleScalePixels}
-          fitTrigger={fitTrigger}
-          onZoomIn={handleZoomIn}
-          onZoomOut={handleZoomOut}
-          onZoomReset={handleZoomReset}
-          onZoomFit={handleZoomFit}
-          onSetZoom={handleZoomToLevel}
-          onZoomSelection={handleZoomToSelection}
-          onQuickCreate={handleQuickCreate}
-          onImportFile={handleImportFile}
-          onImportFiles={handleImportFiles}
-          onAddImageLayers={handleAddImageLayers}
-          onPreviewLayer={handlePreviewLayer}
-          onRevertLayerPreview={handleRevertLayerPreview}
-          onPreviewTag={handlePreviewTag}
-          onRevertTagPreview={handleRevertTagPreview}
-          cropSession={cropSession}
-        />
-      )}
+      <LazyChunkBoundary
+        label="Studio workspace"
+        variant="fullscreen"
+        resetKey={isMobile}
+        fallback={<AppShellLoadingFallback />}
+      >
+        {isMobile ? (
+          <MobileLayout
+            state={state}
+            updateState={updateState}
+            commands={commands}
+            projectActions={layoutProjectActions}
+            activeProjectId={activeProjectId}
+            tabs={tabs}
+            recentProjects={recentProjects}
+            history={history}
+            historyIndex={historyIndex}
+            lastSavedHistoryIndex={lastSavedHistoryIndex}
+            snapshots={snapshots}
+            comparingSnapshotId={comparingSnapshotId}
+            historyBytes={historyBytes}
+            historySettings={historySettings}
+            canUndo={canUndo}
+            canRedo={canRedo}
+            activeTagPopover={CLOSED_TAG_PROPS}
+            onCloseTagPopover={closeTagPopover}
+            layerPropertiesState={CLOSED_LAYER_PROPS}
+            onCloseLayerProperties={closeLayerProperties}
+            canvasTools={canvasTools}
+            handleFileChange={handleFileChange}
+            fileInputRef={fileInputRef}
+            setMousePos={setCursorMousePos}
+            setDragStartPos={setCursorDragStartPos}
+            selectionSize={selectionSize}
+            onScalePixels={canvasTools.handleScalePixels}
+            fitTrigger={fitTrigger}
+            onZoomIn={handleZoomIn}
+            onZoomOut={handleZoomOut}
+            onZoomReset={handleZoomReset}
+            onZoomFit={handleZoomFit}
+            onQuickCreate={handleQuickCreate}
+            onImportFile={handleImportFile}
+            onImportFiles={handleImportFiles}
+            onAddImageLayers={handleAddImageLayers}
+            onPreviewLayer={handlePreviewLayer}
+            onRevertLayerPreview={handleRevertLayerPreview}
+            onPreviewTag={handlePreviewTag}
+            onRevertTagPreview={handleRevertTagPreview}
+            cropSession={cropSession}
+          />
+        ) : (
+          <DesktopLayout
+            state={state}
+            updateState={updateState}
+            commands={commands}
+            projectActions={layoutProjectActions}
+            activeProjectId={activeProjectId}
+            tabs={tabs}
+            recentProjects={recentProjects}
+            history={history}
+            historyIndex={historyIndex}
+            lastSavedHistoryIndex={lastSavedHistoryIndex}
+            snapshots={snapshots}
+            comparingSnapshotId={comparingSnapshotId}
+            historyBytes={historyBytes}
+            historySettings={historySettings}
+            canUndo={canUndo}
+            canRedo={canRedo}
+            onOpenCommandPalette={openCmdPalette}
+            onOpenShortcutsDialog={openShortcutsDialog}
+            activeTagPopover={isTimelinePaneVisible ? tagPropertiesState : CLOSED_TAG_PROPS}
+            onCloseTagPopover={closeTagPopover}
+            layerPropertiesState={isLayersPaneVisible ? layerPropertiesState : CLOSED_LAYER_PROPS}
+            onCloseLayerProperties={closeLayerProperties}
+            canvasTools={canvasTools}
+            fileSystem={fileSystem}
+            handleFileChange={handleFileChange}
+            fileInputRef={fileInputRef}
+            setMousePos={setCursorMousePos}
+            setDragStartPos={setCursorDragStartPos}
+            selectionSize={selectionSize}
+            layoutActions={layoutActions}
+            slots={layout.slots}
+            floatingPanes={layout.floatingPanes}
+            activePresetId={layout.activePresetId}
+            customPresets={layout.customPresets}
+            workspaceLocked={layout.workspaceLocked}
+            uiVisibilityMode={layout.uiVisibilityMode}
+            layoutVersion={layout.layoutVersion}
+            draggedPane={layout.draggedPane}
+            dragOverSlot={layout.dragOverSlot}
+            dragOverIndex={layout.dragOverIndex}
+            dragOverZone={layout.dragOverZone}
+            onScalePixels={canvasTools.handleScalePixels}
+            fitTrigger={fitTrigger}
+            onZoomIn={handleZoomIn}
+            onZoomOut={handleZoomOut}
+            onZoomReset={handleZoomReset}
+            onZoomFit={handleZoomFit}
+            onSetZoom={handleZoomToLevel}
+            onZoomSelection={handleZoomToSelection}
+            onQuickCreate={handleQuickCreate}
+            onImportFile={handleImportFile}
+            onImportFiles={handleImportFiles}
+            onAddImageLayers={handleAddImageLayers}
+            onPreviewLayer={handlePreviewLayer}
+            onRevertLayerPreview={handleRevertLayerPreview}
+            onPreviewTag={handlePreviewTag}
+            onRevertTagPreview={handleRevertTagPreview}
+            cropSession={cropSession}
+          />
+        )}
+      </LazyChunkBoundary>
     </div>
   );
 }
