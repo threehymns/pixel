@@ -2,7 +2,7 @@ import React, { useState, useRef, useEffect } from 'react';
 import { CommandPalette, CommandPaletteContext } from './components/CommandPalette';
 import { KeyboardShortcutsDialog } from './components/commands/KeyboardShortcutsDialog';
 import { NewProjectDialog } from './components/NewProjectDialog';
-import { CanvasResizeDialog } from './components/CanvasResizeDialog';
+import { CanvasResizeDialog, SizingDialogMode } from './components/CanvasResizeDialog';
 import { ReferenceImageDialog, ReferenceImageConfig } from './components/ReferenceImageDialog';
 import { ExportDialog, ExportFormat } from './components/ExportDialog';
 import {
@@ -61,8 +61,10 @@ interface AppDialogsProps {
   onCreateProject: any;
   existingProjectCount: number;
   isResizeCanvasDialogOpen: boolean;
+  resizeDialogMode: SizingDialogMode;
   onCloseResizeCanvasDialog: () => void;
   onResizeCanvas: any;
+  onResampleSprite: any;
   isReferenceImageDialogOpen: boolean;
   onCloseReferenceImageDialog: () => void;
   onSetReferenceImage: (config: ReferenceImageConfig | null) => void;
@@ -123,8 +125,10 @@ const AppDialogs: React.FC<AppDialogsProps> = ({
   onCreateProject,
   existingProjectCount,
   isResizeCanvasDialogOpen,
+  resizeDialogMode,
   onCloseResizeCanvasDialog,
   onResizeCanvas,
+  onResampleSprite,
   isReferenceImageDialogOpen,
   onCloseReferenceImageDialog,
   onSetReferenceImage,
@@ -200,7 +204,10 @@ const AppDialogs: React.FC<AppDialogsProps> = ({
           onClose={onCloseResizeCanvasDialog}
           currentWidth={dialogState.width}
           currentHeight={dialogState.height}
+          state={dialogState}
+          initialMode={resizeDialogMode}
           onResize={onResizeCanvas}
+          onResample={onResampleSprite}
         />
       )}
 
@@ -310,6 +317,7 @@ export default function App() {
   const [isShortcutsDialogOpen, setIsShortcutsDialogOpen] = useState(false);
   const [isNewProjectDialogOpen, setIsNewProjectDialogOpen] = useState(false);
   const [isResizeCanvasDialogOpen, setIsResizeCanvasDialogOpen] = useState(false);
+  const [resizeDialogMode, setResizeDialogMode] = useState<SizingDialogMode>('canvas');
   const [isReferenceImageDialogOpen, setIsReferenceImageDialogOpen] = useState(false);
   const [isSpritePropertiesOpen, setIsSpritePropertiesOpen] = useState(false);
   const [isSlicesOpen, setIsSlicesOpen] = useState(false);
@@ -665,7 +673,14 @@ export default function App() {
   };
 
   const openNewProjectDialog = () => setIsNewProjectDialogOpen(true);
-  const openResizeDialog = () => setIsResizeCanvasDialogOpen(true);
+  const openResizeDialog = () => {
+    setResizeDialogMode('canvas');
+    setIsResizeCanvasDialogOpen(true);
+  };
+  const openSpriteSizeDialog = () => {
+    setResizeDialogMode('sprite');
+    setIsResizeCanvasDialogOpen(true);
+  };
   const openReferenceImageDialog = () => setIsReferenceImageDialogOpen(true);
   const openSpritePropertiesDialog = () => setIsSpritePropertiesOpen(true);
   const openSlicesDialog = () => setIsSlicesOpen(true);
@@ -842,6 +857,7 @@ export default function App() {
       setColorMode: handleSetColorModeWithStatus,
       createProject: openNewProjectDialog,
       openResizeDialog,
+      openSpriteSizeDialog,
       openReferenceImageDialog,
       openSpritePropertiesDialog,
       openSlicesDialog,
@@ -1011,8 +1027,10 @@ export default function App() {
         onCreateProject={projectActions.createProject}
         existingProjectCount={isNewProjectDialogOpen ? projects.length : 0}
         isResizeCanvasDialogOpen={isResizeCanvasDialogOpen}
+        resizeDialogMode={resizeDialogMode}
         onCloseResizeCanvasDialog={closeResizeCanvasDialog}
         onResizeCanvas={projectActions.resizeCanvas}
+        onResampleSprite={projectActions.resampleSprite}
         isReferenceImageDialogOpen={isReferenceImageDialogOpen}
         onCloseReferenceImageDialog={closeReferenceImageDialog}
         onSetReferenceImage={projectActions.setReferenceImage}

@@ -38,6 +38,7 @@ export const KEYMAP_PRESET_OVERRIDES: Record<KeymapPresetId, Record<string, stri
     'layer.new': ['mod+shift+n'],
     'layer.mergeDown': ['mod+e'],
     'sprite.resize': ['mod+alt+c'],
+    'sprite.scale': ['mod+alt+i'],
     'tool.select.lasso': ['l'],
     'tool.line': ['shift+l'],
     'view.grid': ["mod+'"],

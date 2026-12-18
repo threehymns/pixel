@@ -45,6 +45,14 @@ import {
 } from '../utils/asepriteWorkerClient';
 import { reconcileToolSettingsTransition } from '../components/tools/toolConfig';
 import {
+  CanvasResizeOptions,
+  RESAMPLE_ALGORITHM_INFO,
+  SpriteResampleOptions,
+  applyCanvasResizeToState,
+  applySpriteResampleToState,
+  clampCanvasDim,
+} from '../utils/documentSizing';
+import {
   computeAdjacentLayerSelection,
   computeQuickOpacity,
   computeStackMoveTarget,
@@ -742,6 +750,10 @@ export function useProject() {
     }
     pendingRecentLoadsRef.current.add(recent.id);
 
+    const finishLoad = () => {
+      pendingRecentLoadsRef.current.delete(recent.id);
+    };
+
     const initialData: ProjectState | null = recent.data || null;
     try {
       let loadedState: ProjectState | null = initialData;
@@ -751,6 +763,7 @@ export function useProject() {
 
       if (!loadedState) {
         console.warn("Could not retrieve project data for:", recent.title);
+        finishLoad();
         return;
       }
 
@@ -776,10 +789,10 @@ export function useProject() {
         }];
       });
       setActiveProjectId(newProjectState.id);
+      finishLoad();
     } catch (e) {
+      finishLoad();
       console.error("Failed to load recent project", e);
-    } finally {
-      pendingRecentLoadsRef.current.delete(recent.id);
     }
   };
 
@@ -926,20 +939,51 @@ export function useProject() {
   const soloSnapshotRef = useRef<
     Map<string, { targetId: string; prevVisibility: Record<string, boolean> }>
   >(new Map());
-  const [, setSoloSnapshotVersion] = useState(0);
-  const bumpSoloVersion = () => setSoloSnapshotVersion((v) => v + 1);
+  const [soloTargetIds, setSoloTargetIds] = useState<Record<string, string>>({});
+  const setProjectSoloTarget = (projectId: string, targetId: string | null) => {
+    setSoloTargetIds((prev) => {
+      if (targetId === null) {
+        if (!(projectId in prev)) return prev;
+        const next = { ...prev };
+        delete next[projectId];
+        return next;
+      }
+      if (prev[projectId] === targetId) return prev;
+      return { ...prev, [projectId]: targetId };
+    });
+  };
   const layerSelectionAnchorRef = useRef<Map<string, string>>(new Map());
   const quickOpacityBufferRef = useRef<QuickOpacityBuffer | null>(null);
 
-  const createProject = (config?: { width: number, height: number, colorMode: ColorMode, title?: string, paletteId?: string }) => {
-    const w = config?.width ?? INITIAL_STATE.width;
-    const h = config?.height ?? INITIAL_STATE.height;
+  const createProject = (config?: {
+    width: number;
+    height: number;
+    colorMode: ColorMode;
+    title?: string;
+    paletteId?: string;
+    backgroundColor?: string | null;
+    pixelRatio?: { width: number; height: number };
+    grid?: { x: number; y: number; width: number; height: number };
+  }) => {
+    const w = clampCanvasDim(config?.width ?? INITIAL_STATE.width, INITIAL_STATE.width);
+    const h = clampCanvasDim(config?.height ?? INITIAL_STATE.height, INITIAL_STATE.height);
     const mode = config?.colorMode ?? INITIAL_STATE.colorMode;
     const title = config?.title?.trim() || `Untitled-${latestRef.current.projects.length + 1}`;
     const chosenPalette = config?.paletteId
       ? INITIAL_STATE.paletteLibrary.find(p => p.id === config.paletteId)
       : undefined;
-    
+    const paletteColors = chosenPalette ? chosenPalette.colors : INITIAL_STATE.palette;
+
+    const layerData: Record<string, PixelGrid> = {};
+    if (config?.backgroundColor) {
+      const fillPixel = resolveColorToPixel(config.backgroundColor, mode, paletteColors);
+      if (fillPixel !== EMPTY_PIXEL) {
+        const bgGrid = createPixelGrid(w * h);
+        bgGrid.fill(fillPixel);
+        layerData['layer-1'] = bgGrid;
+      }
+    }
+
     const id = `project-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const newProject: ProjectState = {
       ...INITIAL_STATE,
@@ -948,14 +992,16 @@ export function useProject() {
       width: w,
       height: h,
       colorMode: mode,
-      palette: chosenPalette ? chosenPalette.colors : INITIAL_STATE.palette,
+      palette: paletteColors,
       activePaletteId: chosenPalette ? chosenPalette.id : INITIAL_STATE.activePaletteId,
       primaryColor: chosenPalette ? (chosenPalette.colors[chosenPalette.colors.length - 1] || '#ffffff') : INITIAL_STATE.primaryColor,
       secondaryColor: chosenPalette ? (chosenPalette.colors[0] || '#000000') : INITIAL_STATE.secondaryColor,
-      layers: [{ id: 'layer-1', name: 'Layer 1', visible: true, locked: false, opacity: 100, blendMode: 'normal' }],
+      layers: [{ id: 'layer-1', name: 'Layer 1', visible: true, locked: false, opacity: 100, blendMode: 'normal', isBackground: Boolean(config?.backgroundColor) || undefined }],
       selectedLayerIds: ['layer-1'],
-      frames: [{ id: 'frame-1', layerData: {} }],
+      frames: [{ id: 'frame-1', layerData }],
       selectedFrameIndices: [0],
+      pixelRatio: config?.pixelRatio ?? INITIAL_STATE.pixelRatio,
+      grid: config?.grid ?? INITIAL_STATE.grid,
       zoom: computeInitialZoom(w, h, 64),
     };
     
@@ -2294,10 +2340,11 @@ export function useProject() {
     let failedCount = 0;
 
     for (const file of imageFiles) {
+      const stripped = file.name.replace(/\.[^/.]+$/, '').trim();
+      const baseName = stripped || 'Layer';
       try {
         const grid = await decodeImageFileFittedToCanvas(file, decodeW, decodeH);
-        const stripped = file.name.replace(/\.[^/.]+$/, '').trim();
-        decoded.push({ file, baseName: stripped || 'Layer', grid });
+        decoded.push({ file, baseName, grid });
       } catch (err) {
         console.error('Failed to decode dropped image layer:', file.name, err);
         failedCount++;
@@ -2613,11 +2660,12 @@ export function useProject() {
       const block = newLayers.filter(l => memberIds.has(l.id));
 
       const idMap = new Map<string, string>();
-      block.forEach(item => {
-        seq++;
+      for (let i = 0; i < block.length; i++) {
+        const item = block[i];
+        seq += 1;
         const prefix = item.type === 'group' ? 'group' : 'layer';
         idMap.set(item.id, `${prefix}-${now}-${seq}-${Math.random().toString(36).slice(2, 6)}`);
-      });
+      }
 
       const clonedBlock: Layer[] = block.map(item => {
         const clonedId = idMap.get(item.id)!;
@@ -2723,7 +2771,7 @@ export function useProject() {
       return;
     }
     if ('visible' in updates) {
-      if (soloSnapshotRef.current.delete(activeProjectId)) bumpSoloVersion();
+      if (soloSnapshotRef.current.delete(activeProjectId)) setProjectSoloTarget(activeProjectId, null);
     }
     updateState(
       { ...state, layers: newLayers },
@@ -2743,7 +2791,7 @@ export function useProject() {
     });
     if (!anyChanged) return;
     if ('visible' in updates) {
-      if (soloSnapshotRef.current.delete(activeProjectId)) bumpSoloVersion();
+      if (soloSnapshotRef.current.delete(activeProjectId)) setProjectSoloTarget(activeProjectId, null);
     }
     updateState(
       { ...state, layers: newLayers },
@@ -2808,7 +2856,7 @@ export function useProject() {
         visible: saved.prevVisibility[l.id] ?? true,
       }));
       soloSnapshotRef.current.delete(activeProjectId);
-      bumpSoloVersion();
+      setProjectSoloTarget(activeProjectId, null);
       updateState({ ...state, layers: restoredLayers }, { action: 'Restore Layer Visibility' });
       return;
     }
@@ -2829,7 +2877,7 @@ export function useProject() {
       });
     }
     soloSnapshotRef.current.set(activeProjectId, { targetId: id, prevVisibility });
-    bumpSoloVersion();
+    setProjectSoloTarget(activeProjectId, id);
 
     const soloedLayers = state.layers.map(l => ({
       ...l,
@@ -2851,7 +2899,7 @@ export function useProject() {
       visible: saved.prevVisibility[l.id] ?? true,
     }));
     soloSnapshotRef.current.delete(activeProjectId);
-    bumpSoloVersion();
+    setProjectSoloTarget(activeProjectId, null);
     updateState({ ...state, layers: restoredLayers }, { action: 'Restore Layer Visibility' });
   };
 
@@ -2859,7 +2907,7 @@ export function useProject() {
     const { activeProjectId, state } = latestRef.current;
     if (activeProjectId === 'home') return;
     if (state.layers.every(l => l.visible)) return;
-    if (soloSnapshotRef.current.delete(activeProjectId)) bumpSoloVersion();
+    if (soloSnapshotRef.current.delete(activeProjectId)) setProjectSoloTarget(activeProjectId, null);
     const newLayers = state.layers.map(l => (l.visible ? l : { ...l, visible: true }));
     updateState({ ...state, layers: newLayers }, { action: 'Show All Layers' });
   };
@@ -3630,7 +3678,7 @@ export function useProject() {
       return { ...frame, layerData: { [newId]: flatGrid } };
     });
 
-    if (soloSnapshotRef.current.delete(activeProjectId)) bumpSoloVersion();
+    if (soloSnapshotRef.current.delete(activeProjectId)) setProjectSoloTarget(activeProjectId, null);
     updateState(
       {
         ...state,
@@ -4097,31 +4145,45 @@ export function useProject() {
   const importPalette = async (file: File) => {
     const { activeProjectId } = latestRef.current;
     if (activeProjectId === 'home') return;
+    const lowerName = file.name.toLowerCase();
+    const baseName = file.name.replace(/\.[^.]+$/, '') || 'Imported Palette';
     try {
-      let colors: string[] = [];
-      let names: Record<number, string> | undefined;
-      const lowerName = file.name.toLowerCase();
-      const baseName = file.name.replace(/\.[^.]+$/, '') || 'Imported Palette';
-      let displayName = baseName;
+      const readPalette = async (): Promise<{
+        colors: string[];
+        names?: Record<number, string>;
+        displayName: string;
+        unsupported?: boolean;
+      }> => {
+        if (lowerName.endsWith('.ase')) {
+          const buffer = await file.arrayBuffer();
+          return { colors: await parseASE(buffer), displayName: baseName };
+        }
+        if (lowerName.endsWith('.gpl')) {
+          const text = await file.text();
+          const parsed = parseGPLWithNames(text);
+          const names = Object.keys(parsed.names).length > 0 ? parsed.names : undefined;
+          return {
+            colors: parsed.colors,
+            names,
+            displayName: parsed.name || baseName,
+          };
+        }
+        if (lowerName.endsWith('.hex') || lowerName.endsWith('.txt')) {
+          const text = await file.text();
+          return { colors: parseHexPalette(text), displayName: baseName };
+        }
+        if (lowerName.endsWith('.png')) {
+          return { colors: await extractColorsFromPNG(file), displayName: baseName };
+        }
+        return { colors: [], displayName: baseName, unsupported: true };
+      };
 
-      if (lowerName.endsWith('.ase')) {
-        const buffer = await file.arrayBuffer();
-        colors = await parseASE(buffer);
-      } else if (lowerName.endsWith('.gpl')) {
-        const text = await file.text();
-        const parsed = parseGPLWithNames(text);
-        colors = parsed.colors;
-        names = Object.keys(parsed.names).length > 0 ? parsed.names : undefined;
-        if (parsed.name) displayName = parsed.name;
-      } else if (lowerName.endsWith('.hex') || lowerName.endsWith('.txt')) {
-        const text = await file.text();
-        colors = parseHexPalette(text);
-      } else if (lowerName.endsWith('.png')) {
-        colors = await extractColorsFromPNG(file);
-      } else {
+      const parsedResult = await readPalette();
+      if (parsedResult.unsupported) {
         toast.error('Unsupported format. Use .gpl, .hex, .ase, or .png');
         return;
       }
+      const { colors, names, displayName } = parsedResult;
       if (colors.length === 0) {
         toast.error('No colors found in palette file.');
         return;
@@ -4665,54 +4727,48 @@ export function useProject() {
     );
   };
 
-  const resizeCanvas = (newWidth: number, newHeight: number, anchor: string = 'cc') => {
-      const { activeProjectId, state: rawState } = latestRef.current;
-      if (activeProjectId === 'home') return;
-      if (newWidth === rawState.width && newHeight === rawState.height) return;
-      const state = ensureProjectHydrated(rawState);
+  const resizeCanvas = (
+    newWidth: number,
+    newHeight: number,
+    anchor: string = 'cc',
+    options?: CanvasResizeOptions
+  ) => {
+    const { activeProjectId, state: rawState } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    const targetW = clampCanvasDim(newWidth, rawState.width);
+    const targetH = clampCanvasDim(newHeight, rawState.height);
+    const hasOffset =
+      (options?.offsetX !== undefined && options.offsetX !== 0) ||
+      (options?.offsetY !== undefined && options.offsetY !== 0);
+    if (targetW === rawState.width && targetH === rawState.height && !hasOffset) return;
 
-      const oldWidth = state.width;
-      const oldHeight = state.height;
+    const state = ensureProjectHydrated(rawState);
+    const nextState = applyCanvasResizeToState(state, targetW, targetH, {
+      ...options,
+      anchor: (options?.anchor ?? anchor) as CanvasResizeOptions['anchor'],
+    });
 
-      const getOffsets = (aw: number, ah: number, nw: number, nh: number, anch: string) => {
-          let ox = 0, oy = 0;
-          if (anch.includes('l')) ox = 0;
-          else if (anch.includes('r')) ox = nw - aw;
-          else ox = Math.floor((nw - aw) / 2);
+    updateState(nextState, { action: `Resize Canvas to ${targetW}×${targetH}` });
+  };
 
-          if (anch.includes('t')) oy = 0;
-          else if (anch.includes('b')) oy = nh - ah;
-          else oy = Math.floor((nh - ah) / 2);
-          
-          return { ox, oy };
-      };
+  const resampleSprite = (
+    newWidth: number,
+    newHeight: number,
+    options: SpriteResampleOptions
+  ) => {
+    const { activeProjectId, state: rawState } = latestRef.current;
+    if (activeProjectId === 'home') return;
+    const targetW = clampCanvasDim(newWidth, rawState.width);
+    const targetH = clampCanvasDim(newHeight, rawState.height);
+    if (targetW === rawState.width && targetH === rawState.height) return;
 
-      const { ox, oy } = getOffsets(oldWidth, oldHeight, newWidth, newHeight, anchor);
+    const state = ensureProjectHydrated(rawState);
+    const nextState = applySpriteResampleToState(state, targetW, targetH, options);
+    const methodLabel = RESAMPLE_ALGORITHM_INFO[options.algorithm].shortLabel;
 
-      const newFrames = state.frames.map(f => {
-          const newLayerData: Record<string, PixelGrid> = {};
-          Object.keys(f.layerData).forEach(lid => {
-              const oldGrid = f.layerData[lid];
-              const newGrid = createPixelGrid(newWidth * newHeight);
-              for (let y = 0; y < oldHeight; y++) {
-                  const ny = y + oy;
-                  if (ny < 0 || ny >= newHeight) continue;
-                  const srcXStart = Math.max(0, -ox);
-                  const srcXEnd = Math.min(oldWidth, newWidth - ox);
-                  if (srcXEnd <= srcXStart) continue;
-                  const srcOff = y * oldWidth + srcXStart;
-                  const dstOff = ny * newWidth + (srcXStart + ox);
-                  newGrid.set(oldGrid.subarray(srcOff, srcOff + (srcXEnd - srcXStart)), dstOff);
-              }
-              newLayerData[lid] = newGrid;
-          });
-          return { ...f, layerData: newLayerData };
-      });
-
-      updateState(
-          { ...state, width: newWidth, height: newHeight, frames: newFrames, selection: null },
-          { action: `Resize Canvas to ${newWidth}x${newHeight}` }
-      );
+    updateState(nextState, {
+      action: `Sprite Size ${targetW}×${targetH} (${methodLabel})`,
+    });
   };
 
   const setReferenceImage = (config: ProjectState['referenceImage']) => {
@@ -5155,15 +5211,18 @@ export function useProject() {
       const clipMask = new Uint8Array(box.w * box.h);
       let nonEmptyCount = 0;
 
-      copyMask.forEachCoord((x, y, idx) => {
-        const localIdx = (y - box!.y) * box!.w + (x - box!.x);
-        if (localIdx >= 0 && localIdx < clipPixels.length) {
+      for (let y = box.y; y < box.y + box.h; y++) {
+        const rowOff = y * width;
+        const localRowOff = (y - box.y) * box.w;
+        for (let x = box.x; x < box.x + box.w; x++) {
+          if (!copyMask.hasCoord(x, y)) continue;
+          const localIdx = localRowOff + (x - box.x);
           clipMask[localIdx] = 1;
-          const val = layerPixels[idx];
+          const val = layerPixels[rowOff + x];
           clipPixels[localIdx] = val;
           if (val !== EMPTY_PIXEL) nonEmptyCount++;
         }
-      });
+      }
 
       if (nonEmptyCount === 0 && !selection) {
         toast.info('Nothing to copy');
@@ -5827,6 +5886,7 @@ export function useProject() {
     downloadImage,
     downloadSpriteSheet,
     resizeCanvas,
+    resampleSprite,
     setReferenceImage,
     setTiled,
     flipPixels,
@@ -5930,7 +5990,7 @@ export function useProject() {
     toggleAlphaLock,
     soloLayer,
     restoreSolo,
-    soloTargetId: soloSnapshotRef.current.get(activeProjectId)?.targetId ?? null,
+    soloTargetId: soloTargetIds[activeProjectId] ?? null,
     showAllLayers,
     cycleBlendMode,
     setQuickOpacity,
@@ -5966,6 +6026,7 @@ export function useProject() {
     downloadImage,
     downloadSpriteSheet,
     resizeCanvas,
+    resampleSprite,
     setReferenceImage,
     setTiled,
     flipPixels,
