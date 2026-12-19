@@ -63,6 +63,7 @@ export interface ExportGifOptions {
   backgroundColor?: string | null;
   transparent?: boolean;
   onProgress?: (percent: number) => void;
+  signal?: AbortSignal;
 }
 
 const collectTargetLayerIds = (
@@ -343,7 +344,15 @@ export const generateGifBlob = async (options: ExportGifOptions): Promise<Blob> 
     backgroundColor,
     transparent = true,
     onProgress,
+    signal,
   } = options;
+
+  const assertNotAborted = () => {
+    if (signal?.aborted) {
+      throw new DOMException('GIF export cancelled', 'AbortError');
+    }
+  };
+  assertNotAborted();
 
   const targetFrames =
     frameIndices && frameIndices.length > 0 ? frameIndices : state.frames.map((_, i) => i);
@@ -366,6 +375,7 @@ export const generateGifBlob = async (options: ExportGifOptions): Promise<Blob> 
 
   try {
     for (let f = 0; f < targetFrames.length; f++) {
+      assertNotAborted();
       const frameIdx = targetFrames[f];
       const frame = state.frames[frameIdx];
       const rawCanvas = renderFrameToCanvas(filteredState, frameIdx);
@@ -404,6 +414,7 @@ export const generateGifBlob = async (options: ExportGifOptions): Promise<Blob> 
     scaledCanvas.height = 0;
   }
 
+  assertNotAborted();
   const gifBytes = await encodeGifAsync(
     width,
     height,
@@ -412,9 +423,82 @@ export const generateGifBlob = async (options: ExportGifOptions): Promise<Blob> 
     allowTransparency,
     onProgress ? (pct) => onProgress(20 + Math.round(pct * 0.8)) : undefined
   );
+  assertNotAborted();
 
   return new Blob([gifBytes.buffer as ArrayBuffer], { type: 'image/gif' });
 };
+
+export interface CanvasPixelStats {
+  hasAnyTransparent: boolean;
+  hasSemiTransparent: boolean;
+  uniqueOpaqueColors: number;
+  capped: boolean;
+}
+
+export const inspectCanvasPixels = (
+  canvas: HTMLCanvasElement,
+  colorCap = 256,
+  maxSamples = 262_144
+): CanvasPixelStats => {
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx || canvas.width <= 0 || canvas.height <= 0) {
+    return {
+      hasAnyTransparent: false,
+      hasSemiTransparent: false,
+      uniqueOpaqueColors: 0,
+      capped: false,
+    };
+  }
+  const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const totalPixels = canvas.width * canvas.height;
+  const stride = Math.max(1, Math.ceil(totalPixels / maxSamples));
+  const seen = new Set<number>();
+  let hasAnyTransparent = false;
+  let hasSemiTransparent = false;
+  let capped = false;
+
+  for (let i = 0; i < totalPixels; i += stride) {
+    const p = i * 4;
+    const a = data[p + 3];
+    if (a === 0) {
+      hasAnyTransparent = true;
+    } else if (a < 255) {
+      hasAnyTransparent = true;
+      hasSemiTransparent = true;
+    }
+    if (a > 0 && !capped) {
+      const rgb = (data[p] << 16) | (data[p + 1] << 8) | data[p + 2];
+      seen.add(rgb);
+      if (seen.size > colorCap) {
+        capped = true;
+      }
+    }
+    if (hasAnyTransparent && hasSemiTransparent && capped) break;
+  }
+
+  return {
+    hasAnyTransparent,
+    hasSemiTransparent,
+    uniqueOpaqueColors: capped ? colorCap : seen.size,
+    capped,
+  };
+};
+
+export const applyBinaryAlphaToCanvas = (canvas: HTMLCanvasElement, threshold = 128): void => {
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx || canvas.width <= 0 || canvas.height <= 0) return;
+  const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const d = imageData.data;
+  for (let p = 3; p < d.length; p += 4) {
+    d[p] = d[p] < threshold ? 0 : 255;
+  }
+  ctx.putImageData(imageData, 0, 0);
+};
+
+export const isAbortError = (err: unknown): boolean =>
+  err instanceof DOMException
+    ? err.name === 'AbortError'
+    : err instanceof Error && err.name === 'AbortError';
 
 export const canvasToBlob = (
   canvas: HTMLCanvasElement,

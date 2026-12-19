@@ -118,6 +118,87 @@ export const buildExportFilename = (options: {
   return `${base}${sliceSuffix}${frameSuffix}${ext}`;
 };
 
+export const getSidecarJsonFilename = (imageFilename: string): string => {
+  const trimmed = imageFilename.trim();
+  if (!trimmed) return 'pixel_art.json';
+  const dotIdx = trimmed.lastIndexOf('.');
+  if (dotIdx > 0) {
+    return `${trimmed.slice(0, dotIdx)}.json`;
+  }
+  return `${trimmed}.json`;
+};
+
+export interface GifTimingAnalysis {
+  totalMs: number;
+  roundedCount: number;
+  clampedCount: number;
+  effectiveDelaysMs: number[];
+}
+
+export const analyzeGifTiming = (options: {
+  frameDurationsMs: readonly (number | undefined)[];
+  timingMode: GifTimingMode;
+  fps: number;
+  speedMultiplier?: number;
+}): GifTimingAnalysis => {
+  const effectiveDelaysMs: number[] = [];
+  let totalMs = 0;
+  let roundedCount = 0;
+  let clampedCount = 0;
+  const speed = Math.max(0.1, Math.min(8, options.speedMultiplier ?? 1));
+
+  for (const rawDuration of options.frameDurationsMs) {
+    const cs = resolveGifFrameDelayCs({
+      frameDurationMs: rawDuration,
+      timingMode: options.timingMode,
+      fps: options.fps,
+      speedMultiplier: speed,
+    });
+    const quantizedMs = cs * 10;
+    effectiveDelaysMs.push(quantizedMs);
+    totalMs += quantizedMs;
+
+    const idealMs =
+      options.timingMode === 'fixed-fps'
+        ? 1000 / Math.max(1, Math.min(50, options.fps))
+        : Math.max(10, rawDuration !== undefined && Number.isFinite(rawDuration) ? rawDuration : DEFAULT_FRAME_DURATION_MS) / speed;
+
+    if (idealMs < 19.5) {
+      clampedCount++;
+    } else if (Math.abs(idealMs - quantizedMs) >= 1) {
+      roundedCount++;
+    }
+  }
+
+  return { totalMs, roundedCount, clampedCount, effectiveDelaysMs };
+};
+
+export const computeExportSavingsPercent = (
+  baselineBytes: number | null,
+  encodedBytes: number | null
+): number | null => {
+  if (
+    baselineBytes === null ||
+    encodedBytes === null ||
+    !Number.isFinite(baselineBytes) ||
+    !Number.isFinite(encodedBytes) ||
+    baselineBytes <= 0
+  ) {
+    return null;
+  }
+  return Math.round(((encodedBytes - baselineBytes) / baselineBytes) * 100);
+};
+
+export const formatSavingsLabel = (
+  baselineBytes: number | null,
+  encodedBytes: number | null
+): string | null => {
+  const delta = computeExportSavingsPercent(baselineBytes, encodedBytes);
+  if (delta === null) return null;
+  if (delta === 0) return '0%';
+  return delta < 0 ? `−${Math.abs(delta)}%` : `+${delta}%`;
+};
+
 export const resolveExportFrameIndices = (options: {
   frameCount: number;
   scope: ExportFrameScope;
@@ -283,22 +364,40 @@ export const computeMaxSafeExportScale = (
   rows: number = 1,
   maxAllowedScale: number = 32,
   borderPadding: number = 0,
-  cellSpacing: number = 0
+  cellSpacing: number = 0,
+  powerOfTwo: boolean = false
 ): number => {
   const safeCols = Math.max(1, cols);
   const safeRows = Math.max(1, rows);
+  const safeMax = Math.max(1, Math.floor(maxAllowedScale));
   const padX =
     Math.max(0, borderPadding) * 2 + Math.max(0, safeCols - 1) * Math.max(0, cellSpacing);
   const padY =
     Math.max(0, borderPadding) * 2 + Math.max(0, safeRows - 1) * Math.max(0, cellSpacing);
   const baseW = Math.max(1, width * safeCols);
   const baseH = Math.max(1, height * safeRows);
+
+  if (powerOfTwo) {
+    for (let s = safeMax; s >= 1; s--) {
+      const sheetW = nextPowerOfTwo(baseW * s + padX);
+      const sheetH = nextPowerOfTwo(baseH * s + padY);
+      if (
+        sheetW <= MAX_EXPORT_EDGE &&
+        sheetH <= MAX_EXPORT_EDGE &&
+        sheetW * sheetH <= MAX_EXPORT_TOTAL_PIXELS
+      ) {
+        return s;
+      }
+    }
+    return 1;
+  }
+
   const availW = Math.max(1, MAX_EXPORT_EDGE - padX);
   const availH = Math.max(1, MAX_EXPORT_EDGE - padY);
   const byEdgeW = Math.floor(availW / baseW);
   const byEdgeH = Math.floor(availH / baseH);
   const byArea = Math.floor(Math.sqrt(MAX_EXPORT_TOTAL_PIXELS / (baseW * baseH)));
-  return Math.max(1, Math.min(maxAllowedScale, byEdgeW, byEdgeH, byArea));
+  return Math.max(1, Math.min(safeMax, byEdgeW, byEdgeH, byArea));
 };
 
 export const generateSpriteSheetJson = (options: {
@@ -309,6 +408,7 @@ export const generateSpriteSheetJson = (options: {
   canvasWidth: number;
   canvasHeight: number;
   jsonFormat: SpriteSheetJsonFormat;
+  colorMode?: 'rgba' | 'indexed';
   tags?: FrameTag[];
   layers?: Layer[];
   slices?: Slice[];
@@ -322,6 +422,7 @@ export const generateSpriteSheetJson = (options: {
     canvasWidth,
     canvasHeight,
     jsonFormat,
+    colorMode,
     tags,
     layers,
     slices,
@@ -428,7 +529,7 @@ export const generateSpriteSheetJson = (options: {
         app: 'PixelForge Studio',
         version: '1.0',
         image: imageFilename,
-        format: 'RGBA8888',
+        format: colorMode === 'indexed' ? 'I8' : 'RGBA8888',
         size: { w: layout.sheetWidth, h: layout.sheetHeight },
         scale: String(scale),
         frameTags,

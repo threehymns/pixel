@@ -6,17 +6,21 @@ import {
   ExportFrameScope,
   ExportLayerScope,
   ExportResamplingMode,
+  GifTimingAnalysis,
   GifTimingMode,
   PixelBounds,
   SpriteSheetJsonFormat,
   SpriteSheetLayout,
   SpriteSheetLayoutMode,
   formatBytes,
+  getSidecarJsonFilename,
 } from '../../utils/exportUtils';
 import { formatDurationCompact } from '../../utils/timelineUtils';
 import {
   AlertCircle,
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   FileCode,
   Plus,
@@ -24,6 +28,7 @@ import {
   Trash2,
 } from '../Icons';
 import { Button, IconButton } from '../ui/button';
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from '../ui/collapsible';
 import { ColorSwatchField } from '../ui/color-picker';
 import { Field, FieldDescription, FieldLabel } from '../ui/field';
 import { Input, InputGroup } from '../ui/input';
@@ -39,6 +44,8 @@ import { Separator } from '../ui/separator';
 import { CustomSlider } from '../ui/slider';
 import { Switch } from '../ui/switch';
 import { Toggle, ToggleGroup } from '../ui/toggle';
+import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip';
+import { cn } from '../../lib/utils';
 import { ExportPreset } from './exportPresets';
 
 const SCALE_PRESETS = [1, 2, 4, 8, 16, 32] as const;
@@ -98,6 +105,7 @@ export interface ExportSettingsPanelProps {
   onGifLoopModeChange: (val: 'infinite' | 'once' | 'custom') => void;
   gifCustomLoopCount: number;
   onGifCustomLoopCountChange: (val: number) => void;
+  gifTimingAnalysis: GifTimingAnalysis;
   sheetLayout: SpriteSheetLayoutMode;
   onSheetLayoutChange: (val: SpriteSheetLayoutMode) => void;
   sheetColumns: number;
@@ -114,14 +122,30 @@ export interface ExportSettingsPanelProps {
   onSheetIncludeJsonChange: (val: boolean) => void;
   sheetJsonFormat: SpriteSheetJsonFormat;
   onSheetJsonFormatChange: (val: SpriteSheetJsonFormat) => void;
+  sheetJsonContent: string;
   sheetJsonBytes: number;
+  showJsonPreview: boolean;
+  onShowJsonPreviewChange: (open: boolean) => void;
   onCopySheetJson: () => void;
   copiedJson: boolean;
   bounds: PixelBounds;
   sheetLayoutMetrics: SpriteSheetLayout;
   targetFrames: number[];
-  totalGifDurationMs: number;
 }
+
+const SectionCard: React.FC<{ className?: string; children: React.ReactNode }> = ({
+  className,
+  children,
+}) => (
+  <div
+    className={cn(
+      'flex flex-col gap-3 rounded-lg border border-border bg-muted/20 p-3',
+      className
+    )}
+  >
+    {children}
+  </div>
+);
 
 export const ExportSettingsPanel: React.FC<ExportSettingsPanelProps> = ({
   state,
@@ -169,6 +193,7 @@ export const ExportSettingsPanel: React.FC<ExportSettingsPanelProps> = ({
   onGifLoopModeChange,
   gifCustomLoopCount,
   onGifCustomLoopCountChange,
+  gifTimingAnalysis,
   sheetLayout,
   onSheetLayoutChange,
   sheetColumns,
@@ -185,13 +210,15 @@ export const ExportSettingsPanel: React.FC<ExportSettingsPanelProps> = ({
   onSheetIncludeJsonChange,
   sheetJsonFormat,
   onSheetJsonFormatChange,
+  sheetJsonContent,
   sheetJsonBytes,
+  showJsonPreview,
+  onShowJsonPreviewChange,
   onCopySheetJson,
   copiedJson,
   bounds,
   sheetLayoutMetrics,
   targetFrames,
-  totalGifDurationMs,
 }) => {
   const [presetPopoverOpen, setPresetPopoverOpen] = useState(false);
   const [newPresetName, setNewPresetName] = useState('');
@@ -203,6 +230,7 @@ export const ExportSettingsPanel: React.FC<ExportSettingsPanelProps> = ({
   const hasMultipleSelectedFrames = state.selectedFrameIndices.length > 1;
   const activePreset = presets.find((p) => p.id === activePresetId);
   const isCustomPresetActive = Boolean(activePreset && !activePreset.builtIn);
+  const sidecarJsonName = getSidecarJsonFilename(resolvedFilename);
 
   const presetOptions: StudioSelectOption[] = [
     { value: 'custom', label: 'Custom settings' },
@@ -252,7 +280,8 @@ export const ExportSettingsPanel: React.FC<ExportSettingsPanelProps> = ({
     { value: 'packed', label: 'Compact Packed Grid' },
   ];
 
-  const handleSavePreset = () => {
+  const handleSavePreset = (e?: React.FormEvent) => {
+    e?.preventDefault();
     const trimmed = newPresetName.trim();
     if (!trimmed) return;
     onSaveCustomPreset(trimmed);
@@ -260,107 +289,119 @@ export const ExportSettingsPanel: React.FC<ExportSettingsPanelProps> = ({
     setPresetPopoverOpen(false);
   };
 
-  return (
-    <div className="flex flex-col gap-4 pr-1">
-      <div className="flex items-end gap-1.5">
-        <Field className="min-w-0 flex-1">
-          <FieldLabel>Export Preset</FieldLabel>
-          <StudioSelect
-            aria-label="Export preset"
-            value={activePresetId}
-            options={presetOptions}
-            onValueChange={onApplyPreset}
-          />
-        </Field>
-        <Popover open={presetPopoverOpen} onOpenChange={setPresetPopoverOpen}>
-          <PopoverTrigger
-            render={
-              <IconButton
-                variant="outline"
-                size="md"
-                aria-label="Save current export settings as preset"
-                title="Save preset"
-              />
-            }
-          >
-            <Plus className="h-3.5 w-3.5" />
-          </PopoverTrigger>
-          <PopoverContent align="end" className="w-64 p-3">
-            <div className="flex flex-col gap-2">
-              <Field>
-                <FieldLabel>Preset Name</FieldLabel>
-                <Input
-                  aria-label="New export preset name"
-                  value={newPresetName}
-                  onChange={(e) => setNewPresetName(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      handleSavePreset();
-                    }
-                  }}
-                  placeholder="e.g., Godot 2x Atlas"
-                />
-              </Field>
-              <div className="flex justify-end gap-1.5">
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  onClick={() => setPresetPopoverOpen(false)}
-                >
-                  Cancel
-                </Button>
-                <Button
-                  variant="primary"
-                  size="xs"
-                  disabled={!newPresetName.trim()}
-                  onClick={handleSavePreset}
-                >
-                  Save Preset
-                </Button>
-              </div>
-            </div>
-          </PopoverContent>
-        </Popover>
-        {isCustomPresetActive && (
-          <IconButton
-            variant="outline"
-            size="md"
-            aria-label="Delete saved export preset"
-            title="Delete saved preset"
-            onClick={() => onDeleteCustomPreset(activePresetId)}
-          >
-            <Trash2 className="h-3.5 w-3.5 text-destructive" />
-          </IconButton>
-        )}
-      </div>
+  const extDotIdx = resolvedFilename.lastIndexOf('.');
+  const extensionLabel = extDotIdx >= 0 ? resolvedFilename.slice(extDotIdx) : '';
+  const jsonLineCount = sheetJsonContent ? sheetJsonContent.split('\n').length : 0;
 
-      <Field>
-        <FieldLabel>File Name</FieldLabel>
-        <InputGroup className="pr-2">
-          <Input
-            aria-label="Export file name"
-            value={filename}
-            onChange={(e) => onFilenameChange(e.target.value)}
-            placeholder="pixel_art"
-            className="h-full border-0 bg-transparent px-0 focus-visible:ring-0"
-          />
-          <span className="shrink-0 truncate max-w-[140px] font-mono text-[11px] text-muted-foreground">
-            {resolvedFilename.slice(Math.max(0, resolvedFilename.lastIndexOf('.')))}
-          </span>
-        </InputGroup>
-        <FieldDescription className="font-mono text-[10px] truncate">
-          Output: {resolvedFilename}
-          {format === 'spritesheet' && sheetIncludeJson
-            ? ` + ${resolvedFilename.replace(/\.png$/i, '.json')}`
-            : ''}
-        </FieldDescription>
-      </Field>
+  return (
+    <div className="flex flex-col gap-3 pr-1 pb-2">
+      <SectionCard>
+        <div className="flex items-end gap-1.5">
+          <Field className="min-w-0 flex-1">
+            <FieldLabel>Export Preset</FieldLabel>
+            <StudioSelect
+              aria-label="Export preset"
+              value={activePresetId}
+              options={presetOptions}
+              onValueChange={onApplyPreset}
+            />
+          </Field>
+          <Popover open={presetPopoverOpen} onOpenChange={setPresetPopoverOpen}>
+            <Tooltip delay={400}>
+              <TooltipTrigger
+                render={
+                  <PopoverTrigger
+                    render={
+                      <IconButton
+                        variant="outline"
+                        size="md"
+                        aria-label="Save current export settings as preset"
+                      />
+                    }
+                  />
+                }
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              </TooltipTrigger>
+              <TooltipContent side="top">Save custom preset</TooltipContent>
+            </Tooltip>
+            <PopoverContent align="end" className="w-64 p-3">
+              <form onSubmit={handleSavePreset} className="flex flex-col gap-2.5">
+                <Field>
+                  <FieldLabel>Preset Name</FieldLabel>
+                  <Input
+                    aria-label="New export preset name"
+                    value={newPresetName}
+                    onChange={(e) => setNewPresetName(e.target.value)}
+                    placeholder="e.g., Godot 2x Atlas"
+                    autoFocus
+                  />
+                </Field>
+                <div className="flex justify-end gap-1.5">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => setPresetPopoverOpen(false)}
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="xs"
+                    disabled={!newPresetName.trim()}
+                  >
+                    Save Preset
+                  </Button>
+                </div>
+              </form>
+            </PopoverContent>
+          </Popover>
+          {isCustomPresetActive && (
+            <Tooltip delay={400}>
+              <TooltipTrigger
+                render={
+                  <IconButton
+                    variant="outline"
+                    size="md"
+                    aria-label="Delete saved export preset"
+                    onClick={() => onDeleteCustomPreset(activePresetId)}
+                  />
+                }
+              >
+                <Trash2 className="h-3.5 w-3.5 text-destructive" aria-hidden="true" />
+              </TooltipTrigger>
+              <TooltipContent side="top">Delete saved preset</TooltipContent>
+            </Tooltip>
+          )}
+        </div>
+
+        <Field>
+          <FieldLabel>File Name</FieldLabel>
+          <InputGroup className="pr-2">
+            <Input
+              aria-label="Export file name"
+              value={filename}
+              onChange={(e) => onFilenameChange(e.target.value)}
+              placeholder="pixel_art"
+              className="h-full border-0 bg-transparent px-0 focus-visible:border-transparent focus-visible:ring-0"
+            />
+            <span className="shrink-0 max-w-[140px] truncate font-mono text-[11px] text-muted-foreground">
+              {extensionLabel}
+            </span>
+          </InputGroup>
+          <FieldDescription className="truncate font-mono text-[10px]">
+            Output: {resolvedFilename}
+            {format === 'spritesheet' && sheetIncludeJson ? ` + ${sidecarJsonName}` : ''}
+          </FieldDescription>
+        </Field>
+      </SectionCard>
 
       {format === 'aseprite' ? (
-        <div className="flex flex-col gap-3 rounded-lg border border-border bg-muted/30 p-3.5">
+        <SectionCard className="bg-card/60">
           <div className="flex items-start gap-2.5">
-            <Sparkles className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+            <Sparkles className="mt-0.5 h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
             <div className="space-y-1">
               <div className="text-xs font-semibold text-foreground">
                 Native Aseprite Binary (.aseprite)
@@ -372,34 +413,32 @@ export const ExportSettingsPanel: React.FC<ExportSettingsPanelProps> = ({
             </div>
           </div>
           <Separator />
-          <div className="grid grid-cols-2 gap-2 font-mono text-[11px]">
-            <div className="flex items-center justify-between rounded bg-background/70 px-2 py-1">
+          <div className="grid grid-cols-2 gap-2 font-mono text-[11px] tabular-nums">
+            <div className="flex items-center justify-between rounded-md border border-border/60 bg-background/70 px-2.5 py-1.5">
               <span className="text-muted-foreground">Canvas</span>
               <span className="text-foreground">
                 {state.width}×{state.height}
               </span>
             </div>
-            <div className="flex items-center justify-between rounded bg-background/70 px-2 py-1">
+            <div className="flex items-center justify-between rounded-md border border-border/60 bg-background/70 px-2.5 py-1.5">
               <span className="text-muted-foreground">Mode</span>
-              <span className="text-foreground uppercase">{state.colorMode}</span>
+              <span className="uppercase text-foreground">{state.colorMode}</span>
             </div>
-            <div className="flex items-center justify-between rounded bg-background/70 px-2 py-1">
+            <div className="flex items-center justify-between rounded-md border border-border/60 bg-background/70 px-2.5 py-1.5">
               <span className="text-muted-foreground">Layers</span>
               <span className="text-foreground">{state.layers.length}</span>
             </div>
-            <div className="flex items-center justify-between rounded bg-background/70 px-2 py-1">
+            <div className="flex items-center justify-between rounded-md border border-border/60 bg-background/70 px-2.5 py-1.5">
               <span className="text-muted-foreground">Frames / Tags</span>
               <span className="text-foreground">
                 {state.frames.length} / {tags.length}
               </span>
             </div>
           </div>
-        </div>
+        </SectionCard>
       ) : (
         <>
-          <Separator />
-
-          <div className="flex flex-col gap-3">
+          <SectionCard>
             <Field>
               <FieldLabel>Layer Scope</FieldLabel>
               <SegmentedControl<ExportLayerScope>
@@ -474,9 +513,7 @@ export const ExportSettingsPanel: React.FC<ExportSettingsPanelProps> = ({
                 <div className="flex flex-col gap-2">
                   <div className="flex items-end gap-2">
                     <Field className="flex-1">
-                      <FieldLabel>
-                        Frame to Export (1–{state.frames.length})
-                      </FieldLabel>
+                      <FieldLabel>Frame to Export (1–{state.frames.length})</FieldLabel>
                       <StudioNumberInput
                         aria-label="Frame number to export"
                         value={singleFrameIndex + 1}
@@ -500,26 +537,23 @@ export const ExportSettingsPanel: React.FC<ExportSettingsPanelProps> = ({
                       Current (#{state.activeFrameIndex + 1})
                     </Button>
                   </div>
-                  <div className="flex items-center justify-between rounded-md border border-border bg-muted/20 px-2.5 py-1.5">
-                    <span className="text-xs text-muted-foreground">
+                  <Field className="flex-row items-center justify-between gap-3 rounded-md border border-border bg-background/50 px-2.5 py-2">
+                    <FieldLabel className="cursor-pointer text-xs font-normal text-muted-foreground">
                       Append frame number suffix (_f{singleFrameIndex + 1})
-                    </span>
+                    </FieldLabel>
                     <Switch
-                      aria-label="Append frame number suffix to filename"
                       checked={includeFrameNumber}
                       onCheckedChange={onIncludeFrameNumberChange}
                     />
-                  </div>
+                  </Field>
                 </div>
               )}
-          </div>
+          </SectionCard>
 
-          <Separator />
-
-          <div className="flex flex-col gap-3">
-            <div className="flex items-center justify-between">
-              <FieldLabel>Scale & Resampling</FieldLabel>
-              <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+          <SectionCard>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-muted-foreground">Scale & Resampling</span>
+              <span className="font-mono text-[11px] tabular-nums text-foreground">
                 {bounds.w * scale} × {bounds.h * scale} px
                 {format === 'spritesheet' ? ' / cell' : ''}
               </span>
@@ -545,19 +579,31 @@ export const ExportSettingsPanel: React.FC<ExportSettingsPanelProps> = ({
                 }}
                 className="flex-1"
               >
-                {SCALE_PRESETS.map((preset) => (
-                  <Toggle
-                    key={preset}
-                    value={String(preset)}
-                    variant="solid"
-                    size="xs"
-                    disabled={preset > maxSafeScale}
-                    aria-label={`Scale ${preset}x`}
-                    className="flex-1 font-mono text-[11px]"
-                  >
-                    {preset}×
-                  </Toggle>
-                ))}
+                {SCALE_PRESETS.map((preset) => {
+                  const exceedsLimit = preset > maxSafeScale;
+                  const toggle = (
+                    <Toggle
+                      key={preset}
+                      value={String(preset)}
+                      variant="solid"
+                      size="xs"
+                      disabled={exceedsLimit}
+                      aria-label={`Scale ${preset}x`}
+                      className="flex-1 font-mono text-[11px]"
+                    >
+                      {preset}×
+                    </Toggle>
+                  );
+                  if (!exceedsLimit) return toggle;
+                  return (
+                    <Tooltip key={preset} delay={250}>
+                      <TooltipTrigger render={toggle} />
+                      <TooltipContent side="top">
+                        Exceeds browser canvas limit (max {maxSafeScale}×)
+                      </TooltipContent>
+                    </Tooltip>
+                  );
+                })}
               </ToggleGroup>
 
               <div className="w-24 shrink-0">
@@ -578,7 +624,12 @@ export const ExportSettingsPanel: React.FC<ExportSettingsPanelProps> = ({
 
             <div className="grid grid-cols-2 gap-2">
               <Field>
-                <FieldLabel>Target Width</FieldLabel>
+                <div className="flex items-center justify-between gap-1">
+                  <FieldLabel>Target Width</FieldLabel>
+                  <span className="font-mono text-[10px] text-muted-foreground/75">
+                    {bounds.w}×N
+                  </span>
+                </div>
                 <StudioNumberInput
                   aria-label="Target cell width in pixels"
                   value={bounds.w * scale}
@@ -596,7 +647,12 @@ export const ExportSettingsPanel: React.FC<ExportSettingsPanelProps> = ({
                 />
               </Field>
               <Field>
-                <FieldLabel>Target Height</FieldLabel>
+                <div className="flex items-center justify-between gap-1">
+                  <FieldLabel>Target Height</FieldLabel>
+                  <span className="font-mono text-[10px] text-muted-foreground/75">
+                    {bounds.h}×N
+                  </span>
+                </div>
                 <StudioNumberInput
                   aria-label="Target cell height in pixels"
                   value={bounds.h * scale}
@@ -616,11 +672,12 @@ export const ExportSettingsPanel: React.FC<ExportSettingsPanelProps> = ({
             </div>
 
             {maxSafeScale < 32 && (
-              <div className="flex items-start gap-1.5 rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
-                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <div className="flex items-start gap-1.5 rounded-md border border-warning/35 bg-warning/10 px-2.5 py-1.5 text-[11px] text-warning">
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <span>
                   Scale capped at <strong className="font-mono">{maxSafeScale}×</strong> to stay
-                  within browser canvas memory limits (16,384 px / 64 MP).
+                  within browser canvas limits (16,384 px / 64 MP
+                  {format === 'spritesheet' && sheetPowerOfTwo ? ' incl. POT padding' : ''}).
                 </span>
               </div>
             )}
@@ -639,11 +696,10 @@ export const ExportSettingsPanel: React.FC<ExportSettingsPanelProps> = ({
                 </SegmentedControlItem>
               </SegmentedControl>
             </Field>
-          </div>
+          </SectionCard>
 
           {(format === 'webp' || format === 'jpeg') && (
-            <>
-              <Separator />
+            <SectionCard>
               <Field>
                 <div className="flex items-center justify-between">
                   <FieldLabel>{format === 'webp' ? 'WebP Quality' : 'JPEG Quality'}</FieldLabel>
@@ -675,13 +731,14 @@ export const ExportSettingsPanel: React.FC<ExportSettingsPanelProps> = ({
                     />
                   </div>
                 </div>
+                <FieldDescription>
+                  Preview shows live encoded {format.toUpperCase()} compression artifacts.
+                </FieldDescription>
               </Field>
-            </>
+            </SectionCard>
           )}
 
-          <Separator />
-
-          <div className="flex flex-col gap-2.5">
+          <SectionCard>
             <Field>
               <FieldLabel>Background Matte</FieldLabel>
               <SegmentedControl<'transparent' | 'solid'>
@@ -721,178 +778,181 @@ export const ExportSettingsPanel: React.FC<ExportSettingsPanelProps> = ({
                     const chosen = next[0];
                     if (chosen) onBgColorChange(chosen);
                   }}
-                  className="flex-wrap"
+                  className="flex-wrap gap-1"
                 >
                   {QUICK_BG_COLORS.map((swatch) => (
-                    <Toggle
-                      key={swatch.hex}
-                      value={swatch.hex}
-                      variant="tint"
-                      size="icon-sm"
-                      aria-label={`Set background to ${swatch.name}`}
-                      className="p-0.5"
-                    >
-                      <span
-                        className="h-4 w-4 rounded-xs border border-border-strong"
-                        style={{ backgroundColor: swatch.hex }}
-                      />
-                    </Toggle>
+                    <Tooltip key={swatch.hex} delay={350}>
+                      <TooltipTrigger
+                        render={
+                          <Toggle
+                            value={swatch.hex}
+                            variant="tint"
+                            size="icon-sm"
+                            aria-label={`Set background to ${swatch.name}`}
+                            className="p-0.5 data-[pressed]:ring-2 data-[pressed]:ring-primary data-[pressed]:ring-offset-1 data-[pressed]:ring-offset-card"
+                          />
+                        }
+                      >
+                        <span
+                          aria-hidden="true"
+                          className="h-4 w-4 rounded-[3px] border border-border-strong shadow-[inset_0_0_0_1px_rgba(0,0,0,0.25)]"
+                          style={{ backgroundColor: swatch.hex }}
+                        />
+                      </TooltipTrigger>
+                      <TooltipContent side="top">{swatch.name}</TooltipContent>
+                    </Tooltip>
                   ))}
                 </ToggleGroup>
               </div>
             )}
-          </div>
+          </SectionCard>
 
           {format === 'gif' && (
-            <>
-              <Separator />
-              <div className="flex flex-col gap-3">
+            <SectionCard>
+              <Field>
+                <div className="flex items-center justify-between">
+                  <FieldLabel>Frame Timing Source</FieldLabel>
+                  <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                    {targetFrames.length}f · {formatDurationCompact(gifTimingAnalysis.totalMs)}
+                  </span>
+                </div>
+                <SegmentedControl<GifTimingMode>
+                  aria-label="GIF frame timing source"
+                  value={gifTimingMode}
+                  onValueChange={(next) => next && onGifTimingModeChange(next)}
+                >
+                  <SegmentedControlIndicator />
+                  <SegmentedControlItem value="timeline">Timeline Durations</SegmentedControlItem>
+                  <SegmentedControlItem value="fixed-fps">Fixed FPS</SegmentedControlItem>
+                </SegmentedControl>
+              </Field>
+
+              {gifTimingMode === 'timeline' ? (
+                <Field>
+                  <FieldLabel>Playback Speed Multiplier</FieldLabel>
+                  <ToggleGroup
+                    deselectable={false}
+                    aria-label="GIF playback speed multiplier"
+                    value={[String(gifSpeed)]}
+                    onValueChange={(next) => {
+                      const chosen = next[0];
+                      if (chosen) onGifSpeedChange(Number(chosen));
+                    }}
+                    className="w-full"
+                  >
+                    {SPEED_PRESETS.map((spd) => (
+                      <Toggle
+                        key={spd}
+                        value={String(spd)}
+                        variant="solid"
+                        size="xs"
+                        aria-label={`Speed ${spd}x`}
+                        className="flex-1 font-mono"
+                      >
+                        {spd}×
+                      </Toggle>
+                    ))}
+                  </ToggleGroup>
+                </Field>
+              ) : (
                 <Field>
                   <div className="flex items-center justify-between">
-                    <FieldLabel>Frame Timing Source</FieldLabel>
-                    <span className="font-mono text-[11px] text-muted-foreground">
-                      {targetFrames.length}f • {formatDurationCompact(totalGifDurationMs)}
+                    <FieldLabel>Fixed Frame Rate</FieldLabel>
+                    <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                      {Math.max(20, Math.round(1000 / Math.max(1, gifFps)))} ms/frame
                     </span>
                   </div>
-                  <SegmentedControl<GifTimingMode>
-                    aria-label="GIF frame timing source"
-                    value={gifTimingMode}
-                    onValueChange={(next) => next && onGifTimingModeChange(next)}
+                  <ToggleGroup
+                    deselectable={false}
+                    aria-label="GIF frame rate presets"
+                    value={
+                      FPS_PRESETS.includes(gifFps as (typeof FPS_PRESETS)[number])
+                        ? [String(gifFps)]
+                        : []
+                    }
+                    onValueChange={(next) => {
+                      const chosen = next[0];
+                      if (chosen) onGifFpsChange(Number(chosen));
+                    }}
+                    className="w-full"
                   >
-                    <SegmentedControlIndicator />
-                    <SegmentedControlItem value="timeline">Timeline Durations</SegmentedControlItem>
-                    <SegmentedControlItem value="fixed-fps">Fixed FPS</SegmentedControlItem>
-                  </SegmentedControl>
-                </Field>
-
-                {gifTimingMode === 'timeline' ? (
-                  <Field>
-                    <FieldLabel>Playback Speed Multiplier</FieldLabel>
-                    <ToggleGroup
-                      deselectable={false}
-                      aria-label="GIF playback speed multiplier"
-                      value={[String(gifSpeed)]}
-                      onValueChange={(next) => {
-                        const chosen = next[0];
-                        if (chosen) onGifSpeedChange(Number(chosen));
-                      }}
-                      className="w-full"
-                    >
-                      {SPEED_PRESETS.map((spd) => (
-                        <Toggle
-                          key={spd}
-                          value={String(spd)}
-                          variant="solid"
-                          size="xs"
-                          aria-label={`Speed ${spd}x`}
-                          className="flex-1 font-mono"
-                        >
-                          {spd}×
-                        </Toggle>
-                      ))}
-                    </ToggleGroup>
-                  </Field>
-                ) : (
-                  <Field>
-                    <div className="flex items-center justify-between">
-                      <FieldLabel>Fixed Frame Rate</FieldLabel>
-                      <span className="font-mono text-[11px] text-muted-foreground">
-                        {Math.max(20, Math.round(1000 / Math.max(1, gifFps)))} ms/frame
-                      </span>
-                    </div>
-                    <ToggleGroup
-                      deselectable={false}
-                      aria-label="GIF frame rate presets"
-                      value={
-                        FPS_PRESETS.includes(gifFps as (typeof FPS_PRESETS)[number])
-                          ? [String(gifFps)]
-                          : []
-                      }
-                      onValueChange={(next) => {
-                        const chosen = next[0];
-                        if (chosen) onGifFpsChange(Number(chosen));
-                      }}
-                      className="w-full"
-                    >
-                      {FPS_PRESETS.map((f) => (
-                        <Toggle
-                          key={f}
-                          value={String(f)}
-                          variant="solid"
-                          size="xs"
-                          aria-label={`${f} FPS`}
-                          className="flex-1 font-mono"
-                        >
-                          {f}
-                        </Toggle>
-                      ))}
-                    </ToggleGroup>
-                    <div className="flex items-center gap-2.5 pt-1">
-                      <CustomSlider
-                        aria-label="GIF frames per second"
+                    {FPS_PRESETS.map((f) => (
+                      <Toggle
+                        key={f}
+                        value={String(f)}
+                        variant="solid"
+                        size="xs"
+                        aria-label={`${f} FPS`}
+                        className="flex-1 font-mono"
+                      >
+                        {f}
+                      </Toggle>
+                    ))}
+                  </ToggleGroup>
+                  <div className="flex items-center gap-2.5 pt-1">
+                    <CustomSlider
+                      aria-label="GIF frames per second"
+                      value={gifFps}
+                      onValueChange={onGifFpsChange}
+                      min={1}
+                      max={50}
+                      step={1}
+                      className="flex-1"
+                    />
+                    <div className="w-24 shrink-0">
+                      <StudioNumberInput
+                        aria-label="GIF frames per second value"
                         value={gifFps}
-                        onValueChange={onGifFpsChange}
                         min={1}
                         max={50}
                         step={1}
-                        className="flex-1"
+                        suffix="fps"
+                        onValueChange={(val) =>
+                          onGifFpsChange(Math.max(1, Math.min(50, Math.round(val))))
+                        }
                       />
-                      <div className="w-24 shrink-0">
-                        <StudioNumberInput
-                          aria-label="GIF frames per second value"
-                          value={gifFps}
-                          min={1}
-                          max={50}
-                          step={1}
-                          suffix="fps"
-                          onValueChange={(val) =>
-                            onGifFpsChange(Math.max(1, Math.min(50, Math.round(val))))
-                          }
-                        />
-                      </div>
                     </div>
-                  </Field>
-                )}
-
-                <Field>
-                  <FieldLabel>Loop Playback</FieldLabel>
-                  <div className="flex items-center gap-2">
-                    <SegmentedControl<'infinite' | 'once' | 'custom'>
-                      aria-label="GIF loop behavior"
-                      value={gifLoopMode}
-                      onValueChange={(next) => next && onGifLoopModeChange(next)}
-                      className="flex-1"
-                    >
-                      <SegmentedControlIndicator />
-                      <SegmentedControlItem value="infinite">Infinite</SegmentedControlItem>
-                      <SegmentedControlItem value="once">Once</SegmentedControlItem>
-                      <SegmentedControlItem value="custom">Custom</SegmentedControlItem>
-                    </SegmentedControl>
-                    {gifLoopMode === 'custom' && (
-                      <div className="w-24 shrink-0">
-                        <StudioNumberInput
-                          aria-label="Custom GIF loop count"
-                          value={gifCustomLoopCount}
-                          min={1}
-                          max={999}
-                          step={1}
-                          suffix="×"
-                          onValueChange={(val) =>
-                            onGifCustomLoopCountChange(Math.max(1, Math.min(999, Math.round(val))))
-                          }
-                        />
-                      </div>
-                    )}
                   </div>
                 </Field>
-              </div>
-            </>
+              )}
+
+              <Field>
+                <FieldLabel>Loop Playback</FieldLabel>
+                <div className="flex items-center gap-2">
+                  <SegmentedControl<'infinite' | 'once' | 'custom'>
+                    aria-label="GIF loop behavior"
+                    value={gifLoopMode}
+                    onValueChange={(next) => next && onGifLoopModeChange(next)}
+                    className="flex-1"
+                  >
+                    <SegmentedControlIndicator />
+                    <SegmentedControlItem value="infinite">Infinite</SegmentedControlItem>
+                    <SegmentedControlItem value="once">Once</SegmentedControlItem>
+                    <SegmentedControlItem value="custom">Custom</SegmentedControlItem>
+                  </SegmentedControl>
+                  {gifLoopMode === 'custom' && (
+                    <div className="w-24 shrink-0">
+                      <StudioNumberInput
+                        aria-label="Custom GIF loop count"
+                        value={gifCustomLoopCount}
+                        min={1}
+                        max={999}
+                        step={1}
+                        suffix="×"
+                        onValueChange={(val) =>
+                          onGifCustomLoopCountChange(Math.max(1, Math.min(999, Math.round(val))))
+                        }
+                      />
+                    </div>
+                  )}
+                </div>
+              </Field>
+            </SectionCard>
           )}
 
           {format === 'spritesheet' && (
             <>
-              <Separator />
-              <div className="flex flex-col gap-3">
+              <SectionCard>
                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                   <Field>
                     <FieldLabel>Sheet Layout</FieldLabel>
@@ -976,70 +1036,93 @@ export const ExportSettingsPanel: React.FC<ExportSettingsPanelProps> = ({
                   </Field>
                 </div>
 
-                <div className="flex items-center justify-between rounded-md border border-border bg-muted/20 px-2.5 py-2">
-                  <div>
-                    <div className="text-xs font-medium text-foreground">
+                <Field className="flex-row items-center justify-between gap-3 rounded-md border border-border bg-background/50 px-2.5 py-2">
+                  <div className="flex min-w-0 flex-col gap-0.5">
+                    <FieldLabel className="cursor-pointer text-foreground">
                       Power-of-Two Dimensions (POT)
-                    </div>
-                    <div className="text-[11px] text-muted-foreground">
+                    </FieldLabel>
+                    <FieldDescription className="text-[10px]">
                       Pads atlas to {sheetLayoutMetrics.sheetWidth}×{sheetLayoutMetrics.sheetHeight}{' '}
                       for GPU texture engines
-                    </div>
+                    </FieldDescription>
                   </div>
                   <Switch
-                    aria-label="Power-of-two sprite sheet dimensions"
                     checked={sheetPowerOfTwo}
                     onCheckedChange={onSheetPowerOfTwoChange}
                   />
-                </div>
+                </Field>
+              </SectionCard>
 
-                <div className="flex flex-col gap-2 rounded-md border border-border bg-muted/20 p-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <FileCode className="h-3.5 w-3.5 text-primary" />
-                      <div>
-                        <div className="text-xs font-medium text-foreground">
-                          Export JSON Metadata (.json)
-                        </div>
-                        <div className="text-[10px] text-muted-foreground">
-                          Aseprite-compatible atlas, tags, slices & durations ({formatBytes(sheetJsonBytes)})
-                        </div>
-                      </div>
+              <SectionCard>
+                <Field className="flex-row items-center justify-between gap-3">
+                  <div className="flex min-w-0 items-start gap-2">
+                    <FileCode className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
+                    <div className="flex min-w-0 flex-col gap-0.5">
+                      <FieldLabel className="cursor-pointer text-foreground">
+                        Download JSON Metadata (.json)
+                      </FieldLabel>
+                      <FieldDescription className="text-[10px]">
+                        Aseprite-compatible atlas, tags, slices & durations ({formatBytes(sheetJsonBytes)})
+                      </FieldDescription>
                     </div>
-                    <Switch
-                      aria-label="Export JSON metadata sidecar"
-                      checked={sheetIncludeJson}
-                      onCheckedChange={onSheetIncludeJsonChange}
-                    />
                   </div>
+                  <Switch
+                    checked={sheetIncludeJson}
+                    onCheckedChange={onSheetIncludeJsonChange}
+                  />
+                </Field>
 
-                  <div className="flex items-center gap-2">
-                    <SegmentedControl<SpriteSheetJsonFormat>
-                      aria-label="Sprite sheet JSON schema format"
-                      value={sheetJsonFormat}
-                      onValueChange={(next) => next && onSheetJsonFormatChange(next)}
-                      className="flex-1"
-                    >
-                      <SegmentedControlIndicator />
-                      <SegmentedControlItem value="hash">JSON Hash</SegmentedControlItem>
-                      <SegmentedControlItem value="array">JSON Array</SegmentedControlItem>
-                    </SegmentedControl>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={onCopySheetJson}
-                      aria-label="Copy sprite sheet JSON metadata"
-                    >
-                      {copiedJson ? (
-                        <Check className="h-3.5 w-3.5 text-emerald-400" />
-                      ) : (
-                        <Copy className="h-3.5 w-3.5" />
-                      )}
-                      <span>{copiedJson ? 'Copied' : 'Copy JSON'}</span>
-                    </Button>
-                  </div>
+                <div className="flex items-center gap-2">
+                  <SegmentedControl<SpriteSheetJsonFormat>
+                    aria-label="Sprite sheet JSON schema format"
+                    value={sheetJsonFormat}
+                    onValueChange={(next) => next && onSheetJsonFormatChange(next)}
+                    className="flex-1"
+                  >
+                    <SegmentedControlIndicator />
+                    <SegmentedControlItem value="hash">JSON Hash</SegmentedControlItem>
+                    <SegmentedControlItem value="array">JSON Array</SegmentedControlItem>
+                  </SegmentedControl>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={onCopySheetJson}
+                    aria-label="Copy sprite sheet JSON metadata"
+                  >
+                    {copiedJson ? (
+                      <Check className="h-3.5 w-3.5 text-success" aria-hidden="true" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    <span>{copiedJson ? 'Copied' : 'Copy JSON'}</span>
+                  </Button>
                 </div>
-              </div>
+
+                <Collapsible
+                  open={showJsonPreview}
+                  onOpenChange={onShowJsonPreviewChange}
+                  className="rounded-md border border-border bg-background/60"
+                >
+                  <CollapsibleTrigger className="px-2.5 py-1.5 text-[11px] text-muted-foreground hover:text-foreground">
+                    <span className="inline-flex items-center gap-1.5">
+                      {showJsonPreview ? (
+                        <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      <span>Inspect {sidecarJsonName}</span>
+                    </span>
+                    <span className="font-mono text-[10px] tabular-nums text-muted-foreground/80">
+                      {jsonLineCount} lines · {formatBytes(sheetJsonBytes)}
+                    </span>
+                  </CollapsibleTrigger>
+                  <CollapsiblePanel className="border-t border-border">
+                    <pre className="max-h-48 overflow-auto p-2.5 font-mono text-[10px] leading-relaxed text-foreground/90 select-text">
+                      {sheetJsonContent}
+                    </pre>
+                  </CollapsiblePanel>
+                </Collapsible>
+              </SectionCard>
             </>
           )}
         </>

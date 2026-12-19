@@ -31,6 +31,7 @@ export default defineConfig(({ mode }) => {
           '@ui-sdk/react/alert-dialog',
           '@ui-sdk/react/button',
           '@ui-sdk/react/checkbox',
+          '@ui-sdk/react/collapsible',
           '@ui-sdk/react/color-picker',
           '@ui-sdk/react/command',
           '@ui-sdk/react/dialog',

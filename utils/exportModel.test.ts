@@ -2,11 +2,15 @@ import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { FrameTag, Layer, Slice } from '../types';
 import {
+  analyzeGifTiming,
   buildExportFilename,
+  computeExportSavingsPercent,
   computeMaxSafeExportScale,
   computeSpriteSheetLayout,
   formatBytes,
+  formatSavingsLabel,
   generateSpriteSheetJson,
+  getSidecarJsonFilename,
   nextPowerOfTwo,
   resolveExportFrameIndices,
   resolveGifFrameDelayCs,
@@ -339,5 +343,53 @@ describe('sprite sheet layout and Aseprite JSON metadata', () => {
 
     const safe = computeMaxSafeExportScale(1024, 1024, 4, 4, 32, 8, 8);
     assert.equal(safe, 2);
+
+    const safePot = computeMaxSafeExportScale(1025, 1025, 2, 1, 8, 0, 0, true);
+    assert.equal(safePot, 3);
+
+    const safeNonPot = computeMaxSafeExportScale(1025, 1025, 2, 1, 8, 0, 0, false);
+    assert.equal(safeNonPot, 5);
+  });
+
+  test('computes sidecar json filename, indexed meta format, GIF timing analysis, and savings deltas', () => {
+    assert.equal(getSidecarJsonFilename('hero_sheet.png'), 'hero_sheet.json');
+    assert.equal(getSidecarJsonFilename('hero_sheet'), 'hero_sheet.json');
+
+    const layout = computeSpriteSheetLayout({
+      frameIndices: [0],
+      cellWidth: 16,
+      cellHeight: 16,
+      layout: 'horizontal',
+    });
+    const indexedJson = JSON.parse(
+      generateSpriteSheetJson({
+        imageFilename: 'hero_sheet.png',
+        layout,
+        scale: 1,
+        sourceBounds: { x: 0, y: 0, w: 16, h: 16 },
+        canvasWidth: 16,
+        canvasHeight: 16,
+        jsonFormat: 'hash',
+        colorMode: 'indexed',
+        baseName: 'hero',
+      })
+    );
+    assert.equal(indexedJson.meta.format, 'I8');
+
+    const analysis = analyzeGifTiming({
+      frameDurationsMs: [100, 33, 12],
+      timingMode: 'timeline',
+      fps: 12,
+      speedMultiplier: 1,
+    });
+    assert.deepEqual(analysis.effectiveDelaysMs, [100, 30, 20]);
+    assert.equal(analysis.totalMs, 150);
+    assert.equal(analysis.roundedCount, 1);
+    assert.equal(analysis.clampedCount, 1);
+
+    assert.equal(computeExportSavingsPercent(1000, 250), -75);
+    assert.equal(formatSavingsLabel(1000, 250), '−75%');
+    assert.equal(formatSavingsLabel(1000, 1200), '+20%');
+    assert.equal(formatSavingsLabel(0, 100), null);
   });
 });
