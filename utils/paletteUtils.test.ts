@@ -92,6 +92,35 @@ describe("paletteUtils color formatting and perceptual helpers", () => {
     assert.equal(harmonies.triadic.length, 3);
     assert.equal(harmonies.splitComplementary.length, 3);
   });
+
+  test("generateHueShiftedRamp keeps black and white ramps monotonically non-decreasing", () => {
+    const luminance = (hex: string) => {
+      const r = parseInt(hex.slice(1, 3), 16);
+      const g = parseInt(hex.slice(3, 5), 16);
+      const b = parseInt(hex.slice(5, 7), 16);
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+
+    const blackRamp = generateHueShiftedRamp("#000000", 7);
+    assert.equal(blackRamp.length, 7);
+    assert.equal(blackRamp[3], "#000000");
+    for (let i = 1; i < blackRamp.length; i++) {
+      assert.ok(
+        luminance(blackRamp[i]) >= luminance(blackRamp[i - 1]) - 0.5,
+        `blackRamp[${i}] (${blackRamp[i]}) should not be darker than blackRamp[${i - 1}] (${blackRamp[i - 1]})`
+      );
+    }
+
+    const whiteRamp = generateHueShiftedRamp("#ffffff", 7);
+    assert.equal(whiteRamp.length, 7);
+    assert.equal(whiteRamp[3], "#ffffff");
+    for (let i = 1; i < whiteRamp.length; i++) {
+      assert.ok(
+        luminance(whiteRamp[i]) >= luminance(whiteRamp[i - 1]) - 0.5,
+        `whiteRamp[${i}] (${whiteRamp[i]}) should not be darker than whiteRamp[${i - 1}] (${whiteRamp[i - 1]})`
+      );
+    }
+  });
 });
 
 describe("paletteUtils indexed-safe mutations", () => {
@@ -176,6 +205,13 @@ describe("paletteUtils indexed-safe mutations", () => {
     assert.equal(usedIndices.has(0), true);
     assert.equal(usedIndices.has(1), false);
     assert.equal(usedIndices.has(2), true);
+
+    const sparseUsed = getUsedPaletteIndices(
+      frames,
+      new Array<string>(palette.length),
+      "indexed"
+    ).usedIndices;
+    assert.deepEqual([...sparseUsed].sort((a, b) => a - b), [0, 2]);
 
     const extracted = extractPaletteFromSprite(frames, palette);
     assert.equal(extracted.palette.length, 3);

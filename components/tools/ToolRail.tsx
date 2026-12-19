@@ -285,10 +285,10 @@ const ColorSwatchControl: React.FC<ColorSwatchControlProps> = ({
                   aria-label={`${roleLabel} Color ${normalized.toUpperCase()}${isOutOfPalette ? " (not in indexed palette)" : ""}`}
                   style={{ backgroundColor: color }}
                   className={cn(
-                    "relative h-full w-full rounded-[4px] p-0 shadow-md transition-transform hover:scale-105",
+                    "relative h-full w-full rounded-[4px] p-0 shadow-[inset_0_0_0_1px_rgba(0,0,0,0.45)] transition-transform hover:scale-105",
                     roleLabel === "Primary"
-                      ? "border-2 border-foreground/90"
-                      : "border border-border-strong"
+                      ? "border-2 border-foreground/90 ring-1 ring-black/35"
+                      : "border border-white/25 ring-1 ring-black/30"
                   )}
                 />
               }
@@ -311,7 +311,7 @@ const ColorSwatchControl: React.FC<ColorSwatchControlProps> = ({
               )}
             </TooltipContent>
           </Tooltip>
-          <PopoverContent side="right" align="end" sideOffset={10} className="w-[272px] p-3">
+          <PopoverContent side="right" align="end" sideOffset={10} className="w-auto p-3">
             <ColorPicker
               color={color}
               originalColor={originalColor}
@@ -421,9 +421,10 @@ export const ToolRail: React.FC<ToolRailProps> = React.memo(
 
     const handleToggleColumns = (pressed: boolean) => {
       setTwoColumn(pressed);
+      const nextCols = pressed ? "2" : "1";
       if (typeof window !== "undefined") {
         try {
-          window.localStorage.setItem(RAIL_COLUMNS_STORAGE_KEY, pressed ? "2" : "1");
+          window.localStorage.setItem(RAIL_COLUMNS_STORAGE_KEY, nextCols);
         } catch {
           // Ignore storage quota / privacy mode errors.
         }
@@ -602,18 +603,18 @@ export const ToolRail: React.FC<ToolRailProps> = React.memo(
             />
           </div>
 
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-0.5">
             <Tooltip>
               <TooltipTrigger
                 render={
                   <ToolbarButton
                     onClick={onSwapColors}
                     aria-label="Swap Primary and Secondary Colors"
-                    className="h-5 w-5 rounded-sm p-0 text-muted-foreground hover:bg-accent hover:text-foreground"
+                    className="h-6 w-6 rounded-sm p-0 text-muted-foreground hover:bg-accent hover:text-foreground"
                   />
                 }
               >
-                <ArrowRightLeft size={11} aria-hidden="true" />
+                <ArrowRightLeft size={12} aria-hidden="true" />
               </TooltipTrigger>
               <TooltipContent side="right" sideOffset={8}>
                 <span>Swap Colors</span>
@@ -627,13 +628,13 @@ export const ToolRail: React.FC<ToolRailProps> = React.memo(
                   <ToolbarButton
                     onClick={onResetColors}
                     aria-label="Reset Default Colors"
-                    className="h-5 w-5 rounded-sm p-0 text-muted-foreground hover:bg-accent hover:text-foreground"
+                    className="h-6 w-6 rounded-sm p-0 text-muted-foreground hover:bg-accent hover:text-foreground"
                   />
                 }
               >
                 <span className="relative block h-3 w-3" aria-hidden="true">
-                  <span className="absolute bottom-0 right-0 h-2 w-2 rounded-[1px] border border-border-strong bg-white" />
-                  <span className="absolute left-0 top-0 h-2 w-2 rounded-[1px] border border-border-strong bg-black" />
+                  <span className="absolute bottom-0 right-0 h-2 w-2 rounded-[1px] border border-black/45 bg-white shadow-[inset_0_0_0_1px_rgba(255,255,255,0.6)]" />
+                  <span className="absolute left-0 top-0 h-2 w-2 rounded-[1px] border border-white/45 bg-black shadow-[inset_0_0_0_1px_rgba(0,0,0,0.45)]" />
                 </span>
               </TooltipTrigger>
               <TooltipContent side="right" sideOffset={8}>
@@ -644,7 +645,7 @@ export const ToolRail: React.FC<ToolRailProps> = React.memo(
           </div>
           {colorMode === "indexed" && (
             <span
-              className="inline-flex items-center gap-0.5 rounded-sm bg-secondary px-1 py-0.5 font-mono text-[9px] font-medium uppercase tracking-tight text-muted-foreground"
+              className="inline-flex items-center gap-0.5 rounded-sm bg-secondary px-1 py-0.5 font-mono text-[10px] font-medium uppercase leading-none tracking-tight text-muted-foreground"
               title="Indexed palette color mode"
             >
               <Palette size={9} aria-hidden="true" />

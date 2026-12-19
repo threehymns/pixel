@@ -1,8 +1,9 @@
 import * as React from "react";
+import { ArrowRightLeft } from "lucide-react";
 import { ModalShell } from "../ui/dialog";
 import { Field, FieldDescription, FieldError, FieldLabel } from "../ui/field";
 import { Input } from "../ui/input";
-import { Button } from "../ui/button";
+import { Button, IconButton } from "../ui/button";
 import { ColorSwatchField } from "../ui/color-picker";
 import { StudioNumberInput } from "../ui/number-input";
 import {
@@ -10,6 +11,8 @@ import {
   SegmentedControlIndicator,
   SegmentedControlItem,
 } from "../ui/segmented-control";
+import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
+import { toast } from "../ui/toast";
 import {
   interpolateColorRamp,
   type RampInterpolationSpace,
@@ -158,7 +161,7 @@ export const GradientRampDialog: React.FC<GradientRampDialogProps> = ({
       }
     >
       <div className="flex flex-col gap-3.5">
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-[1fr_auto_1fr] items-end gap-2">
           <Field>
             <FieldLabel>Start Color</FieldLabel>
             <ColorSwatchField
@@ -169,6 +172,25 @@ export const GradientRampDialog: React.FC<GradientRampDialogProps> = ({
               className="w-full"
             />
           </Field>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <IconButton
+                  variant="ghost"
+                  size="sm"
+                  aria-label="Swap start and end colors"
+                  className="mb-0.5 h-8 w-8 text-muted-foreground hover:text-foreground"
+                  onClick={() => {
+                    setFromColor(toColor);
+                    setToColor(fromColor);
+                  }}
+                />
+              }
+            >
+              <ArrowRightLeft className="h-3.5 w-3.5" aria-hidden="true" />
+            </TooltipTrigger>
+            <TooltipContent>Swap start &amp; end colors</TooltipContent>
+          </Tooltip>
           <Field>
             <FieldLabel>End Color</FieldLabel>
             <ColorSwatchField
@@ -206,13 +228,13 @@ export const GradientRampDialog: React.FC<GradientRampDialogProps> = ({
               className="h-8"
             >
               <SegmentedControlIndicator />
-              <SegmentedControlItem value="oklch" className="px-1.5 text-[10px]">
+              <SegmentedControlItem value="oklch" className="px-1.5 text-[11px]">
                 OKLCH
               </SegmentedControlItem>
-              <SegmentedControlItem value="oklab" className="px-1.5 text-[10px]">
+              <SegmentedControlItem value="oklab" className="px-1.5 text-[11px]">
                 Oklab
               </SegmentedControlItem>
-              <SegmentedControlItem value="srgb" className="px-1.5 text-[10px]">
+              <SegmentedControlItem value="srgb" className="px-1.5 text-[11px]">
                 sRGB
               </SegmentedControlItem>
             </SegmentedControl>
@@ -242,17 +264,28 @@ export const GradientRampDialog: React.FC<GradientRampDialogProps> = ({
         <Field>
           <FieldLabel>Preview</FieldLabel>
           <div className="flex h-8 w-full overflow-hidden rounded-md border border-border-strong">
-            {previewColors.map((hex, i) => (
-              <div
-                key={`${hex}-${i}`}
-                style={{ backgroundColor: hex }}
-                className="h-full flex-1"
-                title={hex.toUpperCase()}
-              />
-            ))}
+            {previewColors.map((hex, i) => {
+              const upper = hex.toUpperCase();
+              return (
+                <button
+                  key={`${hex}-${i}`}
+                  type="button"
+                  aria-label={`Copy ${upper}`}
+                  title={`Copy ${upper}`}
+                  style={{ backgroundColor: hex }}
+                  onClick={() => {
+                    if (typeof navigator !== "undefined" && navigator.clipboard) {
+                      navigator.clipboard.writeText(upper).catch(() => {});
+                    }
+                    toast.info(`Copied ${upper}`);
+                  }}
+                  className="h-full flex-1 cursor-pointer transition-transform hover:z-10 hover:scale-y-110 focus-visible:z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-foreground"
+                />
+              );
+            })}
           </div>
           <FieldDescription>
-            OKLCH preserves chroma along hue shifts; Oklab avoids muddy midtones without hue swings.
+            Click any step to copy its hex value. OKLCH preserves chroma along hue shifts; Oklab avoids muddy midtones.
           </FieldDescription>
         </Field>
       </div>

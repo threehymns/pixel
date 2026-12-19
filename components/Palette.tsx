@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
+  Check,
   ArrowLeftRight,
   Copy,
   Download,
@@ -24,7 +25,12 @@ import {
   PopoverDescription,
   PopoverTitle,
 } from "./ui/popover";
-import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+  createTooltipController,
+} from "./ui/tooltip";
 import { Button, IconButton } from "./ui/button";
 import { Toggle } from "./ui/toggle";
 import { Toolbar } from "./ui/toolbar";
@@ -105,6 +111,8 @@ const READOUT_PREFIX: Record<ColorReadoutMode, string> = {
   oklch: "OKLCH ",
 };
 
+const EMPTY_USED_INDICES: ReadonlySet<number> = new Set<number>();
+
 function triggerBlobDownload(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
@@ -123,12 +131,43 @@ interface EditingSwatchState {
   draftName: string;
   snapshotPalette: string[];
   snapshotNames?: Record<number, string>;
+  anchorEl: HTMLElement | null;
 }
 
 interface ContextMenuState {
   index: number;
   x: number;
   y: number;
+}
+
+interface SwatchTooltipPayload {
+  index: number;
+  hex: string;
+  name?: string;
+  hint: string;
+}
+
+const PALETTE_FILE_RE = /\.(gpl|ase|hex|txt|png)$/i;
+
+function computeMovedRange(
+  fromIndices: number[],
+  targetIndex: number,
+  totalLength: number
+): { start: number; end: number } | null {
+  const validSet = new Set(
+    fromIndices.filter((i) => Number.isInteger(i) && i >= 0 && i < totalLength)
+  );
+  if (validSet.size === 0) return null;
+  const clampedTarget = Math.max(0, Math.min(totalLength, targetIndex));
+  let insertAt = 0;
+  for (let i = 0; i < clampedTarget; i++) {
+    if (!validSet.has(i)) insertAt++;
+  }
+  return { start: insertAt, end: insertAt + validSet.size - 1 };
+}
+
+function isFileDrag(e: React.DragEvent): boolean {
+  return Array.from(e.dataTransfer?.types ?? []).includes("Files");
 }
 
 export interface PaletteProps {
@@ -208,9 +247,15 @@ export const Palette: React.FC<PaletteProps> = ({
   onDeletePalette,
 }) => {
   const isTouch = density === "touch";
-  const panelRef = useRef<HTMLDivElement | null>(null);
+  const [panelEl, setPanelEl] = useState<HTMLDivElement | null>(null);
   const gridContainerRef = useRef<HTMLDivElement | null>(null);
+  const swatchElsRef = useRef<Map<number, HTMLDivElement>>(new Map());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const fileDragDepthRef = useRef(0);
+  const [swatchTooltip] = useState(() =>
+    createTooltipController<SwatchTooltipPayload>()
+  );
 
   const [target, setTarget] = useState<"primary" | "secondary">("primary");
   const [locked, setLocked] = useState(true);
@@ -221,6 +266,8 @@ export const Palette: React.FC<PaletteProps> = ({
   const [highlightUsed, setHighlightUsed] = useState(false);
   const [readoutMode, setReadoutMode] = useState<ColorReadoutMode>("hex");
   const [gridWidth, setGridWidth] = useState(220);
+  const [footerCopied, setFooterCopied] = useState(false);
+  const [isFileDragOver, setIsFileDragOver] = useState(false);
 
   const [selectionStart, setSelectionStart] = useState<number | null>(null);
   const [selectionEnd, setSelectionEnd] = useState<number | null>(null);
@@ -228,11 +275,21 @@ export const Palette: React.FC<PaletteProps> = ({
 
   const [dragReorderIndices, setDragReorderIndices] = useState<number[] | null>(null);
   const [dropTargetIndex, setDropTargetIndex] = useState<number | null>(null);
+  const [dropSide, setDropSide] = useState<"before" | "after">("before");
 
   const [editingSwatch, setEditingSwatch] = useState<EditingSwatchState | null>(null);
+  const editingSwatchRef = useRef<EditingSwatchState | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [nameDialogMode, setNameDialogMode] = useState<"create" | "rename" | null>(null);
   const [gradientDialogOpen, setGradientDialogOpen] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (shadingRamp) setLocalRamp(shadingRamp);
@@ -255,10 +312,21 @@ export const Palette: React.FC<PaletteProps> = ({
   const minCellPx = isTouch ? 40 : SWATCH_MIN_PX[swatchSize];
   const columns = Math.max(1, Math.floor((gridWidth + gapPx) / (minCellPx + gapPx)));
 
-  const usedIndices = useMemo(() => {
-    if (!frames || frames.length === 0) return new Set<number>();
+  // In indexed mode pixel values store palette indices, so live hex previews never change usage.
+  const indexedLength = colorMode === "indexed" ? colors.length : -1;
+  const indexedUsedIndices = useMemo(() => {
+    if (indexedLength < 0 || !frames || frames.length === 0) return null;
+    return getUsedPaletteIndices(
+      frames,
+      new Array<string>(indexedLength),
+      "indexed"
+    ).usedIndices;
+  }, [frames, indexedLength]);
+  const rgbaUsedIndices = useMemo(() => {
+    if (indexedLength >= 0 || !frames || frames.length === 0) return null;
     return getUsedPaletteIndices(frames, colors, colorMode).usedIndices;
-  }, [frames, colors, colorMode]);
+  }, [frames, indexedLength, colors, colorMode]);
+  const usedIndices = indexedUsedIndices ?? rgbaUsedIndices ?? EMPTY_USED_INDICES;
 
   const activePalette = useMemo(
     () => palettes.find((p) => p.id === activePaletteId),
@@ -274,6 +342,7 @@ export const Palette: React.FC<PaletteProps> = ({
     isDraggingRange,
     dragReorderIndices,
     dropTargetIndex,
+    dropSide,
     selectionStart,
     selectionEnd,
     colors,
@@ -287,10 +356,12 @@ export const Palette: React.FC<PaletteProps> = ({
   });
 
   useLayoutEffect(() => {
+    editingSwatchRef.current = editingSwatch;
     latestRef.current = {
       isDraggingRange,
       dragReorderIndices,
       dropTargetIndex,
+      dropSide,
       selectionStart,
       selectionEnd,
       colors,
@@ -309,9 +380,17 @@ export const Palette: React.FC<PaletteProps> = ({
     const handleGlobalPointerUp = () => {
       const cur = latestRef.current;
       if (cur.dragReorderIndices && cur.dropTargetIndex !== null) {
-        cur.onReorderPaletteColors?.(cur.dragReorderIndices, cur.dropTargetIndex);
-        setSelectionStart(cur.dropTargetIndex);
-        setSelectionEnd(cur.dropTargetIndex);
+        const rawTarget =
+          cur.dropSide === "after"
+            ? cur.dropTargetIndex + 1
+            : cur.dropTargetIndex;
+        const moving = cur.dragReorderIndices;
+        const nextRange = computeMovedRange(moving, rawTarget, cur.colors.length);
+        cur.onReorderPaletteColors?.(moving, rawTarget);
+        if (nextRange) {
+          setSelectionStart(nextRange.start);
+          setSelectionEnd(nextRange.end);
+        }
       }
       setDragReorderIndices(null);
       setDropTargetIndex(null);
@@ -319,17 +398,6 @@ export const Palette: React.FC<PaletteProps> = ({
       if (cur.isDraggingRange) {
         latestRef.current.isDraggingRange = false;
         setIsDraggingRange(false);
-        if (
-          cur.selectionStart !== null &&
-          cur.selectionEnd !== null &&
-          cur.selectionStart !== cur.selectionEnd
-        ) {
-          const start = Math.min(cur.selectionStart, cur.selectionEnd);
-          const end = Math.max(cur.selectionStart, cur.selectionEnd);
-          const ramp = cur.colors.slice(start, end + 1);
-          setLocalRamp(ramp);
-          cur.onColorsSelected?.(ramp);
-        }
       }
     };
     window.addEventListener("pointerup", handleGlobalPointerUp);
@@ -348,38 +416,39 @@ export const Palette: React.FC<PaletteProps> = ({
         draftName: paletteNames?.[index] ?? "",
         snapshotPalette: [...colors],
         snapshotNames: paletteNames ? { ...paletteNames } : undefined,
+        anchorEl: swatchElsRef.current.get(index) ?? null,
       });
     },
     [colors, paletteNames]
   );
 
   const cancelSwatchEditor = useCallback(() => {
-    if (!editingSwatch) return;
-    onRevertPalettePreview?.(
-      editingSwatch.snapshotPalette,
-      editingSwatch.snapshotNames
-    );
+    const current = editingSwatchRef.current;
+    if (!current) return;
+    onRevertPalettePreview?.(current.snapshotPalette, current.snapshotNames);
     setEditingSwatch(null);
-  }, [editingSwatch, onRevertPalettePreview]);
+  }, [onRevertPalettePreview]);
 
   const commitSwatchEditor = useCallback(() => {
-    if (!editingSwatch) return;
-    const trimmedName = editingSwatch.draftName.trim();
+    const current = editingSwatchRef.current;
+    if (!current) return;
+    const trimmedName = current.draftName.trim();
     onEditPaletteColor?.(
-      editingSwatch.index,
-      editingSwatch.draftHex,
+      current.index,
+      current.draftHex,
       trimmedName || undefined
     );
     setEditingSwatch(null);
-  }, [editingSwatch, onEditPaletteColor]);
+  }, [onEditPaletteColor]);
 
   const handleDraftHexChange = useCallback(
     (nextHex: string) => {
-      setEditingSwatch((prev) => {
-        if (!prev) return prev;
-        onPreviewPaletteColor?.(prev.index, nextHex);
-        return { ...prev, draftHex: nextHex };
-      });
+      const current = editingSwatchRef.current;
+      if (!current) return;
+      onPreviewPaletteColor?.(current.index, nextHex);
+      setEditingSwatch((prev) =>
+        prev && prev.index === current.index ? { ...prev, draftHex: nextHex } : prev
+      );
     },
     [onPreviewPaletteColor]
   );
@@ -424,9 +493,11 @@ export const Palette: React.FC<PaletteProps> = ({
     if (e.button !== 0) return;
 
     if (cur.rampMode) {
-      const nextRamp = cur.localRamp.includes(picked)
-        ? cur.localRamp.filter((c) => c !== picked)
-        : [...cur.localRamp, picked];
+      const pickedNorm = normalizeHex(picked);
+      const exists = cur.localRamp.some((c) => normalizeHex(c) === pickedNorm);
+      const nextRamp = exists
+        ? cur.localRamp.filter((c) => normalizeHex(c) !== pickedNorm)
+        : [...cur.localRamp, pickedNorm];
       setLocalRamp(nextRamp);
       cur.onColorsSelected?.(nextRamp);
       return;
@@ -435,13 +506,6 @@ export const Palette: React.FC<PaletteProps> = ({
     if (e.shiftKey && cur.selectionStart !== null) {
       latestRef.current.selectionEnd = idx;
       setSelectionEnd(idx);
-      const start = Math.min(cur.selectionStart, idx);
-      const end = Math.max(cur.selectionStart, idx);
-      if (cur.onColorsSelected && end > start) {
-        const ramp = cur.colors.slice(start, end + 1);
-        setLocalRamp(ramp);
-        cur.onColorsSelected(ramp);
-      }
       return;
     }
 
@@ -450,6 +514,7 @@ export const Palette: React.FC<PaletteProps> = ({
         selMin !== -1 && idx >= selMin && idx <= selMax ? selectedIndices : [idx];
       setDragReorderIndices(moving);
       setDropTargetIndex(idx);
+      setDropSide("before");
     } else if (!isTouch) {
       latestRef.current.isDraggingRange = true;
       setIsDraggingRange(true);
@@ -461,6 +526,23 @@ export const Palette: React.FC<PaletteProps> = ({
     setSelectionEnd(idx);
     cur.onColorSelect(picked, isTouch ? cur.target === "primary" : true);
     if (!isTouch) setTarget("primary");
+  };
+
+  const handleSwatchPointerMove = (
+    idx: number,
+    e: React.PointerEvent<HTMLDivElement>
+  ) => {
+    if (!latestRef.current.dragReorderIndices) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const side = e.clientX >= rect.left + rect.width / 2 ? "after" : "before";
+    if (latestRef.current.dropTargetIndex !== idx) {
+      latestRef.current.dropTargetIndex = idx;
+      setDropTargetIndex(idx);
+    }
+    if (latestRef.current.dropSide !== side) {
+      latestRef.current.dropSide = side;
+      setDropSide(side);
+    }
   };
 
   const handleSwatchPointerEnter = (idx: number) => {
@@ -532,12 +614,59 @@ export const Palette: React.FC<PaletteProps> = ({
     toast.success(`Exported ${safeName}-palette.png`);
   };
 
-  const handleCopyHex = (hex: string) => {
+  const handleCopyHex = (hex: string, showFooterCheck = false) => {
     const upper = hex.toUpperCase();
     if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
       navigator.clipboard.writeText(upper).catch(() => {});
     }
-    toast.info(`Copied ${upper}`);
+    if (showFooterCheck) {
+      setFooterCopied(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setFooterCopied(false);
+      }, 1200);
+    } else {
+      toast.info(`Copied ${upper}`);
+    }
+  };
+
+  const handlePanelDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!isFileDrag(e)) return;
+    e.preventDefault();
+    fileDragDepthRef.current += 1;
+    setIsFileDragOver(true);
+  };
+
+  const handlePanelDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!isFileDrag(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  };
+
+  const handlePanelDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!isFileDrag(e)) return;
+    fileDragDepthRef.current = Math.max(0, fileDragDepthRef.current - 1);
+    if (fileDragDepthRef.current === 0) {
+      setIsFileDragOver(false);
+    }
+  };
+
+  const handlePanelDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!isFileDrag(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    fileDragDepthRef.current = 0;
+    setIsFileDragOver(false);
+    const files = Array.from(e.dataTransfer.files) as File[];
+    const paletteFile = files.find((f) => PALETTE_FILE_RE.test(f.name));
+    if (paletteFile) {
+      onImportPalette(paletteFile);
+    } else if (files.length > 0) {
+      toast.error("Drop a .gpl, .hex, .ase, .txt, or .png palette file");
+    }
   };
 
   const handleGradientDialogApply = (
@@ -583,9 +712,28 @@ export const Palette: React.FC<PaletteProps> = ({
 
   return (
     <div
-      ref={panelRef}
-      className="flex h-full w-full flex-col overflow-hidden bg-card font-sans select-none"
+      ref={setPanelEl}
+      onDragEnter={handlePanelDragEnter}
+      onDragOver={handlePanelDragOver}
+      onDragLeave={handlePanelDragLeave}
+      onDrop={handlePanelDrop}
+      className="relative flex h-full w-full flex-col overflow-hidden bg-card font-sans select-none"
     >
+      {isFileDragOver && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-1.5 z-40 flex flex-col items-center justify-center gap-1.5 rounded-md border-2 border-dashed border-primary bg-background/90 text-center shadow-lg"
+        >
+          <Upload size={18} className="text-primary" />
+          <span className="text-xs font-medium text-foreground">
+            Drop palette to import
+          </span>
+          <span className="font-mono text-[10px] text-muted-foreground">
+            .gpl · .hex · .ase · .png
+          </span>
+        </div>
+      )}
+
       <input
         ref={fileInputRef}
         type="file"
@@ -946,17 +1094,33 @@ export const Palette: React.FC<PaletteProps> = ({
 
       {hasMultiSelection && !rampMode && (
         <div className="flex shrink-0 items-center justify-between gap-1 border-b border-border bg-primary/10 px-2 py-1">
-          <span className="font-mono text-[10px] font-medium text-primary tabular-nums">
+          <span className="font-mono text-[11px] font-medium text-primary tabular-nums">
             {selectedIndices.length} sel (#{selMin}–#{selMax})
           </span>
           <div className="flex items-center gap-1">
+            {onColorsSelected && (
+              <Button
+                variant="ghost"
+                size="xs"
+                onClick={() => {
+                  const ramp = colors.slice(selMin, selMax + 1);
+                  setLocalRamp(ramp);
+                  onColorsSelected(ramp);
+                  toast.success(`Loaded ${ramp.length}-stop shading ramp`);
+                }}
+                aria-label="Use selected swatches as shading ink ramp"
+                className="h-5 px-1.5 text-[11px] text-primary hover:bg-primary/15 hover:text-primary"
+              >
+                → Ramp
+              </Button>
+            )}
             {onApplyPaletteGradient && (
               <Button
                 variant="secondary"
                 size="xs"
                 onClick={() => onApplyPaletteGradient(selMin, selMax, "oklch")}
                 aria-label="Interpolate OKLCH gradient across selected swatches"
-                className="h-5 px-1.5 text-[10px]"
+                className="h-5 px-1.5 text-[11px]"
               >
                 Gradient
               </Button>
@@ -1063,13 +1227,6 @@ export const Palette: React.FC<PaletteProps> = ({
               const anchor = selectionStart ?? fromIdx;
               setSelectionStart(anchor);
               setSelectionEnd(toIdx);
-              const start = Math.min(anchor, toIdx);
-              const end = Math.max(anchor, toIdx);
-              if (onColorsSelected && end > start) {
-                const ramp = colors.slice(start, end + 1);
-                setLocalRamp(ramp);
-                onColorsSelected(ramp);
-              }
             }}
             onEditSwatch={(idx) => openSwatchEditor(idx)}
             onDeleteSwatch={(idx) => {
@@ -1107,6 +1264,7 @@ export const Palette: React.FC<PaletteProps> = ({
                   const isTargetActive =
                     (target === "primary" && isPrimary) ||
                     (target === "secondary" && isSecondary);
+                  const isEditingThis = editingSwatch?.index === index;
                   const isDropTarget =
                     dragReorderIndices !== null && dropTargetIndex === index;
                   const swatchName = paletteNames?.[index];
@@ -1114,10 +1272,16 @@ export const Palette: React.FC<PaletteProps> = ({
                     ? `Swatch #${index}: ${swatchName} (${color.toUpperCase()})`
                     : `Swatch #${index}: ${color.toUpperCase()}`;
                   const indicatorColor = getContrastingIndicatorColor(color);
+                  const primaryMarkerColor =
+                    indicatorColor === "#000000" ? "#0f172a" : "#ffffff";
 
                   const cell = (
                     <PaletteGridCell
                       key={`swatch-${index}`}
+                      ref={(el) => {
+                        if (el) swatchElsRef.current.set(index, el);
+                        else swatchElsRef.current.delete(index);
+                      }}
                       value={`swatch-${index}`}
                       index={index}
                       color={color}
@@ -1130,15 +1294,16 @@ export const Palette: React.FC<PaletteProps> = ({
                       rowIndex={row.rowIndex}
                       aria-label={swatchLabel}
                       className={cn(
-                        "group relative aspect-square overflow-hidden rounded-[3px] border border-white/10 transition-transform active:scale-95 cursor-pointer outline-none focus-visible:z-30 focus-visible:ring-2 focus-visible:ring-ring",
+                        "group relative aspect-square overflow-visible rounded-[3px] border border-white/15 shadow-[inset_0_0_0_1px_rgba(0,0,0,0.22)] transition-transform active:scale-95 cursor-pointer outline-none focus-visible:z-30 focus-visible:ring-2 focus-visible:ring-ring",
                         isTouch && "min-h-10 rounded-md",
                         !locked && "cursor-grab active:cursor-grabbing",
-                        isDropTarget && "z-30 ring-2 ring-amber-400",
-                        inSelection
-                          ? "z-20 scale-[1.03] ring-2 ring-primary shadow-md"
-                          : isPrimary || isSecondary
-                            ? "z-10 ring-1 ring-white/85 ring-inset"
-                            : "hover:z-10 hover:ring-1 hover:ring-white/60"
+                        isEditingThis
+                          ? "z-30 ring-2 ring-primary ring-offset-1 ring-offset-canvas"
+                          : inSelection
+                            ? "z-20 scale-[1.03] ring-2 ring-primary shadow-md"
+                            : isPrimary || isSecondary
+                              ? "z-10 ring-1 ring-foreground/85"
+                              : "hover:z-10 hover:ring-1 hover:ring-foreground/60"
                       )}
                       style={{ backgroundColor: color }}
                       onPointerDown={(e) => {
@@ -1147,6 +1312,7 @@ export const Palette: React.FC<PaletteProps> = ({
                         }
                         handleSwatchPointerDown(index, e);
                       }}
+                      onPointerMove={(e) => handleSwatchPointerMove(index, e)}
                       onPointerEnter={() => handleSwatchPointerEnter(index)}
                       onDoubleClick={(e) => {
                         e.preventDefault();
@@ -1154,20 +1320,46 @@ export const Palette: React.FC<PaletteProps> = ({
                       }}
                       onContextMenu={(e) => e.preventDefault()}
                     >
+                      {isDropTarget && (
+                        <span
+                          aria-hidden="true"
+                          className={cn(
+                            "pointer-events-none absolute -top-0.5 -bottom-0.5 z-40 w-[3px] rounded-full bg-primary shadow-[0_0_6px_var(--primary)]",
+                            dropSide === "before" ? "-left-[2.5px]" : "-right-[2.5px]"
+                          )}
+                        />
+                      )}
                       {isPrimary && (
-                        <div className="pointer-events-none absolute top-0 left-0 h-0 w-0 border-t-[7px] border-r-[7px] border-t-primary border-r-transparent" />
+                        <span
+                          aria-hidden="true"
+                          className="pointer-events-none absolute top-0 left-0 h-0 w-0 rounded-tl-[2px] border-t-[7px] border-r-[7px] border-r-transparent"
+                          style={{
+                            borderTopColor:
+                              indicatorColor === "#000000" ? "#111827" : "var(--primary)",
+                            filter: "drop-shadow(0 0 1px rgba(0,0,0,0.45))",
+                          }}
+                        />
                       )}
                       {isSecondary && (
-                        <div className="pointer-events-none absolute right-0 bottom-0 h-0 w-0 border-b-[7px] border-l-[7px] border-b-white border-l-transparent" />
+                        <span
+                          aria-hidden="true"
+                          className="pointer-events-none absolute right-0 bottom-0 h-0 w-0 rounded-br-[2px] border-b-[7px] border-l-[7px] border-l-transparent"
+                          style={{
+                            borderBottomColor: primaryMarkerColor,
+                            filter: "drop-shadow(0 0 1px rgba(0,0,0,0.45))",
+                          }}
+                        />
                       )}
                       {isTargetActive && (
-                        <div
+                        <span
+                          aria-hidden="true"
                           className="pointer-events-none absolute inset-0 m-auto h-1.5 w-1.5 rounded-full"
                           style={{ backgroundColor: indicatorColor }}
                         />
                       )}
                       {highlightUsed && isUsed && !isTargetActive && (
-                        <div
+                        <span
+                          aria-hidden="true"
                           className="pointer-events-none absolute top-0.5 right-0.5 h-1.5 w-1.5 rounded-full opacity-90"
                           style={{ backgroundColor: indicatorColor }}
                         />
@@ -1177,21 +1369,22 @@ export const Palette: React.FC<PaletteProps> = ({
 
                   if (isTouch) return cell;
 
+                  const tooltipPayload: SwatchTooltipPayload = {
+                    index,
+                    hex: color,
+                    name: swatchName,
+                    hint: locked
+                      ? "L: Primary · R: Secondary · Shift+R: Menu · Dbl-Click: Edit"
+                      : "Drag: Reorder · R: Menu · Dbl-Click: Edit",
+                  };
+
                   return (
-                    <Tooltip key={`tip-${index}`} delay={500}>
-                      <TooltipTrigger render={cell} />
-                      <TooltipContent side="top" className="flex-col items-center gap-0.5">
-                        <span className="font-mono text-[11px] font-semibold uppercase tabular-nums">
-                          #{index} {color}
-                          {swatchName ? ` · ${swatchName}` : ""}
-                        </span>
-                        <span className="text-[10px] text-muted-foreground">
-                          {locked
-                            ? "L: Primary · R: Secondary · Dbl-Click: Edit"
-                            : "Drag: Reorder · R: Menu · Dbl-Click: Edit"}
-                        </span>
-                      </TooltipContent>
-                    </Tooltip>
+                    <TooltipTrigger
+                      key={`tip-${index}`}
+                      controller={swatchTooltip}
+                      payload={tooltipPayload}
+                      render={cell}
+                    />
                   );
                 })}
               </PaletteGridRow>
@@ -1201,14 +1394,14 @@ export const Palette: React.FC<PaletteProps> = ({
       </ScrollArea>
 
       {!isTouch && (
-        <div className="flex h-6 shrink-0 items-center justify-between gap-1.5 border-t border-border bg-card px-2 font-mono text-[10px] text-muted-foreground tabular-nums">
-          <div className="flex min-w-0 items-center gap-1.5">
+        <div className="flex h-7 shrink-0 items-center justify-between gap-1.5 border-t border-border bg-card px-2 font-mono text-[11px] text-muted-foreground tabular-nums">
+          <div className="flex min-w-0 flex-1 items-center gap-1">
             <span
-              className="h-2.5 w-2.5 shrink-0 rounded-[2px] border border-border-strong"
+              className="h-3 w-3 shrink-0 rounded-[2px] border border-border-strong shadow-[inset_0_0_0_1px_rgba(0,0,0,0.28)]"
               style={{ backgroundColor: footerColor }}
             />
             {footerIndex >= 0 && (
-              <span className="shrink-0 text-foreground/80">#{footerIndex}</span>
+              <span className="shrink-0 text-[10px] text-foreground/80">#{footerIndex}</span>
             )}
             <Button
               variant="ghost"
@@ -1224,8 +1417,22 @@ export const Palette: React.FC<PaletteProps> = ({
               {READOUT_PREFIX[readoutMode]}
               {formatColorReadout(footerColor)[readoutMode]}
             </Button>
+            <IconButton
+              variant="ghost"
+              size="xs"
+              onClick={() => handleCopyHex(footerColor, true)}
+              aria-label={footerCopied ? "Copied color" : `Copy ${footerColor.toUpperCase()}`}
+              title={`Copy ${footerColor.toUpperCase()}`}
+              className="h-5 w-5 shrink-0"
+            >
+              {footerCopied ? (
+                <Check className="h-3 w-3 text-success" aria-hidden="true" />
+              ) : (
+                <Copy className="h-3 w-3" aria-hidden="true" />
+              )}
+            </IconButton>
             {footerName && (
-              <span className="truncate font-sans text-[10px] text-muted-foreground/80">
+              <span className="min-w-0 truncate font-sans text-[10px] text-muted-foreground/80">
                 {footerName}
               </span>
             )}
@@ -1233,7 +1440,7 @@ export const Palette: React.FC<PaletteProps> = ({
           <div className="flex shrink-0 items-center gap-1.5">
             <span
               className={cn(
-                "rounded-xs px-1 text-[9px] font-semibold tracking-wider uppercase",
+                "rounded-xs px-1 py-px text-[10px] font-semibold tracking-wider uppercase leading-none",
                 colorMode === "indexed"
                   ? "bg-primary/20 text-primary"
                   : "bg-muted text-muted-foreground"
@@ -1246,12 +1453,38 @@ export const Palette: React.FC<PaletteProps> = ({
             >
               {colorMode === "indexed" ? "IDX" : "RGBA"}
             </span>
-            <span title={`${usedIndices.size} of ${colors.length} swatches used in sprite`}>
+            <span
+              className="text-[10px]"
+              title={`${usedIndices.size} of ${colors.length} swatches used in sprite`}
+            >
               {frames ? `${usedIndices.size}/${colors.length}` : `${colors.length}`}
             </span>
           </div>
         </div>
       )}
+
+      <Tooltip controller={swatchTooltip} delay={450}>
+        <TooltipContent side="top" className="flex-col items-center gap-0.5">
+          {(state: { payload?: unknown }) => {
+            const p = state.payload as SwatchTooltipPayload | undefined;
+            if (!p) return null;
+            return (
+              <>
+                <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold uppercase tabular-nums">
+                  <span
+                    aria-hidden="true"
+                    className="h-2.5 w-2.5 rounded-[2px] border border-white/25"
+                    style={{ backgroundColor: p.hex }}
+                  />
+                  #{p.index} {p.hex}
+                  {p.name ? ` · ${p.name}` : ""}
+                </span>
+                <span className="text-[10px] text-muted-foreground">{p.hint}</span>
+              </>
+            );
+          }}
+        </TooltipContent>
+      </Tooltip>
 
       <Popover
         open={editingSwatch !== null}
@@ -1261,11 +1494,11 @@ export const Palette: React.FC<PaletteProps> = ({
         }}
       >
         <PopoverContent
-          anchor={panelRef.current}
+          anchor={editingSwatch?.anchorEl ?? panelEl}
           side="left"
           align="start"
           sideOffset={8}
-          className="w-72 p-3"
+          className="w-[280px] p-3"
         >
           {editingSwatch && (
             <div className="flex flex-col gap-2.5">
@@ -1273,7 +1506,12 @@ export const Palette: React.FC<PaletteProps> = ({
                 <div className="min-w-0">
                   <PopoverTitle className="flex items-center gap-1.5">
                     <PaletteIcon className="h-3.5 w-3.5 text-primary" />
-                    Edit Swatch #{editingSwatch.index}
+                    <span>Edit Swatch #{editingSwatch.index}</span>
+                    {colorMode === "indexed" && (
+                      <span className="rounded bg-primary/15 px-1 py-px text-[10px] font-semibold text-primary">
+                        Live
+                      </span>
+                    )}
                   </PopoverTitle>
                   <PopoverDescription>
                     {colorMode === "indexed"

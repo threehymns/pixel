@@ -186,10 +186,12 @@ export function generateHueShiftedRamp(baseHex: string, steps = 7): string[] {
       continue;
     }
     const norm = (i - mid) / Math.max(1, mid);
+    const shadowFloor = Math.min(baseL, Math.max(0.12, baseL * 0.25));
+    const highlightCeil = Math.max(baseL, Math.min(0.95, 1 - (1 - baseL) * 0.18));
     const targetL =
       norm < 0
-        ? baseL + (baseL - Math.max(0.12, baseL * 0.25)) * norm
-        : baseL + (Math.min(0.95, 1 - (1 - baseL) * 0.18) - baseL) * norm;
+        ? baseL + (baseL - shadowFloor) * norm
+        : baseL + (highlightCeil - baseL) * norm;
 
     if (isNeutral) {
       ramp.push(oklchToHex(targetL, baseC, baseH));
@@ -498,11 +500,13 @@ export function getUsedPaletteIndices(
 ): { usedIndices: Set<number>; usageCounts: Map<number, number> } {
   const usedIndices = new Set<number>();
   const usageCounts = new Map<number, number>();
-  const hexToIndex = new Map<string, number>();
+  const hexToIndex = colorMode === 'indexed' ? null : new Map<string, number>();
 
-  for (let i = 0; i < palette.length; i++) {
-    const key = palette[i]?.toLowerCase();
-    if (key && !hexToIndex.has(key)) hexToIndex.set(key, i);
+  if (hexToIndex) {
+    for (let i = 0; i < palette.length; i++) {
+      const key = palette[i]?.toLowerCase();
+      if (key && !hexToIndex.has(key)) hexToIndex.set(key, i);
+    }
   }
 
   for (const frame of frames) {
@@ -516,7 +520,7 @@ export function getUsedPaletteIndices(
         if ((val >>> 24) === 0) {
           idx = val - 1;
           if (idx < 0 || idx >= palette.length) idx = undefined;
-        } else if (colorMode === 'rgba' || (val >>> 24) > 0) {
+        } else if (hexToIndex) {
           idx = hexToIndex.get(packedToHex(val));
         }
         if (idx !== undefined) {
