@@ -120,6 +120,12 @@ import {
   remapTagsOnInsert,
   remapTagsOnReorder,
 } from '../utils/timelineUtils';
+import {
+  getDuplicateTitle,
+  getNextUntitledTitle,
+  partitionPinnedTabs,
+  reorderTabsWithPins,
+} from '../components/document/tabStripUtils';
 
 interface PersistedDocSignature {
   title: string;
@@ -197,6 +203,12 @@ export interface ProjectTabItem {
   id: string;
   title: string;
   isDirty: boolean;
+  isPinned?: boolean;
+  width?: number;
+  height?: number;
+  colorMode?: ColorMode;
+  frameCount?: number;
+  hasFileHandle?: boolean;
 }
 
 function deriveProjectTabs(projects: ProjectInstance[], prevTabs?: ProjectTabItem[]): ProjectTabItem[] {
@@ -206,7 +218,19 @@ function deriveProjectTabs(projects: ProjectInstance[], prevTabs?: ProjectTabIte
       const p = projects[i];
       const prev = prevTabs[i];
       const isDirty = p.historyIndex !== p.lastSavedHistoryIndex;
-      if (prev.id !== p.data.id || prev.title !== p.data.title || prev.isDirty !== isDirty) {
+      const isPinned = Boolean(p.pinned);
+      const hasFileHandle = Boolean(p.data.fileHandle);
+      if (
+        prev.id !== p.data.id ||
+        prev.title !== p.data.title ||
+        prev.isDirty !== isDirty ||
+        Boolean(prev.isPinned) !== isPinned ||
+        prev.width !== p.data.width ||
+        prev.height !== p.data.height ||
+        prev.colorMode !== p.data.colorMode ||
+        prev.frameCount !== p.data.frames.length ||
+        Boolean(prev.hasFileHandle) !== hasFileHandle
+      ) {
         same = false;
         break;
       }
@@ -217,6 +241,12 @@ function deriveProjectTabs(projects: ProjectInstance[], prevTabs?: ProjectTabIte
     id: p.data.id,
     title: p.data.title,
     isDirty: p.historyIndex !== p.lastSavedHistoryIndex,
+    isPinned: Boolean(p.pinned),
+    width: p.data.width,
+    height: p.data.height,
+    colorMode: p.data.colorMode,
+    frameCount: p.data.frames.length,
+    hasFileHandle: Boolean(p.data.fileHandle),
   }));
 }
 
@@ -968,7 +998,9 @@ export function useProject() {
     const w = clampCanvasDim(config?.width ?? INITIAL_STATE.width, INITIAL_STATE.width);
     const h = clampCanvasDim(config?.height ?? INITIAL_STATE.height, INITIAL_STATE.height);
     const mode = config?.colorMode ?? INITIAL_STATE.colorMode;
-    const title = config?.title?.trim() || `Untitled-${latestRef.current.projects.length + 1}`;
+    const title =
+      config?.title?.trim() ||
+      getNextUntitledTitle(latestRef.current.projects.map(p => p.data.title));
     const chosenPalette = config?.paletteId
       ? INITIAL_STATE.paletteLibrary.find(p => p.id === config.paletteId)
       : undefined;
@@ -1296,15 +1328,80 @@ export function useProject() {
     }
   };
 
-  const saveProject = async () => {
-    const { activeProjectId, state: rawState } = latestRef.current;
-    if (activeProjectId === 'home') return;
-    if (!rawState.fileHandle) {
-        await saveProjectAs();
-        return;
-    }
-    const state = ensureProjectHydrated(rawState);
+  const markProjectSaved = (projectId: string) => {
+    setProjects(prev =>
+      prev.map(p =>
+        p.data.id === projectId ? { ...p, lastSavedHistoryIndex: p.historyIndex } : p
+      )
+    );
+  };
 
+  const finalizeClosedProjects = (closedList: ProjectInstance[]) => {
+    if (closedList.length === 0) return;
+    closedList.forEach(proj => {
+      const id = proj.data.id;
+      if (id !== 'default') {
+        const prevSig = persistedDocsRef.current.get(id);
+        const curSig = makeDocSignature(proj.data);
+        if (!prevSig || !isSameDocSignature(prevSig, curSig)) {
+          saveRecentProject(proj.data)
+            .then(newEntry => {
+              setRecentProjects(prev => {
+                const filtered = prev.filter(p => p.id !== newEntry.id);
+                return [newEntry, ...filtered].slice(0, 10);
+              });
+            })
+            .catch(console.warn);
+        } else {
+          releasePendingProjectBitmaps(proj.data);
+        }
+      }
+      const cancelHydration = hydrationCancelsRef.current.get(id);
+      if (cancelHydration) {
+        cancelHydration();
+        hydrationCancelsRef.current.delete(id);
+      }
+      persistedDocsRef.current.delete(id);
+    });
+    releaseScratchRenderBuffers();
+  };
+
+  const saveProject = async (targetProjectId?: string) => {
+    const { activeProjectId, projects } = latestRef.current;
+    const resolvedId = targetProjectId ?? activeProjectId;
+    if (resolvedId === 'home') return;
+    const targetInst = projects.find(p => p.data.id === resolvedId);
+    if (!targetInst) return;
+    const rawState = targetInst.data;
+
+    if (!rawState.fileHandle) {
+      if (resolvedId !== activeProjectId) {
+        setActiveProjectId(resolvedId);
+        // Perform Save As against the resolved project's state directly so it never saves the previous tab.
+        const hydrated = ensureProjectHydrated(rawState);
+        const aseBytes = await encodeAsepriteAsync(hydrated);
+        const blob = new Blob([aseBytes.buffer as ArrayBuffer], { type: 'image/x-aseprite' });
+        const href = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = href;
+        const titleName = (hydrated.title || 'pixel-art').replace(/\s+/g, '_');
+        link.download =
+          titleName.toLowerCase().endsWith('.aseprite') || titleName.toLowerCase().endsWith('.ase')
+            ? titleName
+            : `${titleName}.aseprite`;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        URL.revokeObjectURL(href);
+        markProjectSaved(resolvedId);
+        toast.success(`Downloaded ${link.download}`);
+        return;
+      }
+      await saveProjectAs();
+      return;
+    }
+
+    const state = ensureProjectHydrated(rawState);
     addToRecents(state);
 
     const fileHandle = state.fileHandle!;
@@ -1313,156 +1410,241 @@ export function useProject() {
     const isProjectFile = name.endsWith('.aseprite') || name.endsWith('.ase') || name.endsWith('.json');
 
     try {
-        if (isImageFile) {
-           const blob = await renderActiveFramePngBlob(state);
-           
-           const writable = await fileHandle.createWritable();
-           await writable.write(blob);
-           await writable.close();
-           markSaved();
-           toast.success(`Saved ${fileHandle.name}`);
-           return;
-        }
-        
-        if (isProjectFile) {
-            const aseBytes = await encodeAsepriteAsync(state);
-            const writable = await fileHandle.createWritable();
-            await writable.write(aseBytes.buffer as ArrayBuffer);
-            await writable.close();
-            markSaved();
-            toast.success(`Saved ${fileHandle.name}`);
-            return;
-        }
+      if (isImageFile) {
+        const blob = await renderActiveFramePngBlob(state);
+        const writable = await fileHandle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+        markProjectSaved(resolvedId);
+        toast.success(`Saved ${fileHandle.name}`);
+        return;
+      }
+
+      if (isProjectFile) {
+        const aseBytes = await encodeAsepriteAsync(state);
+        const writable = await fileHandle.createWritable();
+        await writable.write(aseBytes.buffer as ArrayBuffer);
+        await writable.close();
+        markProjectSaved(resolvedId);
+        toast.success(`Saved ${fileHandle.name}`);
+        return;
+      }
+      if (resolvedId === activeProjectId) {
         await saveProjectAs();
+      }
     } catch (e) {
-        console.error("Save failed", e);
-        toast.error("Failed to save project.");
+      console.error('Save failed', e);
+      toast.error('Failed to save project.');
     }
   };
 
   const closeProject = (id: string) => {
     const { projects, activeProjectId } = latestRef.current;
     const projToClose = projects.find(p => p.data.id === id);
-    if (projToClose && projToClose.data && projToClose.data.id !== 'default') {
-      const prevSig = persistedDocsRef.current.get(id);
-      const curSig = makeDocSignature(projToClose.data);
-      if (!prevSig || !isSameDocSignature(prevSig, curSig)) {
-        saveRecentProject(projToClose.data)
-          .then(newEntry => {
-            setRecentProjects(prev => {
-              const filtered = prev.filter(p => p.id !== newEntry.id);
-              return [newEntry, ...filtered].slice(0, 10);
-            });
-          })
-          .catch(console.warn);
-      } else {
-        releasePendingProjectBitmaps(projToClose.data);
-      }
-    }
-    const cancelHydration = hydrationCancelsRef.current.get(id);
-    if (cancelHydration) {
-      cancelHydration();
-      hydrationCancelsRef.current.delete(id);
-    }
-    persistedDocsRef.current.delete(id);
-    releaseScratchRenderBuffers();
+    if (!projToClose) return;
+    finalizeClosedProjects([projToClose]);
 
     let nextActiveId = activeProjectId;
     if (activeProjectId === id) {
-        const idx = projects.findIndex(p => p.data.id === id);
-        const remaining = projects.filter(p => p.data.id !== id);
-        if (remaining.length > 0) {
-            const newIdx = Math.max(0, idx - 1);
-            nextActiveId = remaining[newIdx].data.id;
-        } else {
-            nextActiveId = 'home';
-        }
+      const idx = projects.findIndex(p => p.data.id === id);
+      const remaining = projects.filter(p => p.data.id !== id);
+      if (remaining.length > 0) {
+        const newIdx = Math.max(0, idx - 1);
+        nextActiveId = remaining[newIdx].data.id;
+      } else {
+        nextActiveId = 'home';
+      }
     }
     setProjects(prev => prev.filter(p => p.data.id !== id));
     setActiveProjectId(nextActiveId);
   };
 
   const closeOtherProjects = (keepId: string) => {
-    const { projects } = latestRef.current;
-    const toClose = projects.filter((p) => p.data.id !== keepId).map((p) => p.data.id);
+    const { projects, activeProjectId } = latestRef.current;
+    const toClose = projects.filter(p => p.data.id !== keepId && !p.pinned);
     if (toClose.length === 0) return;
-    toClose.forEach((id) => {
-      const cancelHydration = hydrationCancelsRef.current.get(id);
-      if (cancelHydration) {
-        cancelHydration();
-        hydrationCancelsRef.current.delete(id);
-      }
-      persistedDocsRef.current.delete(id);
-    });
-    releaseScratchRenderBuffers();
-    setProjects((prev) => prev.filter((p) => p.data.id === keepId));
-    setActiveProjectId(keepId);
+    const toCloseIds = new Set(toClose.map(p => p.data.id));
+    finalizeClosedProjects(toClose);
+    setProjects(prev => prev.filter(p => !toCloseIds.has(p.data.id)));
+    if (toCloseIds.has(activeProjectId) || activeProjectId === 'home') {
+      setActiveProjectId(keepId);
+    }
   };
 
   const closeProjectsToRight = (anchorId: string) => {
     const { projects, activeProjectId } = latestRef.current;
-    const anchorIdx = projects.findIndex((p) => p.data.id === anchorId);
+    const anchorIdx = projects.findIndex(p => p.data.id === anchorId);
     if (anchorIdx === -1 || anchorIdx >= projects.length - 1) return;
-    const toCloseIds = new Set(projects.slice(anchorIdx + 1).map((p) => p.data.id));
-    toCloseIds.forEach((id) => {
-      const cancelHydration = hydrationCancelsRef.current.get(id);
-      if (cancelHydration) {
-        cancelHydration();
-        hydrationCancelsRef.current.delete(id);
-      }
-      persistedDocsRef.current.delete(id);
-    });
-    releaseScratchRenderBuffers();
-    setProjects((prev) => prev.filter((p) => !toCloseIds.has(p.data.id)));
+    const toClose = projects.slice(anchorIdx + 1).filter(p => !p.pinned);
+    if (toClose.length === 0) return;
+    const toCloseIds = new Set(toClose.map(p => p.data.id));
+    finalizeClosedProjects(toClose);
+    setProjects(prev => prev.filter(p => !toCloseIds.has(p.data.id)));
     if (toCloseIds.has(activeProjectId)) {
       setActiveProjectId(anchorId);
     }
   };
 
+  const closeSavedProjects = () => {
+    const { projects, activeProjectId } = latestRef.current;
+    const toClose = projects.filter(p => !p.pinned && p.historyIndex === p.lastSavedHistoryIndex);
+    if (toClose.length === 0) return;
+    const toCloseIds = new Set(toClose.map(p => p.data.id));
+    const remaining = projects.filter(p => !toCloseIds.has(p.data.id));
+    finalizeClosedProjects(toClose);
+    setProjects(prev => prev.filter(p => !toCloseIds.has(p.data.id)));
+    if (toCloseIds.has(activeProjectId)) {
+      setActiveProjectId(remaining.length > 0 ? remaining[remaining.length - 1].data.id : 'home');
+    }
+  };
+
   const closeAllProjects = () => {
+    const { projects, activeProjectId } = latestRef.current;
+    const toClose = projects.filter(p => !p.pinned);
+    if (toClose.length === 0) return;
+    const toCloseIds = new Set(toClose.map(p => p.data.id));
+    const remaining = projects.filter(p => !toCloseIds.has(p.data.id));
+    finalizeClosedProjects(toClose);
+    setProjects(prev => prev.filter(p => !toCloseIds.has(p.data.id)));
+    if (remaining.length === 0) {
+      setActiveProjectId('home');
+    } else if (toCloseIds.has(activeProjectId)) {
+      setActiveProjectId(remaining[0].data.id);
+    }
+  };
+
+  const duplicateProject = (sourceId: string) => {
     const { projects } = latestRef.current;
-    projects.forEach((p) => {
-      const id = p.data.id;
-      const cancelHydration = hydrationCancelsRef.current.get(id);
-      if (cancelHydration) {
-        cancelHydration();
-        hydrationCancelsRef.current.delete(id);
-      }
-      persistedDocsRef.current.delete(id);
+    const sourceIdx = projects.findIndex(p => p.data.id === sourceId);
+    if (sourceIdx === -1) return;
+    const source = projects[sourceIdx];
+    markFramesBuffersShared(source.data.frames);
+
+    const newId = `project-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const nextTitle = getDuplicateTitle(
+      source.data.title,
+      projects.map(p => p.data.title)
+    );
+    const clonedData: ProjectState = {
+      ...source.data,
+      id: newId,
+      title: nextTitle,
+      fileHandle: undefined,
+      frames: source.data.frames.map(f => ({
+        ...f,
+        layerData: { ...f.layerData },
+      })),
+      layers: source.data.layers.map(l => ({ ...l })),
+      palette: [...source.data.palette],
+      tags: source.data.tags ? source.data.tags.map(t => ({ ...t })) : undefined,
+      slices: source.data.slices ? source.data.slices.map(s => ({ ...s, keys: s.keys.map(k => ({ ...k })) })) : undefined,
+      guides: source.data.guides ? source.data.guides.map(g => ({ ...g })) : undefined,
+    };
+
+    const initialEntry: HistoryEntry = {
+      id: createHistoryId('step'),
+      kind: 'snapshot',
+      state: clonedData,
+      action: 'Duplicate Document',
+      timestamp: Date.now(),
+    };
+
+    const clonedInstance: ProjectInstance = {
+      data: clonedData,
+      history: [initialEntry],
+      historyIndex: 0,
+      lastSavedHistoryIndex: -1,
+      snapshots: [],
+      pinned: false,
+    };
+
+    setProjects(prev => {
+      const idx = prev.findIndex(p => p.data.id === sourceId);
+      const next = prev.slice();
+      const insertAt = idx === -1 ? next.length : Math.max(next.filter(p => p.pinned).length, idx + 1);
+      next.splice(insertAt, 0, clonedInstance);
+      return next;
     });
-    releaseScratchRenderBuffers();
-    setProjects(() => []);
-    setActiveProjectId('home');
+    setActiveProjectId(newId);
+    toast.success(`Duplicated as "${nextTitle}"`);
+  };
+
+  const renameProject = (id: string, nextTitle: string) => {
+    const trimmed = nextTitle.trim();
+    if (!trimmed) return;
+    setProjects(prev =>
+      prev.map(p => {
+        if (p.data.id !== id || p.data.title === trimmed) return p;
+        return {
+          ...p,
+          data: {
+            ...p.data,
+            title: trimmed,
+          },
+        };
+      })
+    );
+  };
+
+  const togglePinProject = (id: string) => {
+    setProjects(prev => {
+      const next = prev.map(p =>
+        p.data.id === id ? { ...p, pinned: !p.pinned } : p
+      );
+      return partitionPinnedTabs(
+        next.map(p => ({ ...p, id: p.data.id, isPinned: Boolean(p.pinned) }))
+      ).map(({ id: _id, isPinned: _isPinned, ...rest }) => rest as ProjectInstance);
+    });
   };
 
   const reorderProjects = (fromId: string, targetIndex: number) => {
-    setProjects((prev) => {
-      const fromIdx = prev.findIndex((p) => p.data.id === fromId);
-      if (fromIdx === -1) return prev;
-      const clampedTarget = Math.max(0, Math.min(prev.length, targetIndex));
-      const next = [...prev];
-      const [moved] = next.splice(fromIdx, 1);
-      const insertAt = fromIdx < clampedTarget ? clampedTarget - 1 : clampedTarget;
-      if (insertAt === fromIdx) return prev;
-      next.splice(Math.max(0, Math.min(next.length, insertAt)), 0, moved);
-      return next;
+    setProjects(prev => {
+      const meta = prev.map(p => ({ id: p.data.id, isPinned: Boolean(p.pinned) }));
+      const reorderedMeta = reorderTabsWithPins(meta, fromId, targetIndex);
+      let changed = false;
+      for (let i = 0; i < reorderedMeta.length; i++) {
+        if (reorderedMeta[i].id !== meta[i].id) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return prev;
+      const byId = new Map(prev.map(p => [p.data.id, p]));
+      return reorderedMeta.map(m => byId.get(m.id)!);
     });
   };
 
   const switchTab = (direction: 'next' | 'prev') => {
-      const { projects, activeProjectId } = latestRef.current;
-      if (activeProjectId === 'home') {
-          if (projects.length > 0) {
-              setActiveProjectId(direction === 'next' ? projects[0].data.id : projects[projects.length - 1].data.id);
-          }
-          return;
-      }
-      const idx = projects.findIndex(p => p.data.id === activeProjectId);
-      if (idx === -1) return;
-      let newIdx = direction === 'next' ? idx + 1 : idx - 1;
-      if (newIdx >= projects.length) newIdx = 0;
-      if (newIdx < 0) newIdx = projects.length - 1;
-      setActiveProjectId(projects[newIdx].data.id);
+    const { projects, activeProjectId } = latestRef.current;
+    if (projects.length === 0) return;
+    if (activeProjectId === 'home') {
+      setActiveProjectId(
+        direction === 'next' ? projects[0].data.id : projects[projects.length - 1].data.id
+      );
+      return;
+    }
+    const idx = projects.findIndex(p => p.data.id === activeProjectId);
+    if (idx === -1) return;
+    let newIdx = direction === 'next' ? idx + 1 : idx - 1;
+    if (newIdx >= projects.length) newIdx = 0;
+    if (newIdx < 0) newIdx = projects.length - 1;
+    setActiveProjectId(projects[newIdx].data.id);
+  };
+
+  const switchTabByIndex = (tabIndex: number) => {
+    const { projects } = latestRef.current;
+    if (projects.length === 0) return;
+    const target = tabIndex < 0 ? projects[projects.length - 1] : projects[tabIndex];
+    if (target) {
+      setActiveProjectId(target.data.id);
+    }
+  };
+
+  const moveActiveTab = (delta: -1 | 1) => {
+    const { projects, activeProjectId } = latestRef.current;
+    const idx = projects.findIndex(p => p.data.id === activeProjectId);
+    if (idx === -1) return;
+    reorderProjects(activeProjectId, idx + delta);
   };
 
   const undo = () => {
@@ -5790,9 +5972,15 @@ export function useProject() {
     closeProject,
     closeOtherProjects,
     closeProjectsToRight,
+    closeSavedProjects,
     closeAllProjects,
+    duplicateProject,
+    renameProject,
+    togglePinProject,
     reorderProjects,
     switchTab,
+    switchTabByIndex,
+    moveActiveTab,
     updateState,
     undo,
     redo,
@@ -5922,9 +6110,15 @@ export function useProject() {
     closeProject,
     closeOtherProjects,
     closeProjectsToRight,
+    closeSavedProjects,
     closeAllProjects,
+    duplicateProject,
+    renameProject,
+    togglePinProject,
     reorderProjects,
     switchTab,
+    switchTabByIndex,
+    moveActiveTab,
     updateState,
     undo,
     redo,

@@ -836,7 +836,14 @@ export default function App() {
     setIsResizeCanvasDialogOpen(true);
   };
   const openReferenceImageDialog = () => setIsReferenceImageDialogOpen(true);
-  const openSpritePropertiesDialog = () => setIsSpritePropertiesOpen(true);
+  const openSpritePropertiesDialog = (targetProjectId?: string) => {
+    if (targetProjectId && targetProjectId !== activeProjectId) {
+      projectActions.setActiveProjectId(targetProjectId);
+      requestAnimationFrame(() => setIsSpritePropertiesOpen(true));
+      return;
+    }
+    setIsSpritePropertiesOpen(true);
+  };
   const openSlicesDialog = () => setIsSlicesOpen(true);
   const openOutlineDialog = () => setIsOutlineDialogOpen(true);
 
@@ -1002,6 +1009,8 @@ export default function App() {
       ...projectActions,
       canUndo,
       canRedo,
+      historyIndex,
+      lastSavedHistoryIndex,
       undo: handleUndoWithStatus,
       redo: handleRedoWithStatus,
       createSnapshot: handleCreateSnapshotWithStatus,

@@ -1339,8 +1339,43 @@ export const DesktopLayout: React.FC<DesktopLayoutProps> = ({
   const isMac = useIsMac();
   const cmdPaletteCommand = commands.find((c) => c.id === 'app.commandPalette');
   const shortcutsCommand = commands.find((c) => c.id === 'app.keyboardShortcuts');
+  const newProjectCommand = commands.find((c) => c.id === 'file.new');
+  const closeTabCommand = commands.find((c) => c.id === 'file.close');
   const cmdPaletteHint = cmdPaletteCommand?.hotkey || (isMac ? '⌘K' : 'Ctrl+K');
   const shortcutsHint = shortcutsCommand?.hotkey || (isMac ? '⌘/' : 'Ctrl+/');
+  const newProjectShortcut = newProjectCommand?.hotkey || undefined;
+  const closeTabShortcut = closeTabCommand?.hotkey || undefined;
+
+  // Keep TabStrip handlers referentially stable across canvas strokes and zoom ticks.
+  const tabHandlersRef = useRef({
+    projectActions,
+    onImportFiles,
+  });
+  useLayoutEffect(() => {
+    tabHandlersRef.current = { projectActions, onImportFiles };
+  });
+  const [stableTabHandlers] = useState(() => ({
+    onSelectProject: (id: string) => tabHandlersRef.current.projectActions.setActiveProjectId(id),
+    onCloseProject: (id: string) => tabHandlersRef.current.projectActions.closeProject(id),
+    onCloseOtherProjects: (keepId: string) =>
+      tabHandlersRef.current.projectActions.closeOtherProjects(keepId),
+    onCloseProjectsToRight: (anchorId: string) =>
+      tabHandlersRef.current.projectActions.closeProjectsToRight(anchorId),
+    onCloseSavedProjects: () => tabHandlersRef.current.projectActions.closeSavedProjects(),
+    onCloseAllProjects: () => tabHandlersRef.current.projectActions.closeAllProjects(),
+    onDuplicateProject: (id: string) => tabHandlersRef.current.projectActions.duplicateProject(id),
+    onRenameProject: (id: string, nextTitle: string) =>
+      tabHandlersRef.current.projectActions.renameProject(id, nextTitle),
+    onTogglePinProject: (id: string) => tabHandlersRef.current.projectActions.togglePinProject(id),
+    onReorderProjects: (fromId: string, targetIndex: number) =>
+      tabHandlersRef.current.projectActions.reorderProjects(fromId, targetIndex),
+    onSaveProject: (targetProjectId?: string) =>
+      tabHandlersRef.current.projectActions.saveProject(targetProjectId),
+    onOpenSpriteProperties: (targetProjectId?: string) =>
+      tabHandlersRef.current.projectActions.openSpritePropertiesDialog(targetProjectId),
+    onNewProject: () => tabHandlersRef.current.projectActions.createProject(),
+    onDropFiles: (files: File[]) => tabHandlersRef.current.onImportFiles?.(files),
+  }));
 
   const isHome = activeProjectId === 'home';
   const activeLayerName = state.layers.find((l) => l.id === state.activeLayerId)?.name;
@@ -1447,16 +1482,22 @@ export const DesktopLayout: React.FC<DesktopLayoutProps> = ({
       <TabStrip
         tabs={tabs}
         activeProjectId={activeProjectId}
-        onSelectProject={projectActions.setActiveProjectId}
-        onCloseProject={projectActions.closeProject}
-        onCloseOtherProjects={projectActions.closeOtherProjects}
-        onCloseProjectsToRight={projectActions.closeProjectsToRight}
-        onCloseAllProjects={projectActions.closeAllProjects}
-        onReorderProjects={projectActions.reorderProjects}
-        onSaveProject={projectActions.saveProject}
-        onOpenSpriteProperties={projectActions.openSpritePropertiesDialog}
-        onNewProject={projectActions.createProject}
-        onDropFiles={onImportFiles}
+        onSelectProject={stableTabHandlers.onSelectProject}
+        onCloseProject={stableTabHandlers.onCloseProject}
+        onCloseOtherProjects={stableTabHandlers.onCloseOtherProjects}
+        onCloseProjectsToRight={stableTabHandlers.onCloseProjectsToRight}
+        onCloseSavedProjects={stableTabHandlers.onCloseSavedProjects}
+        onCloseAllProjects={stableTabHandlers.onCloseAllProjects}
+        onDuplicateProject={stableTabHandlers.onDuplicateProject}
+        onRenameProject={stableTabHandlers.onRenameProject}
+        onTogglePinProject={stableTabHandlers.onTogglePinProject}
+        onReorderProjects={stableTabHandlers.onReorderProjects}
+        onSaveProject={stableTabHandlers.onSaveProject}
+        onOpenSpriteProperties={stableTabHandlers.onOpenSpriteProperties}
+        onNewProject={stableTabHandlers.onNewProject}
+        onDropFiles={onImportFiles ? stableTabHandlers.onDropFiles : undefined}
+        newProjectShortcut={newProjectShortcut}
+        closeTabShortcut={closeTabShortcut}
       />
 
       {isHome ? (

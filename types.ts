@@ -314,6 +314,7 @@ export interface ProjectInstance {
   historyIndex: number;
   lastSavedHistoryIndex: number;
   snapshots: HistorySnapshot[];
+  pinned?: boolean;
 }
 
 export interface SavedPalette {

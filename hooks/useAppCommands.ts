@@ -32,6 +32,7 @@ import {
   FOCUS_MENUBAR_EVENT,
   SPRING_LOAD_TOOL_BY_COMMAND,
 } from '../components/commands/commandMetadata';
+import { confirmCloseSingleTab } from '../components/document/confirmTabClose';
 
 interface UseAppCommandsProps {
   state: ProjectState;
@@ -77,8 +78,13 @@ interface UseAppCommandsProps {
     saveProject: () => void;
     saveProjectAs: () => void;
     createProject: () => void;
+    duplicateProject?: (id: string) => void;
     closeProject: (id: string) => void;
     switchTab: (dir: 'next' | 'prev') => void;
+    switchTabByIndex?: (tabIndex: number) => void;
+    moveActiveTab?: (delta: -1 | 1) => void;
+    historyIndex?: number;
+    lastSavedHistoryIndex?: number;
     setColorMode: (mode: ColorMode) => void;
     openResizeDialog: () => void;
     openSpriteSizeDialog?: () => void;
@@ -281,11 +287,36 @@ function buildAppCommands(
         perform: (rt) => rt.latest.projectActions.saveProjectAs(),
       },
       {
+        id: 'file.duplicateDocument',
+        label: 'Duplicate Tab',
+        category: 'File',
+        perform: (rt) => rt.latest.projectActions.duplicateProject?.(rt.latest.state.id),
+      },
+      {
         id: 'file.close',
         label: 'Close Project',
         category: 'File',
         defaultKeys: ['alt+w'],
-        perform: (rt) => rt.latest.projectActions.closeProject(rt.latest.state.id),
+        perform: (rt) => {
+          const pa = rt.latest.projectActions;
+          const st = rt.latest.state;
+          if (!st?.id || st.id === 'default') return;
+          const isDirty =
+            typeof pa.historyIndex === 'number' &&
+            typeof pa.lastSavedHistoryIndex === 'number' &&
+            pa.historyIndex !== pa.lastSavedHistoryIndex;
+          if (!isDirty) {
+            pa.closeProject(st.id);
+            return;
+          }
+          void confirmCloseSingleTab({
+            id: st.id,
+            title: st.title,
+            isDirty: true,
+          }).then((ok) => {
+            if (ok) pa.closeProject(st.id);
+          });
+        },
       },
       {
         id: 'file.export',
@@ -324,6 +355,34 @@ function buildAppCommands(
         category: 'View',
         defaultKeys: ['ctrl+shift+tab'],
         perform: (rt) => rt.latest.projectActions.switchTab('prev'),
+      },
+      {
+        id: 'view.moveTabLeft',
+        label: 'Move Tab Left',
+        category: 'View',
+        defaultKeys: ['alt+shift+arrowleft'],
+        perform: (rt) => rt.latest.projectActions.moveActiveTab?.(-1),
+      },
+      {
+        id: 'view.moveTabRight',
+        label: 'Move Tab Right',
+        category: 'View',
+        defaultKeys: ['alt+shift+arrowright'],
+        perform: (rt) => rt.latest.projectActions.moveActiveTab?.(1),
+      },
+      ...Array.from({ length: 8 }, (_, idx) => ({
+        id: `view.tab${idx + 1}`,
+        label: `Switch to Tab ${idx + 1}`,
+        category: 'View' as const,
+        defaultKeys: [`alt+${idx + 1}`],
+        perform: (rt: CommandRuntime) => rt.latest.projectActions.switchTabByIndex?.(idx),
+      })),
+      {
+        id: 'view.lastTab',
+        label: 'Switch to Last Tab',
+        category: 'View',
+        defaultKeys: ['alt+9'],
+        perform: (rt) => rt.latest.projectActions.switchTabByIndex?.(-1),
       },
       {
         id: 'view.fileTree',
