@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react';
 import {
   CropAspectPreset,
   CropGuideMode,
@@ -9,11 +9,13 @@ import {
 import { MAX_CANVAS_DIM, MIN_CANVAS_DIM } from '../constants';
 import { getSelectionBoundingBox } from '../utils';
 import {
+  CropChangeSummary,
   clampCropRect,
   fitRectToAspectRatio,
   getAspectRatioValue,
   getProjectContentBounds,
   isFullCanvasCrop,
+  summarizeCropChange,
 } from '../utils/crop';
 import { toast } from '../components/ui/toast';
 import { setStatusMessage } from './useStatusStore';
@@ -27,6 +29,7 @@ export interface CropSessionController {
   contentBounds: CropRect | null;
   hasSelection: boolean;
   isDirty: boolean;
+  cropSummary: CropChangeSummary;
   setCropRect: (rect: CropRect) => void;
   updateField: (field: 'x' | 'y' | 'w' | 'h', value: number) => void;
   setAspectPreset: (preset: CropAspectPreset) => void;
@@ -74,9 +77,11 @@ export function useCropSession({
   const stateRef = useRef(state);
   const cropRectRef = useRef(cropRect);
   const aspectPresetRef = useRef(aspectPreset);
-  stateRef.current = state;
-  cropRectRef.current = cropRect;
-  aspectPresetRef.current = aspectPreset;
+  useLayoutEffect(() => {
+    stateRef.current = state;
+    cropRectRef.current = cropRect;
+    aspectPresetRef.current = aspectPreset;
+  });
 
   // Track last non-crop tool so Apply/Cancel returns seamlessly to it
   useEffect(() => {
@@ -85,7 +90,7 @@ export function useCropSession({
     }
   }, [state.tool]);
 
-  // Initialize crop rect & content bounds whenever entering crop mode or switching projects/dimensions
+  // Initialize crop rect & content bounds only when entering crop mode or switching projects/dimensions
   const initKeyRef = useRef<string>('');
   useEffect(() => {
     if (!isActive) {
@@ -97,18 +102,19 @@ export function useCropSession({
     if (initKeyRef.current === key) return;
     initKeyRef.current = key;
 
+    const curState = stateRef.current;
     const bounds = getProjectContentBounds(
-      state.frames,
-      state.layers,
-      state.width,
-      state.height,
-      { scope: 'all-frames', activeFrameIndex: state.activeFrameIndex }
+      curState.frames,
+      curState.layers,
+      curState.width,
+      curState.height,
+      { scope: 'all-frames', activeFrameIndex: curState.activeFrameIndex }
     );
     setContentBounds(bounds);
     setAspectPresetState('free');
 
-    if (state.selection && state.selection.size > 0) {
-      const selBox = getSelectionBoundingBox(state.selection, state.width);
+    if (curState.selection && curState.selection.size > 0) {
+      const selBox = getSelectionBoundingBox(curState.selection, curState.width);
       if (selBox.w > 0 && selBox.h > 0) {
         setCropRectState(clampCropRect(selBox));
         return;
@@ -118,10 +124,10 @@ export function useCropSession({
     setCropRectState({
       x: 0,
       y: 0,
-      w: state.width,
-      h: state.height,
+      w: curState.width,
+      h: curState.height,
     });
-  }, [isActive, state.id, state.width, state.height, state.selection, state.frames, state.layers, state.activeFrameIndex]);
+  }, [isActive, state.id, state.width, state.height]);
 
   const setCropRect = useCallback((next: CropRect) => {
     setCropRectState(clampCropRect(next));
@@ -181,6 +187,7 @@ export function useCropSession({
       if (prev === '3:4') return '4:3';
       if (prev === '16:9') return '9:16';
       if (prev === '9:16') return '16:9';
+      if (prev === 'original' && stateRef.current.width !== stateRef.current.height) return 'free';
       return prev;
     });
   }, []);
@@ -254,19 +261,26 @@ export function useCropSession({
       return;
     }
 
-    const isExpanding =
-      rect.x < 0 ||
-      rect.y < 0 ||
-      rect.x + rect.w > curState.width ||
-      rect.y + rect.h > curState.height;
-    const verb = isExpanding ? 'Resize & Crop' : 'Crop Canvas';
+    const summary = summarizeCropChange(rect, curState.width, curState.height);
+    const verb =
+      summary.mode === 'expand'
+        ? 'Expand Canvas'
+        : summary.mode === 'mixed'
+          ? 'Resize & Crop'
+          : 'Crop Canvas';
+    const doneVerb =
+      summary.mode === 'expand'
+        ? 'Expanded'
+        : summary.mode === 'mixed'
+          ? 'Resized'
+          : 'Cropped';
 
     const applied = cropToRect(rect, {
       action: `${verb} (${rect.w}×${rect.h})`,
       nextTool: returnTool,
     });
     if (applied) {
-      setStatusMessage({ text: `Cropped canvas to ${rect.w}×${rect.h} px`, type: 'success' });
+      setStatusMessage({ text: `${doneVerb} canvas to ${rect.w}×${rect.h} px`, type: 'success' });
     }
   }, [cropToRect, updateState]);
 
@@ -277,7 +291,11 @@ export function useCropSession({
   }, [updateState]);
 
   const hasSelection = Boolean(state.selection && state.selection.size > 0);
-  const isDirty = !isFullCanvasCrop(cropRect, state.width, state.height);
+  const cropSummary = useMemo(
+    () => summarizeCropChange(cropRect, state.width, state.height),
+    [cropRect, state.width, state.height]
+  );
+  const isDirty = cropSummary.mode !== 'unchanged';
 
   return {
     isActive,
@@ -288,6 +306,7 @@ export function useCropSession({
     contentBounds,
     hasSelection,
     isDirty,
+    cropSummary,
     setCropRect,
     updateField,
     setAspectPreset,

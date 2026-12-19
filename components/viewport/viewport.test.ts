@@ -536,6 +536,7 @@ describe("Viewport UI SSR markup & accessibility wiring", () => {
         showGuides: true,
         lockGuides: false,
         selectionBox: null,
+        cropRect: { x: 8, y: 8, w: 32, h: 24 },
         onStartGuideDragFromRuler: () => {},
         onQuickAddGuide: () => {},
         onOpenGuideDialog: () => {},

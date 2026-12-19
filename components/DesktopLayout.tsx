@@ -870,6 +870,8 @@ const DesktopWorkspace: React.FC<DesktopWorkspaceProps> = ({
       onCropCancel={cropSession?.cancelCrop}
       onCropFitContent={cropSession ? () => cropSession.fitToContent('all-frames') : undefined}
       onCropReset={cropSession?.resetToFullCanvas}
+      cropHasSelection={cropSession?.hasSelection}
+      onCropFitSelection={cropSession?.fitToSelection}
       guides={state.guides}
       onUpdateGuides={projectActions.updateGuides}
       onOpenGuideDialog={projectActions.openGuideDialog}

@@ -59,6 +59,18 @@ import {
 } from './Icons';
 import { Button } from './ui/button';
 import {
+  Toolbar,
+  ToolbarButton,
+  ToolbarGroup,
+  ToolbarSeparator,
+} from './ui/toolbar';
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipShortcut,
+  TooltipTrigger,
+} from './ui/tooltip';
+import {
   Menu,
   MenuCheckboxItem,
   MenuContent,
@@ -96,8 +108,9 @@ import {
   getAspectRatioValue,
   getCropHandleCursor,
   hitTestCropHandle,
-  isFullCanvasCrop,
   isSameCropRect,
+  snapCropCoord,
+  summarizeCropChange,
 } from '../utils/crop';
 import {
   TransformHandle,
@@ -202,8 +215,6 @@ interface TransformPreviewCache {
   layers: Map<string, TransformLayerPreview>;
   singleLayerId: string | null;
   box: { x: number; y: number; w: number; h: number };
-  overlayOnPresentSource: boolean;
-  effOpacity: number;
 }
 
 interface TransformDragState {
@@ -263,6 +274,11 @@ interface CropDragState {
   initialRect: CropRect;
   currentRect: CropRect;
   guides: CropSnapGuide[];
+  lastClientX: number;
+  lastClientY: number;
+  spaceDragging: boolean;
+  spaceAnchorFloatX: number;
+  spaceAnchorFloatY: number;
 }
 
 interface CachedSelectionPath {
@@ -499,6 +515,8 @@ interface CanvasProps {
   onCropCancel?: () => void;
   onCropFitContent?: () => void;
   onCropReset?: () => void;
+  cropHasSelection?: boolean;
+  onCropFitSelection?: () => void;
   guides?: CanvasGuide[];
   onUpdateGuides?: (guides: CanvasGuide[], actionLabel?: string) => void;
   onOpenGuideDialog?: (opts?: {
@@ -571,6 +589,8 @@ export const Canvas: React.FC<CanvasProps> = ({
   onCropCancel,
   onCropFitContent,
   onCropReset,
+  cropHasSelection = false,
+  onCropFitSelection,
   guides = [],
   onUpdateGuides,
   onOpenGuideDialog,
@@ -579,21 +599,25 @@ export const Canvas: React.FC<CanvasProps> = ({
 }) => {
   const overlaySettings = useViewportOverlaySettings();
   const overlaySettingsRef = useRef(overlaySettings);
-  overlaySettingsRef.current = overlaySettings;
   const guidesRef = useRef<readonly CanvasGuide[]>(guides);
-  guidesRef.current = guides;
   const onUpdateGuidesRef = useRef(onUpdateGuides);
-  onUpdateGuidesRef.current = onUpdateGuides;
   const gridConfigRef = useRef(gridConfig);
-  gridConfigRef.current = gridConfig;
+  useLayoutEffect(() => {
+    overlaySettingsRef.current = overlaySettings;
+    guidesRef.current = guides;
+    onUpdateGuidesRef.current = onUpdateGuides;
+    gridConfigRef.current = gridConfig;
+  });
 
   const [hoveredGuideId, setHoveredGuideId] = useState<string | null>(null);
   const hoveredGuideIdRef = useRef<string | null>(null);
   const [isGuideDragging, setIsGuideDragging] = useState(false);
+  const [activeGuideDragOrientation, setActiveGuideDragOrientation] = useState<'horizontal' | 'vertical' | null>(null);
   const guideDragRef = useRef<{
     guideId: string | null;
     isNew: boolean;
     orientation: 'horizontal' | 'vertical';
+    effectiveOrientation?: 'horizontal' | 'vertical';
     position: number;
     color: string;
     overRuler: boolean;
@@ -623,6 +647,7 @@ export const Canvas: React.FC<CanvasProps> = ({
   const lastDrawClientRef = useRef<{ x: number; y: number } | null>(null);
   const isDrawingRef = useRef<boolean>(false);
   const [selectionHoverMoveOutline, setSelectionHoverMoveOutline] = useState(false);
+  const [isSelectionMovingOutline, setIsSelectionMovingOutline] = useState(false);
   const [customPivot, setCustomPivot] = useState<Position | null>(null);
   const customPivotRef = useRef<Position | null>(null);
   const selectionDragRef = useRef<SelectionDragState | null>(null);
@@ -717,6 +742,8 @@ export const Canvas: React.FC<CanvasProps> = ({
     layerSig: string;
   } | null>(null);
   const transformPreviewRef = useRef<TransformPreviewCache | null>(null);
+  const transformOverlayOnPresentRef = useRef<boolean>(false);
+  const transformOverlayEffOpacityRef = useRef<number>(100);
   const transformDragRef = useRef<TransformDragState | null>(null);
   const transformRafIdRef = useRef<number | null>(null);
   const liveOpacityViewportModeRef = useRef<boolean>(false);
@@ -1061,6 +1088,8 @@ export const Canvas: React.FC<CanvasProps> = ({
           releaseCanvas(entry.bgCanvas);
         });
         transformPreviewRef.current = null;
+        transformOverlayOnPresentRef.current = false;
+        transformOverlayEffOpacityRef.current = 100;
       }
       layerCanvasCacheRef.current.forEach((entry) => releaseCanvas(entry.canvas));
       layerCanvasCacheRef.current.clear();
@@ -1323,9 +1352,9 @@ export const Canvas: React.FC<CanvasProps> = ({
         layers: previewLayers,
         singleLayerId,
         box,
-        overlayOnPresentSource: false,
-        effOpacity: 100,
       };
+      transformOverlayOnPresentRef.current = false;
+      transformOverlayEffOpacityRef.current = 100;
       return true;
     },
     [frames, activeFrameIndex, editableTransformLayerIds, palette, colorMode, width, height, releaseTransformPreview]
@@ -1436,24 +1465,14 @@ export const Canvas: React.FC<CanvasProps> = ({
 
   const cropSnapTargets = useMemo(() => {
     if (!cropSnapEnabled) return null;
-    const base = buildCropSnapTargets(width, height, cropContentBounds);
-    if (!overlaySettings.showGuides || !overlaySettings.snapToGuides || guides.length === 0) {
-      return base;
-    }
-    const xTargets = [...base.x];
-    const yTargets = [...base.y];
-    for (const g of guides) {
-      if (g.orientation === 'vertical') {
-        if (!xTargets.some((t) => t.pos === g.position)) {
-          xTargets.push({ pos: g.position, kind: 'canvas' });
-        }
-      } else {
-        if (!yTargets.some((t) => t.pos === g.position)) {
-          yTargets.push({ pos: g.position, kind: 'canvas' });
-        }
-      }
-    }
-    return { x: xTargets, y: yTargets };
+    const activeGuides =
+      overlaySettings.showGuides && overlaySettings.snapToGuides && guides.length > 0
+        ? guides
+        : undefined;
+    return buildCropSnapTargets(width, height, cropContentBounds, {
+      guides: activeGuides,
+      includeCenter: true,
+    });
   }, [cropSnapEnabled, width, height, cropContentBounds, overlaySettings.showGuides, overlaySettings.snapToGuides, guides]);
 
   const samplePixelAt = useCallback((x: number, y: number) => {
@@ -1510,6 +1529,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         guideId: null,
         isNew: true,
         orientation,
+        effectiveOrientation: orientation,
         position: Math.round(rawPos),
         color: DEFAULT_GUIDE_COLOR,
         overRuler: true,
@@ -1517,6 +1537,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         lastClientX: clientX,
         lastClientY: clientY,
       };
+      setActiveGuideDragOrientation(orientation);
       setIsGuideDragging(true);
       renderUIRef.current();
     },
@@ -1575,6 +1596,7 @@ export const Canvas: React.FC<CanvasProps> = ({
           guideId: hitGuide.id,
           isNew: false,
           orientation: hitGuide.orientation,
+          effectiveOrientation: hitGuide.orientation,
           position: hitGuide.position,
           color: hitGuide.color || DEFAULT_GUIDE_COLOR,
           overRuler: false,
@@ -1582,6 +1604,7 @@ export const Canvas: React.FC<CanvasProps> = ({
           lastClientX: clientX,
           lastClientY: clientY,
         };
+        setActiveGuideDragOrientation(hitGuide.orientation);
         setIsGuideDragging(true);
         renderUIRef.current();
         return;
@@ -1624,6 +1647,11 @@ export const Canvas: React.FC<CanvasProps> = ({
         initialRect: { ...cropRect },
         currentRect: handle === 'new' ? { x, y, w: 1, h: 1 } : { ...cropRect },
         guides: [],
+        lastClientX: clientX,
+        lastClientY: clientY,
+        spaceDragging: false,
+        spaceAnchorFloatX: floatX,
+        spaceAnchorFloatY: floatY,
       };
       cropHoverHandleRef.current = handle;
       setCropHoverHandle(handle);
@@ -1879,6 +1907,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         lastClientX: clientX,
         lastClientY: clientY,
       };
+      setIsSelectionMovingOutline(kind === 'move-outline');
       setIsSelectionDragging(true);
       setIsDrawing(true);
       setStartPos(pos);
@@ -1982,6 +2011,7 @@ export const Canvas: React.FC<CanvasProps> = ({
     }
     if (selectionDragRef.current) {
       selectionDragRef.current = null;
+      setIsSelectionMovingOutline(false);
       setIsSelectionDragging(false);
       setIsDrawing(false);
       setStartPos(null);
@@ -1999,6 +2029,7 @@ export const Canvas: React.FC<CanvasProps> = ({
     }
     if (guideDragRef.current) {
       guideDragRef.current = null;
+      setActiveGuideDragOrientation(null);
       setIsGuideDragging(false);
       renderUIRef.current();
       return true;
@@ -2067,8 +2098,10 @@ export const Canvas: React.FC<CanvasProps> = ({
         activeGuideDrag.position = snapped.position;
         activeGuideDrag.snappedTo = snapped.snappedTo;
         activeGuideDrag.overRuler = overRuler;
-        (activeGuideDrag as { effectiveOrientation?: 'horizontal' | 'vertical' }).effectiveOrientation =
-          effectiveOrientation;
+        if (activeGuideDrag.effectiveOrientation !== effectiveOrientation) {
+          activeGuideDrag.effectiveOrientation = effectiveOrientation;
+          setActiveGuideDragOrientation(effectiveOrientation);
+        }
         renderUIRef.current();
       }
       return;
@@ -2130,6 +2163,8 @@ export const Canvas: React.FC<CanvasProps> = ({
       const screen = getScreenCoords(clientX, clientY);
       const cDrag = cropDragRef.current;
       if (cDrag && screen) {
+        cDrag.lastClientX = clientX;
+        cDrag.lastClientY = clientY;
         const curPan = panRef.current;
         const curZoom = zoomRef.current;
         const floatX = (screen.sx - curPan.x) / curZoom;
@@ -2143,25 +2178,31 @@ export const Canvas: React.FC<CanvasProps> = ({
         let guides: CropSnapGuide[] = [];
 
         if (cDrag.handle === 'new') {
+          if (cDrag.spaceDragging) {
+            const shiftX = floatX - cDrag.spaceAnchorFloatX;
+            const shiftY = floatY - cDrag.spaceAnchorFloatY;
+            cDrag.startFloatX += shiftX;
+            cDrag.startFloatY += shiftY;
+            cDrag.startPixelX = Math.round(cDrag.startFloatX);
+            cDrag.startPixelY = Math.round(cDrag.startFloatY);
+            cDrag.spaceAnchorFloatX = floatX;
+            cDrag.spaceAnchorFloatY = floatY;
+          }
           const sx = cDrag.startPixelX;
           const sy = cDrag.startPixelY;
           let ex = Math.round(floatX);
           let ey = Math.round(floatY);
 
-          if (cropSnapTargets && snapThresholdPx > 0) {
-            for (const t of cropSnapTargets.x) {
-              if (Math.abs(ex - t.pos) <= snapThresholdPx) {
-                ex = t.pos;
-                guides.push({ axis: 'x', pos: t.pos, kind: t.kind });
-                break;
-              }
+          if (!cDrag.spaceDragging && cropSnapTargets && snapThresholdPx > 0) {
+            const sxSnap = snapCropCoord(ex, cropSnapTargets.x, snapThresholdPx);
+            if (sxSnap.snapped) {
+              ex = sxSnap.value;
+              guides.push({ axis: 'x', pos: sxSnap.snapped.pos, kind: sxSnap.snapped.kind });
             }
-            for (const t of cropSnapTargets.y) {
-              if (Math.abs(ey - t.pos) <= snapThresholdPx) {
-                ey = t.pos;
-                guides.push({ axis: 'y', pos: t.pos, kind: t.kind });
-                break;
-              }
+            const sySnap = snapCropCoord(ey, cropSnapTargets.y, snapThresholdPx);
+            if (sySnap.snapped) {
+              ey = sySnap.value;
+              guides.push({ axis: 'y', pos: sySnap.snapped.pos, kind: sySnap.snapped.kind });
             }
           }
 
@@ -2491,11 +2532,10 @@ export const Canvas: React.FC<CanvasProps> = ({
     const activeGuideDrag = guideDragRef.current;
     if (activeGuideDrag) {
       guideDragRef.current = null;
+      setActiveGuideDragOrientation(null);
       setIsGuideDragging(false);
       const updater = onUpdateGuidesRef.current;
-      const finalOrientation =
-        (activeGuideDrag as { effectiveOrientation?: 'horizontal' | 'vertical' }).effectiveOrientation ??
-        activeGuideDrag.orientation;
+      const finalOrientation = activeGuideDrag.effectiveOrientation ?? activeGuideDrag.orientation;
       if (updater) {
         if (activeGuideDrag.overRuler) {
           if (!activeGuideDrag.isNew && activeGuideDrag.guideId) {
@@ -2585,6 +2625,7 @@ export const Canvas: React.FC<CanvasProps> = ({
     const selDrag = selectionDragRef.current;
     if (selDrag) {
       selectionDragRef.current = null;
+      setIsSelectionMovingOutline(false);
       setIsSelectionDragging(false);
       setIsDrawing(false);
       setStartPos(null);
@@ -2723,8 +2764,22 @@ export const Canvas: React.FC<CanvasProps> = ({
         pointerHandlersRef.current.cancelActiveDrag();
         return;
       }
-      // Live Space-drag to reposition marquee OR shape origin while drawing
+      // Live Space-drag to reposition crop sweep, marquee, OR shape origin while drawing
       if (e.code === 'Space') {
+        if (cropDragRef.current?.handle === 'new') {
+          const cDrag = cropDragRef.current;
+          e.preventDefault();
+          if (!cDrag.spaceDragging) {
+            const screen = getScreenCoords(cDrag.lastClientX, cDrag.lastClientY);
+            if (screen) {
+              cDrag.spaceDragging = true;
+              cDrag.spaceAnchorFloatX = (screen.sx - panRef.current.x) / zoomRef.current;
+              cDrag.spaceAnchorFloatY = (screen.sy - panRef.current.y) / zoomRef.current;
+              scheduleRenderUI();
+            }
+          }
+          return;
+        }
         if (selectionDragRef.current) {
           const sDrag = selectionDragRef.current;
           if (sDrag.kind === 'rect' || sDrag.kind === 'ellipse') {
@@ -2748,11 +2803,19 @@ export const Canvas: React.FC<CanvasProps> = ({
           return;
         }
       }
-      // Live Shift / Alt / Control toggle without needing mouse movement
-      if (e.key === 'Shift' || e.key === 'Alt' || e.key === 'Control') {
+      // Live Shift / Alt / Control / Meta toggle without needing mouse movement
+      if (e.key === 'Shift' || e.key === 'Alt' || e.key === 'Control' || e.key === 'Meta') {
+        const cDrag = cropDragRef.current;
         const tDrag = transformDragRef.current;
         const sDrag = selectionDragRef.current;
-        if (tDrag) {
+        if (cDrag) {
+          pointerHandlersRef.current.handlePointerMove(cDrag.lastClientX, cDrag.lastClientY, {
+            shift: e.shiftKey,
+            ctrl: e.ctrlKey,
+            alt: e.altKey,
+            meta: e.metaKey,
+          });
+        } else if (tDrag) {
           pointerHandlersRef.current.handlePointerMove(tDrag.lastClientX, tDrag.lastClientY, {
             shift: e.shiftKey,
             ctrl: e.ctrlKey,
@@ -2782,6 +2845,11 @@ export const Canvas: React.FC<CanvasProps> = ({
     };
     const onWinKeyUp = (e: KeyboardEvent) => {
       if (e.code === 'Space') {
+        if (cropDragRef.current?.spaceDragging) {
+          cropDragRef.current.spaceDragging = false;
+          scheduleRenderUI();
+          return;
+        }
         if (selectionDragRef.current?.spaceDragging) {
           selectionDragRef.current.spaceDragging = false;
           selectionDragRef.current.spaceAnchorPixel = null;
@@ -2793,10 +2861,18 @@ export const Canvas: React.FC<CanvasProps> = ({
           return;
         }
       }
-      if (e.key === 'Shift' || e.key === 'Alt' || e.key === 'Control') {
+      if (e.key === 'Shift' || e.key === 'Alt' || e.key === 'Control' || e.key === 'Meta') {
+        const cDrag = cropDragRef.current;
         const tDrag = transformDragRef.current;
         const sDrag = selectionDragRef.current;
-        if (tDrag) {
+        if (cDrag) {
+          pointerHandlersRef.current.handlePointerMove(cDrag.lastClientX, cDrag.lastClientY, {
+            shift: e.shiftKey,
+            ctrl: e.ctrlKey,
+            alt: e.altKey,
+            meta: e.metaKey,
+          });
+        } else if (tDrag) {
           pointerHandlersRef.current.handlePointerMove(tDrag.lastClientX, tDrag.lastClientY, {
             shift: e.shiftKey,
             ctrl: e.ctrlKey,
@@ -3368,7 +3444,7 @@ export const Canvas: React.FC<CanvasProps> = ({
     // Composites ONLY the visible viewport pixels directly to artCanvasRef (zero 4K offscreen/mipmap churn!).
     const useViewportMultiLayer =
       liveOpacityViewportModeRef.current ||
-      (tp !== null && drag !== null && !tp.overlayOnPresentSource);
+      (tp !== null && drag !== null && !transformOverlayOnPresentRef.current);
 
     if (useViewportMultiLayer) {
       const { layers: curLayers, frames: curFrames, activeFrameIndex: curFrameIdx } = liveStateRef.current;
@@ -3495,8 +3571,8 @@ export const Canvas: React.FC<CanvasProps> = ({
     const overlayTransform =
       tp !== null &&
       drag !== null &&
-      tp.overlayOnPresentSource &&
-      tp.effOpacity > 0 &&
+      transformOverlayOnPresentRef.current &&
+      transformOverlayEffOpacityRef.current > 0 &&
       singleTransformEntry !== null;
 
     const drawClippedInstance = (offsetX: number, offsetY: number, alpha: number) => {
@@ -3527,7 +3603,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         ctx.beginPath();
         ctx.rect(offsetX, offsetY, w * curZoom, h * curZoom);
         ctx.clip();
-        ctx.globalAlpha = alpha * (tp.effOpacity / 100);
+        ctx.globalAlpha = alpha * (transformOverlayEffOpacityRef.current / 100);
         drawTransformFloat(ctx, singleTransformEntry.floatCanvas, tp.box, drag, offsetX, offsetY);
         ctx.restore();
       }
@@ -3766,8 +3842,8 @@ export const Canvas: React.FC<CanvasProps> = ({
       const tpSingleEntry =
         tp && tp.singleLayerId === layer.id ? tp.layers.get(layer.id) ?? null : null;
       if (tp && tpSingleEntry) {
-        tp.overlayOnPresentSource = true;
-        tp.effOpacity = effOpacity;
+        transformOverlayOnPresentRef.current = true;
+        transformOverlayEffOpacityRef.current = effOpacity;
         if (isLargeCanvas && offscreenCanvasRef.current) {
           releaseCanvas(offscreenCanvasRef.current);
           offscreenCanvasRef.current = null;
@@ -4114,8 +4190,8 @@ export const Canvas: React.FC<CanvasProps> = ({
         transformIdx === syncedDrawables.length - 1 &&
         transformDrawable.layer.blendMode === 'normal';
 
-      tp.overlayOnPresentSource = canOverlayOnOffscreen;
-      tp.effOpacity = transformDrawable ? transformDrawable.effOpacity : 0;
+      transformOverlayOnPresentRef.current = canOverlayOnOffscreen;
+      transformOverlayEffOpacityRef.current = transformDrawable ? transformDrawable.effOpacity : 0;
 
       if (canOverlayOnOffscreen && singleEntry) {
         offCtx.globalCompositeOperation = 'source-over';
@@ -5726,13 +5802,24 @@ export const Canvas: React.FC<CanvasProps> = ({
         ctx.restore();
       }
 
-      // 7d. Snap Guides (visible during active drag when snapping to canvas or content edges)
+      // 7d. Snap Guides (visible during active drag when snapping to canvas, center, content, or user guides)
       if (isDraggingNow && activeGuides.length > 0) {
         ctx.save();
         ctx.lineWidth = 1;
-        ctx.setLineDash([4, 3]);
         for (const g of activeGuides) {
-          ctx.strokeStyle = g.kind === 'content' ? 'rgba(251, 191, 36, 0.9)' : 'rgba(56, 189, 248, 0.9)';
+          if (g.kind === 'content') {
+            ctx.strokeStyle = 'rgba(251, 191, 36, 0.92)';
+            ctx.setLineDash([4, 3]);
+          } else if (g.kind === 'guide') {
+            ctx.strokeStyle = 'rgba(45, 212, 191, 0.95)';
+            ctx.setLineDash([]);
+          } else if (g.kind === 'center') {
+            ctx.strokeStyle = 'rgba(167, 139, 250, 0.9)';
+            ctx.setLineDash([6, 3, 2, 3]);
+          } else {
+            ctx.strokeStyle = 'rgba(56, 189, 248, 0.92)';
+            ctx.setLineDash([4, 3]);
+          }
           ctx.beginPath();
           if (g.axis === 'x') {
             const gx = Math.round(px + g.pos * z) + 0.5;
@@ -5830,33 +5917,57 @@ export const Canvas: React.FC<CanvasProps> = ({
         drawEdgeBar('e', rx + rw + 1, my - barHalf, rx + rw + 1, my + barHalf);
       }
 
-      // 7g. Live Dimension Readout Pill anchored cleanly to crop frame
+      // 7g. Live Dimension Readout Pill anchored cleanly to crop frame & clear of rulers/crop bar
+      const summary = summarizeCropChange(activeCrop, width, height);
       const posSuffix =
         activeCrop.x !== 0 || activeCrop.y !== 0
           ? `  ·  ${activeCrop.x}, ${activeCrop.y}`
           : '';
-      const label = `${activeCrop.w} × ${activeCrop.h} px${posSuffix}`;
+      const deltaSuffix = summary.deltaLabel ? `  ·  ${summary.deltaLabel}` : '';
+      const ratioSuffix = cropAspectPreset !== 'free' ? `  ·  ${cropAspectPreset === 'original' ? 'Orig' : cropAspectPreset}` : '';
+      const snapLabel =
+        isDraggingNow && activeGuides.length > 0
+          ? `  ·  Snap: ${
+              activeGuides.some((g) => g.kind === 'guide')
+                ? 'Guide'
+                : activeGuides.some((g) => g.kind === 'content')
+                  ? 'Content'
+                  : activeGuides.some((g) => g.kind === 'center')
+                    ? 'Center'
+                    : 'Canvas'
+            }`
+          : '';
+      const label = `${activeCrop.w} × ${activeCrop.h} px${posSuffix}${deltaSuffix}${ratioSuffix}${snapLabel}`;
       ctx.font = '600 11px "JetBrains Mono", ui-monospace, monospace';
       const textMetrics = ctx.measureText(label);
-      const pillPadX = 8;
+      const pillPadX = 9;
       const pillW = Math.ceil(textMetrics.width + pillPadX * 2);
       const pillH = 22;
 
+      const rulerInset = overlaySettings.showRulers ? RULER_THICKNESS : 0;
+      const minPillX = rulerInset + 10;
+      const minPillY = rulerInset + 10;
+
       let pillX = rx + rw / 2 - pillW / 2;
       let pillY = ry - pillH - 10;
-      if (pillY < 10) {
+      if (pillY < minPillY) {
         pillY = ry + rh + 10;
         if (pillY + pillH > vh - 64) {
-          pillY = Math.max(10, ry + 10);
+          pillY = Math.max(minPillY, ry + 10);
         }
       }
-      pillX = Math.max(10, Math.min(vw - pillW - 10, pillX));
+      pillX = Math.max(minPillX, Math.min(vw - pillW - 10, pillX));
 
-      ctx.fillStyle = 'rgba(20, 20, 23, 0.92)';
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+      ctx.fillStyle = 'rgba(22, 22, 26, 0.94)';
+      ctx.strokeStyle =
+        summary.mode === 'expand'
+          ? 'rgba(96, 165, 250, 0.55)'
+          : summary.mode === 'crop'
+            ? 'rgba(251, 191, 36, 0.45)'
+            : 'rgba(255, 255, 255, 0.18)';
       ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.roundRect(pillX, pillY, pillW, pillH, 5);
+      ctx.roundRect(pillX, pillY, pillW, pillH, 6);
       ctx.fill();
       ctx.stroke();
 
@@ -5900,9 +6011,7 @@ export const Canvas: React.FC<CanvasProps> = ({
     }
 
     if (activeGuideDrag) {
-      const effectiveOrientation =
-        (activeGuideDrag as { effectiveOrientation?: 'horizontal' | 'vertical' }).effectiveOrientation ??
-        activeGuideDrag.orientation;
+      const effectiveOrientation = activeGuideDrag.effectiveOrientation ?? activeGuideDrag.orientation;
       ctx.save();
       ctx.strokeStyle = activeGuideDrag.overRuler ? '#ef4444' : activeGuideDrag.color || DEFAULT_GUIDE_COLOR;
       ctx.lineWidth = 1.5;
@@ -5933,7 +6042,7 @@ export const Canvas: React.FC<CanvasProps> = ({
     }
 
     ctx.restore();
-  }, [projectId, activeLayerId, activeFrameIndex, containerSize, showGrid, gridConfig, slices, guides, overlaySettings, hoveredGuideId, isGuideDragging, width, height, symmetryX, symmetryY, tool, brushSize, brushShape, selectionMask, selectionBorderSegments, selectionBoundingBox, transformTargetBox, transformHoverHandle, customPivot, startPos, polyPoints, isDrawing, isSelectionDragging, activeTransformMode, cropRect, cropGuideMode, cropHoverHandle, altHoveringPaint, shiftHoveringBrush, spacePanMode, isPanning]);
+  }, [projectId, activeLayerId, activeFrameIndex, containerSize, showGrid, gridConfig, slices, guides, overlaySettings, hoveredGuideId, isGuideDragging, width, height, symmetryX, symmetryY, tool, brushSize, brushShape, selectionMask, selectionBorderSegments, selectionBoundingBox, transformTargetBox, transformHoverHandle, customPivot, startPos, polyPoints, isDrawing, isSelectionDragging, activeTransformMode, cropRect, cropAspectPreset, cropGuideMode, cropHoverHandle, altHoveringPaint, shiftHoveringBrush, spacePanMode, isPanning]);
 
   useLayoutEffect(() => {
     renderUIRef.current = renderUI;
@@ -5982,17 +6091,13 @@ export const Canvas: React.FC<CanvasProps> = ({
   const isCropTool = tool === 'crop' && Boolean(cropRect);
   const isMoveTool = tool === 'move';
   const isSelectionMoveOutline =
-    selectionDragRef.current?.kind === 'move-outline' ||
+    isSelectionMovingOutline ||
     (selectionHoverMoveOutline &&
       ['rect-select', 'ellipse-select', 'lasso-select', 'poly-lasso-select', 'magic-wand'].includes(tool));
   const hoveredGuide = hoveredGuideId ? guides.find((g) => g.id === hoveredGuideId) ?? null : null;
-  const activeGuideDragOrientation = isGuideDragging
-    ? ((guideDragRef.current as { effectiveOrientation?: 'horizontal' | 'vertical' } | null)?.effectiveOrientation ??
-        guideDragRef.current?.orientation ??
-        null)
-    : null;
-  const guideCursor = activeGuideDragOrientation
-    ? activeGuideDragOrientation === 'vertical'
+  const effectiveGuideDragOrientation = isGuideDragging ? activeGuideDragOrientation : null;
+  const guideCursor = effectiveGuideDragOrientation
+    ? effectiveGuideDragOrientation === 'vertical'
       ? 'ew-resize'
       : 'ns-resize'
     : hoveredGuide
@@ -6023,7 +6128,8 @@ export const Canvas: React.FC<CanvasProps> = ({
                   : 'crosshair';
   const showPixelCrosshair =
     showCursor && useCustomCursor && !isPanning && !spacePanMode && !guideCursor && !altHoveringPaint && !isCropTool && !isMoveTool && !isSelectionMoveOutline;
-  const cropChanged = cropRect ? !isFullCanvasCrop(cropRect, width, height) : false;
+  const cropSummary = cropRect ? summarizeCropChange(cropRect, width, height) : null;
+  const cropChanged = cropSummary ? cropSummary.mode !== 'unchanged' : false;
   const backdropCss = useMemo(
     () => getBackdropStyleCss(overlaySettings.backdrop, overlaySettings.checkerSize),
     [overlaySettings.backdrop, overlaySettings.checkerSize]
@@ -6225,84 +6331,153 @@ export const Canvas: React.FC<CanvasProps> = ({
       )}
 
       {/* Floating On-Canvas Crop Action Bar */}
-      {isCropTool && cropRect && (
-        <div
+      {isCropTool && cropRect && cropSummary && (
+        <Toolbar
+          aria-label="Crop actions"
           data-canvas-ui="crop-bar"
+          onPointerDown={(e) => e.stopPropagation()}
           onMouseDown={(e) => e.stopPropagation()}
           onDoubleClick={(e) => e.stopPropagation()}
-          className="pointer-events-auto absolute bottom-3 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1.5 rounded-lg border border-border-strong bg-card/95 px-2 py-1.5 shadow-2xl backdrop-blur-sm"
+          onContextMenu={(e) => e.stopPropagation()}
+          className="pointer-events-auto absolute bottom-3 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1 rounded-lg border border-border-strong bg-card/95 px-2 py-1.5 shadow-2xl backdrop-blur-sm"
         >
           <div className="hidden sm:flex items-center gap-1.5 px-1.5 font-mono text-[11px] tabular-nums text-muted-foreground">
-            <Crop size={12} className="text-primary shrink-0" />
+            <Crop size={12} className="text-primary shrink-0" aria-hidden="true" />
             <span className="font-medium text-foreground">
               {cropRect.w}×{cropRect.h}
             </span>
-            {cropChanged && (
-              <span className="text-muted-foreground/80">
-                (from {width}×{height})
+            {cropSummary.deltaLabel && (
+              <span
+                className={
+                  cropSummary.mode === 'expand'
+                    ? 'rounded border border-primary/35 bg-primary/12 px-1 py-0.5 text-[10px] font-medium leading-none text-primary'
+                    : cropSummary.mode === 'crop'
+                      ? 'rounded border border-warning/35 bg-warning/12 px-1 py-0.5 text-[10px] font-medium leading-none text-warning'
+                      : 'rounded border border-border-strong bg-muted/70 px-1 py-0.5 text-[10px] font-medium leading-none text-foreground/85'
+                }
+              >
+                {cropSummary.deltaLabel}
               </span>
             )}
           </div>
 
-          <div className="hidden sm:block h-4 w-px bg-border" />
+          <ToolbarSeparator className="hidden sm:block" />
 
-          {onCropFitContent && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              onClick={onCropFitContent}
-              title="Fit crop tightly to non-transparent pixels"
-              className="whitespace-nowrap shrink-0 text-muted-foreground hover:text-foreground"
-            >
-              <Scissors size={12} />
-              <span>Trim</span>
-            </Button>
-          )}
+          <ToolbarGroup aria-label="Crop presets" className="gap-1">
+            {onCropFitContent && (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <ToolbarButton
+                      render={<Button variant="ghost" size="xs" />}
+                      onClick={onCropFitContent}
+                      className="whitespace-nowrap shrink-0 text-muted-foreground hover:text-foreground"
+                    />
+                  }
+                >
+                  <Scissors size={12} aria-hidden="true" />
+                  <span>Trim</span>
+                </TooltipTrigger>
+                <TooltipContent side="top">
+                  Fit tightly to non-transparent pixels across all frames
+                </TooltipContent>
+              </Tooltip>
+            )}
 
-          {onCropReset && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              disabled={!cropChanged}
-              onClick={onCropReset}
-              title="Reset crop to full canvas"
-              className="whitespace-nowrap shrink-0 text-muted-foreground hover:text-foreground"
-            >
-              <RotateCcw size={12} />
-              <span className="hidden sm:inline">Reset</span>
-            </Button>
-          )}
+            {onCropFitSelection && cropHasSelection && (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <ToolbarButton
+                      render={<Button variant="ghost" size="xs" />}
+                      onClick={onCropFitSelection}
+                      className="whitespace-nowrap shrink-0 text-muted-foreground hover:text-foreground"
+                    />
+                  }
+                >
+                  <span
+                    aria-hidden="true"
+                    className="h-2.5 w-2.5 shrink-0 rounded-[1px] border border-dashed border-current"
+                  />
+                  <span>Selection</span>
+                </TooltipTrigger>
+                <TooltipContent side="top">
+                  Fit crop rectangle to active selection
+                </TooltipContent>
+              </Tooltip>
+            )}
 
-          <div className="h-4 w-px bg-border" />
+            {onCropReset && (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <ToolbarButton
+                      render={<Button variant="ghost" size="xs" />}
+                      disabled={!cropChanged}
+                      onClick={onCropReset}
+                      className="whitespace-nowrap shrink-0 text-muted-foreground hover:text-foreground"
+                    />
+                  }
+                >
+                  <RotateCcw size={12} aria-hidden="true" />
+                  <span className="hidden sm:inline">Reset</span>
+                </TooltipTrigger>
+                <TooltipContent side="top">
+                  Reset crop to full canvas ({width}×{height})
+                </TooltipContent>
+              </Tooltip>
+            )}
+          </ToolbarGroup>
 
-          {onCropCancel && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              onClick={onCropCancel}
-              className="whitespace-nowrap shrink-0"
-            >
-              <X size={12} />
-              <span>Cancel</span>
-            </Button>
-          )}
+          <ToolbarSeparator />
 
-          {onCropApply && (
-            <Button
-              type="button"
-              variant="primary"
-              size="xs"
-              onClick={handleApplyCropWithAnchor}
-              className="whitespace-nowrap shrink-0"
-            >
-              <Check size={12} />
-              <span>Apply</span>
-            </Button>
-          )}
-        </div>
+          <ToolbarGroup aria-label="Confirm crop" className="gap-1">
+            {onCropCancel && (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <ToolbarButton
+                      render={<Button variant="ghost" size="xs" />}
+                      onClick={onCropCancel}
+                      className="whitespace-nowrap shrink-0"
+                    />
+                  }
+                >
+                  <X size={12} aria-hidden="true" />
+                  <span>Cancel</span>
+                </TooltipTrigger>
+                <TooltipContent side="top">
+                  <span>Cancel crop</span>
+                  <TooltipShortcut>Esc</TooltipShortcut>
+                </TooltipContent>
+              </Tooltip>
+            )}
+
+            {onCropApply && (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <ToolbarButton
+                      render={<Button variant="primary" size="xs" />}
+                      onClick={handleApplyCropWithAnchor}
+                      className="whitespace-nowrap shrink-0"
+                    />
+                  }
+                >
+                  <Check size={12} aria-hidden="true" />
+                  <span>{cropSummary.actionLabel}</span>
+                </TooltipTrigger>
+                <TooltipContent side="top">
+                  <span>Commit {cropSummary.mode === 'expand' ? 'canvas expansion' : 'crop'}</span>
+                  <TooltipShortcut>Enter</TooltipShortcut>
+                  <span className="text-muted-foreground">·</span>
+                  <TooltipShortcut>Space</TooltipShortcut>
+                  <span className="text-muted-foreground">move</span>
+                </TooltipContent>
+              </Tooltip>
+            )}
+          </ToolbarGroup>
+        </Toolbar>
       )}
 
       {overlaySettings.showRulers && (
@@ -6316,6 +6491,7 @@ export const Canvas: React.FC<CanvasProps> = ({
           showGuides={overlaySettings.showGuides}
           lockGuides={overlaySettings.lockGuides}
           selectionBox={selectionBoundingBox}
+          cropRect={isCropTool ? cropRect : null}
           onStartGuideDragFromRuler={startGuideDragFromRuler}
           onQuickAddGuide={handleQuickAddGuide}
           onOpenGuideDialog={(opts) => onOpenGuideDialog?.(opts)}

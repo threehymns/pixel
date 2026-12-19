@@ -1,5 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
-import type { CanvasGuide, Position } from '../../types';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { CanvasGuide, CropRect, Position } from '../../types';
 import { getCanvasViewport, subscribeCanvasViewport } from '../../hooks/useViewportStore';
 import { getCursorMousePos, subscribeCursorMousePos } from '../../hooks/useCursorStore';
 import {
@@ -15,6 +15,11 @@ import {
   MenuTrigger,
   createMenuController,
 } from '../ui/menu';
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '../ui/tooltip';
 import {
   EyeOff,
   LayoutGrid,
@@ -41,6 +46,7 @@ export interface CanvasRulersProps {
   showGuides: boolean;
   lockGuides: boolean;
   selectionBox: { x: number; y: number; w: number; h: number } | null;
+  cropRect?: CropRect | null;
   onStartGuideDragFromRuler: (
     orientation: 'horizontal' | 'vertical',
     clientX: number,
@@ -72,6 +78,7 @@ export const CanvasRulers: React.FC<CanvasRulersProps> = ({
   showGuides,
   lockGuides,
   selectionBox,
+  cropRect = null,
   onStartGuideDragFromRuler,
   onQuickAddGuide,
   onOpenGuideDialog,
@@ -92,17 +99,21 @@ export const CanvasRulers: React.FC<CanvasRulersProps> = ({
     guides,
     showGuides,
     selectionBox,
+    cropRect,
   });
-  propsRef.current = {
-    projectId,
-    spriteWidth,
-    spriteHeight,
-    initialPan,
-    initialZoom,
-    guides,
-    showGuides,
-    selectionBox,
-  };
+  useLayoutEffect(() => {
+    propsRef.current = {
+      projectId,
+      spriteWidth,
+      spriteHeight,
+      initialPan,
+      initialZoom,
+      guides,
+      showGuides,
+      selectionBox,
+      cropRect,
+    };
+  });
 
   useEffect(() => {
     let rafId = 0;
@@ -128,14 +139,24 @@ export const CanvasRulers: React.FC<CanvasRulersProps> = ({
       const mousePos = getCursorMousePos();
       const { majorStep, minorStep, subdivisions } = computeRulerStep(zoom);
 
-      const bgColor = '#18181b';
-      const spriteBandColor = 'rgba(255, 255, 255, 0.055)';
-      const selBandColor = 'rgba(56, 189, 248, 0.16)';
-      const borderColor = 'rgba(255, 255, 255, 0.12)';
-      const majorTickColor = 'rgba(228, 228, 231, 0.55)';
-      const minorTickColor = 'rgba(161, 161, 170, 0.30)';
-      const labelColor = 'rgba(212, 212, 216, 0.78)';
-      const cursorColor = '#22d3ee';
+      const styles =
+        typeof window !== 'undefined' ? window.getComputedStyle(document.documentElement) : null;
+      const readToken = (name: string, fallback: string) => {
+        const val = styles?.getPropertyValue(name).trim();
+        return val || fallback;
+      };
+      const bgColor = readToken('--background', 'oklch(0.17 0 0)');
+      const spriteBandColor = 'oklch(1 0 0 / 0.055)';
+      const primaryToken = readToken('--primary', 'oklch(0.60 0.20 248)');
+      const warningToken = readToken('--warning', 'oklch(0.75 0.16 70)');
+      const selBandColor = `color-mix(in oklch, ${primaryToken} 20%, transparent)`;
+      const cropBandColor = `color-mix(in oklch, ${warningToken} 18%, transparent)`;
+      const borderColor = readToken('--border-strong', 'oklch(1 0 0 / 0.16)');
+      const majorTickColor = 'oklch(0.88 0 0 / 0.56)';
+      const minorTickColor = 'oklch(0.70 0 0 / 0.28)';
+      const labelColor = readToken('--muted-foreground', 'oklch(0.74 0 0)');
+      const cursorColor = primaryToken;
+      const cursorBandColor = `color-mix(in oklch, ${primaryToken} 18%, transparent)`;
 
       // Top horizontal ruler (origin offset by RULER_THICKNESS on X)
       const topW = topCanvas.clientWidth;
@@ -165,10 +186,25 @@ export const CanvasRulers: React.FC<CanvasRulersProps> = ({
             ctx.fillRect(selL, 0, Math.max(1, selW), topH);
           }
 
+          if (cur.cropRect) {
+            const cropL = pan.x + cur.cropRect.x * zoom - RULER_THICKNESS;
+            const cropR = pan.x + (cur.cropRect.x + cur.cropRect.w) * zoom - RULER_THICKNESS;
+            ctx.fillStyle = cropBandColor;
+            ctx.fillRect(cropL, 0, Math.max(1, cropR - cropL), topH);
+            ctx.strokeStyle = warningToken;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(Math.floor(cropL) + 0.5, 0);
+            ctx.lineTo(Math.floor(cropL) + 0.5, topH);
+            ctx.moveTo(Math.floor(cropR) + 0.5, 0);
+            ctx.lineTo(Math.floor(cropR) + 0.5, topH);
+            ctx.stroke();
+          }
+
           const minPx = Math.floor((RULER_THICKNESS - pan.x) / zoom / minorStep) * minorStep - majorStep;
           const maxPx = Math.ceil((RULER_THICKNESS + topW - pan.x) / zoom / minorStep) * minorStep + majorStep;
 
-          ctx.font = '9px ui-monospace, SFMono-Regular, Menlo, monospace';
+          ctx.font = '9px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
           ctx.textBaseline = 'top';
           ctx.textAlign = 'left';
 
@@ -217,7 +253,7 @@ export const CanvasRulers: React.FC<CanvasRulersProps> = ({
           if (mousePos) {
             const cx = Math.floor(pan.x + mousePos.x * zoom - RULER_THICKNESS) + 0.5;
             if (cx >= 0 && cx <= topW) {
-              ctx.fillStyle = 'rgba(34, 211, 238, 0.14)';
+              ctx.fillStyle = cursorBandColor;
               ctx.fillRect(cx, 0, Math.max(1, zoom), topH);
               ctx.beginPath();
               ctx.strokeStyle = cursorColor;
@@ -265,10 +301,25 @@ export const CanvasRulers: React.FC<CanvasRulersProps> = ({
             ctx.fillRect(0, selT, leftW, Math.max(1, selH));
           }
 
+          if (cur.cropRect) {
+            const cropT = pan.y + cur.cropRect.y * zoom - RULER_THICKNESS;
+            const cropB = pan.y + (cur.cropRect.y + cur.cropRect.h) * zoom - RULER_THICKNESS;
+            ctx.fillStyle = cropBandColor;
+            ctx.fillRect(0, cropT, leftW, Math.max(1, cropB - cropT));
+            ctx.strokeStyle = warningToken;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(0, Math.floor(cropT) + 0.5);
+            ctx.lineTo(leftW, Math.floor(cropT) + 0.5);
+            ctx.moveTo(0, Math.floor(cropB) + 0.5);
+            ctx.lineTo(leftW, Math.floor(cropB) + 0.5);
+            ctx.stroke();
+          }
+
           const minPx = Math.floor((RULER_THICKNESS - pan.y) / zoom / minorStep) * minorStep - majorStep;
           const maxPx = Math.ceil((RULER_THICKNESS + leftH - pan.y) / zoom / minorStep) * minorStep + majorStep;
 
-          ctx.font = '9px ui-monospace, SFMono-Regular, Menlo, monospace';
+          ctx.font = '9px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
           ctx.textBaseline = 'top';
           ctx.textAlign = 'left';
 
@@ -322,7 +373,7 @@ export const CanvasRulers: React.FC<CanvasRulersProps> = ({
           if (mousePos) {
             const cy = Math.floor(pan.y + mousePos.y * zoom - RULER_THICKNESS) + 0.5;
             if (cy >= 0 && cy <= leftH) {
-              ctx.fillStyle = 'rgba(34, 211, 238, 0.14)';
+              ctx.fillStyle = cursorBandColor;
               ctx.fillRect(0, cy, leftW, Math.max(1, zoom));
               ctx.beginPath();
               ctx.strokeStyle = cursorColor;
@@ -366,7 +417,7 @@ export const CanvasRulers: React.FC<CanvasRulersProps> = ({
       ro?.disconnect();
       if (rafId !== 0) window.cancelAnimationFrame(rafId);
     };
-  }, [projectId, spriteWidth, spriteHeight, guides, showGuides, selectionBox]);
+  }, [projectId, spriteWidth, spriteHeight, guides, showGuides, selectionBox, cropRect]);
 
   const coordFromClient = (axis: 'horizontal' | 'vertical', clientPos: number, el: HTMLElement): number => {
     const rect = el.getBoundingClientRect();
@@ -387,19 +438,27 @@ export const CanvasRulers: React.FC<CanvasRulersProps> = ({
       className="pointer-events-none absolute inset-0 z-30 select-none"
     >
       <Menu>
-        <MenuTrigger
-          render={
-            <button
-              type="button"
-              aria-label="Ruler and guide options"
-              title="Ruler & guide actions (px)"
-              className="pointer-events-auto absolute left-0 top-0 z-20 flex items-center justify-center border-b border-r border-border bg-zinc-900 text-[9px] font-mono font-semibold text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer"
-              style={{ width: RULER_THICKNESS, height: RULER_THICKNESS }}
-            />
-          }
-        >
-          px
-        </MenuTrigger>
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <MenuTrigger
+                render={
+                  <button
+                    type="button"
+                    aria-label="Ruler and guide options"
+                    className="pointer-events-auto absolute left-0 top-0 z-20 flex items-center justify-center border-b border-r border-border-strong bg-card text-[9px] font-mono font-semibold text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer"
+                    style={{ width: RULER_THICKNESS, height: RULER_THICKNESS }}
+                  />
+                }
+              >
+                px
+              </MenuTrigger>
+            }
+          />
+          <TooltipContent side="bottom" align="start">
+            Ruler &amp; guide options (px)
+          </TooltipContent>
+        </Tooltip>
         <MenuContent align="start" side="bottom" className="w-56">
           <MenuGroup>
             <MenuGroupLabel>Rulers & Guides</MenuGroupLabel>

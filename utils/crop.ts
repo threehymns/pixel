@@ -1,4 +1,4 @@
-import { CropAspectPreset, CropRect, Frame, Layer } from '../types';
+import { CanvasGuide, CropAspectPreset, CropRect, Frame, Layer } from '../types';
 import { MAX_CANVAS_DIM, MIN_CANVAS_DIM } from '../constants';
 import { EMPTY_PIXEL, getLayerParentMap, isLayerVisible } from '../utils';
 import { resolveHydratedPixelGrid } from './layerBitmapCache';
@@ -15,10 +15,22 @@ export type CropHandle =
   | 'move'
   | 'new';
 
+export type CropSnapKind = 'canvas' | 'content' | 'guide' | 'center';
+
 export interface CropSnapGuide {
   axis: 'x' | 'y';
   pos: number;
-  kind: 'canvas' | 'content';
+  kind: CropSnapKind;
+}
+
+export interface CropChangeSummary {
+  mode: 'unchanged' | 'crop' | 'expand' | 'mixed';
+  deltaW: number;
+  deltaH: number;
+  expandsCanvas: boolean;
+  cropsCanvas: boolean;
+  actionLabel: string;
+  deltaLabel: string | null;
 }
 
 export const CROP_ASPECT_PRESETS: readonly { value: CropAspectPreset; label: string }[] = [
@@ -204,53 +216,171 @@ export function hitTestCropHandle(
   return 'new';
 }
 
+export interface SnapTarget {
+  pos: number;
+  kind: CropSnapKind;
+}
+
 export interface SnapTargets {
-  x: { pos: number; kind: 'canvas' | 'content' }[];
-  y: { pos: number; kind: 'canvas' | 'content' }[];
+  x: SnapTarget[];
+  y: SnapTarget[];
+}
+
+export interface BuildCropSnapTargetsOptions {
+  guides?: readonly CanvasGuide[];
+  includeCenter?: boolean;
+}
+
+const SNAP_KIND_PRIORITY: Record<CropSnapKind, number> = {
+  center: 0,
+  canvas: 1,
+  guide: 2,
+  content: 3,
+};
+
+function pushUniqueSnapTarget(list: SnapTarget[], pos: number, kind: CropSnapKind): void {
+  const rounded = Math.round(pos);
+  const existingIdx = list.findIndex((t) => t.pos === rounded);
+  if (existingIdx === -1) {
+    list.push({ pos: rounded, kind });
+    return;
+  }
+  if (SNAP_KIND_PRIORITY[kind] > SNAP_KIND_PRIORITY[list[existingIdx].kind]) {
+    list[existingIdx] = { pos: rounded, kind };
+  }
 }
 
 export function buildCropSnapTargets(
   canvasWidth: number,
   canvasHeight: number,
-  contentBounds: CropRect | null
+  contentBounds: CropRect | null,
+  options?: BuildCropSnapTargetsOptions
 ): SnapTargets {
-  const x: { pos: number; kind: 'canvas' | 'content' }[] = [
-    { pos: 0, kind: 'canvas' },
-    { pos: canvasWidth, kind: 'canvas' },
-  ];
-  const y: { pos: number; kind: 'canvas' | 'content' }[] = [
-    { pos: 0, kind: 'canvas' },
-    { pos: canvasHeight, kind: 'canvas' },
-  ];
+  const x: SnapTarget[] = [];
+  const y: SnapTarget[] = [];
+
+  pushUniqueSnapTarget(x, 0, 'canvas');
+  pushUniqueSnapTarget(x, canvasWidth, 'canvas');
+  pushUniqueSnapTarget(y, 0, 'canvas');
+  pushUniqueSnapTarget(y, canvasHeight, 'canvas');
+
+  if (options?.includeCenter) {
+    pushUniqueSnapTarget(x, canvasWidth / 2, 'center');
+    pushUniqueSnapTarget(y, canvasHeight / 2, 'center');
+  }
 
   if (contentBounds) {
-    x.push(
-      { pos: contentBounds.x, kind: 'content' },
-      { pos: contentBounds.x + contentBounds.w, kind: 'content' }
-    );
-    y.push(
-      { pos: contentBounds.y, kind: 'content' },
-      { pos: contentBounds.y + contentBounds.h, kind: 'content' }
-    );
+    pushUniqueSnapTarget(x, contentBounds.x, 'content');
+    pushUniqueSnapTarget(x, contentBounds.x + contentBounds.w, 'content');
+    pushUniqueSnapTarget(y, contentBounds.y, 'content');
+    pushUniqueSnapTarget(y, contentBounds.y + contentBounds.h, 'content');
   }
+
+  if (options?.guides) {
+    for (const g of options.guides) {
+      if (g.orientation === 'vertical') {
+        pushUniqueSnapTarget(x, g.position, 'guide');
+      } else {
+        pushUniqueSnapTarget(y, g.position, 'guide');
+      }
+    }
+  }
+
   return { x, y };
 }
 
-function snapCoord(
+export function snapCropCoord(
   val: number,
-  targets: { pos: number; kind: 'canvas' | 'content' }[],
+  targets: SnapTarget[],
   thresholdPx: number
-): { value: number; snapped: { pos: number; kind: 'canvas' | 'content' } | null } {
-  let best: { pos: number; kind: 'canvas' | 'content' } | null = null;
+): { value: number; snapped: SnapTarget | null } {
+  let best: SnapTarget | null = null;
   let bestDist = thresholdPx;
   for (const t of targets) {
     const d = Math.abs(val - t.pos);
-    if (d <= bestDist) {
+    if (d < bestDist || (d === bestDist && best && SNAP_KIND_PRIORITY[t.kind] > SNAP_KIND_PRIORITY[best.kind])) {
+      bestDist = d;
+      best = t;
+    } else if (d <= bestDist && !best) {
       bestDist = d;
       best = t;
     }
   }
   return best ? { value: best.pos, snapped: best } : { value: val, snapped: null };
+}
+
+function formatSignedDelta(delta: number): string {
+  if (delta > 0) return `+${delta}`;
+  if (delta < 0) return `−${Math.abs(delta)}`;
+  return '0';
+}
+
+export function summarizeCropChange(
+  rect: CropRect,
+  canvasWidth: number,
+  canvasHeight: number
+): CropChangeSummary {
+  const deltaW = rect.w - canvasWidth;
+  const deltaH = rect.h - canvasHeight;
+  const expandsCanvas =
+    rect.x < 0 ||
+    rect.y < 0 ||
+    rect.x + rect.w > canvasWidth ||
+    rect.y + rect.h > canvasHeight;
+  const cropsCanvas =
+    rect.x > 0 ||
+    rect.y > 0 ||
+    rect.x + rect.w < canvasWidth ||
+    rect.y + rect.h < canvasHeight;
+
+  if (!expandsCanvas && !cropsCanvas) {
+    return {
+      mode: 'unchanged',
+      deltaW: 0,
+      deltaH: 0,
+      expandsCanvas: false,
+      cropsCanvas: false,
+      actionLabel: 'Done',
+      deltaLabel: null,
+    };
+  }
+
+  const deltaLabel =
+    deltaW === 0 && deltaH === 0
+      ? 'Shift'
+      : `${formatSignedDelta(deltaW)}×${formatSignedDelta(deltaH)}`;
+
+  if (expandsCanvas && cropsCanvas) {
+    return {
+      mode: 'mixed',
+      deltaW,
+      deltaH,
+      expandsCanvas,
+      cropsCanvas,
+      actionLabel: 'Apply',
+      deltaLabel,
+    };
+  }
+  if (expandsCanvas) {
+    return {
+      mode: 'expand',
+      deltaW,
+      deltaH,
+      expandsCanvas,
+      cropsCanvas,
+      actionLabel: 'Expand',
+      deltaLabel,
+    };
+  }
+  return {
+    mode: 'crop',
+    deltaW,
+    deltaH,
+    expandsCanvas,
+    cropsCanvas,
+    actionLabel: 'Crop',
+    deltaLabel,
+  };
 }
 
 export interface ResizeCropOptions {
@@ -282,8 +412,8 @@ export function applyCropDrag(
     let ny = initial.y + mdy;
 
     if (snapTargets && snapThreshold > 0) {
-      const leftSnap = snapCoord(nx, snapTargets.x, snapThreshold);
-      const rightSnap = snapCoord(nx + initial.w, snapTargets.x, snapThreshold);
+      const leftSnap = snapCropCoord(nx, snapTargets.x, snapThreshold);
+      const rightSnap = snapCropCoord(nx + initial.w, snapTargets.x, snapThreshold);
       if (leftSnap.snapped && (!rightSnap.snapped || Math.abs(nx - leftSnap.value) <= Math.abs(nx + initial.w - rightSnap.value))) {
         nx = leftSnap.value;
         guides.push({ axis: 'x', pos: leftSnap.snapped.pos, kind: leftSnap.snapped.kind });
@@ -292,8 +422,8 @@ export function applyCropDrag(
         guides.push({ axis: 'x', pos: rightSnap.snapped.pos, kind: rightSnap.snapped.kind });
       }
 
-      const topSnap = snapCoord(ny, snapTargets.y, snapThreshold);
-      const bottomSnap = snapCoord(ny + initial.h, snapTargets.y, snapThreshold);
+      const topSnap = snapCropCoord(ny, snapTargets.y, snapThreshold);
+      const bottomSnap = snapCropCoord(ny + initial.h, snapTargets.y, snapThreshold);
       if (topSnap.snapped && (!bottomSnap.snapped || Math.abs(ny - topSnap.value) <= Math.abs(ny + initial.h - bottomSnap.value))) {
         ny = topSnap.value;
         guides.push({ axis: 'y', pos: topSnap.snapped.pos, kind: topSnap.snapped.kind });
@@ -338,28 +468,28 @@ export function applyCropDrag(
   // Snap moving edges when not fighting aspect ratio lock
   if (snapTargets && snapThreshold > 0 && !symmetric) {
     if (movesLeft) {
-      const s = snapCoord(left, snapTargets.x, snapThreshold);
+      const s = snapCropCoord(left, snapTargets.x, snapThreshold);
       if (s.snapped) {
         left = s.value;
         guides.push({ axis: 'x', pos: s.snapped.pos, kind: s.snapped.kind });
       }
     }
     if (movesRight) {
-      const s = snapCoord(right, snapTargets.x, snapThreshold);
+      const s = snapCropCoord(right, snapTargets.x, snapThreshold);
       if (s.snapped) {
         right = s.value;
         guides.push({ axis: 'x', pos: s.snapped.pos, kind: s.snapped.kind });
       }
     }
     if (movesTop) {
-      const s = snapCoord(top, snapTargets.y, snapThreshold);
+      const s = snapCropCoord(top, snapTargets.y, snapThreshold);
       if (s.snapped) {
         top = s.value;
         guides.push({ axis: 'y', pos: s.snapped.pos, kind: s.snapped.kind });
       }
     }
     if (movesBottom) {
-      const s = snapCoord(bottom, snapTargets.y, snapThreshold);
+      const s = snapCropCoord(bottom, snapTargets.y, snapThreshold);
       if (s.snapped) {
         bottom = s.value;
         guides.push({ axis: 'y', pos: s.snapped.pos, kind: s.snapped.kind });

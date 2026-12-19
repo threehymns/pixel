@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import type { ColorMode, InkType, SelectionMode, ToolType } from "../../types";
-import { MAX_BRUSH_SIZE, SELECTION_TOOLS } from "../../constants";
+import { MAX_BRUSH_SIZE, MAX_CANVAS_DIM, MIN_CANVAS_DIM, SELECTION_TOOLS } from "../../constants";
 import type { ProjectStateUpdater } from "../../hooks/useProject";
 import type { CropSessionController } from "../../hooks/useCropSession";
 import { CROP_ASPECT_PRESETS } from "../../utils/crop";
@@ -171,6 +171,7 @@ export const ToolOptionsBar: React.FC<ToolOptionsBarProps> = React.memo(
     hasSelection,
     cropSession,
   }) => {
+    const cropSnapId = useId();
     const scrollRef = useRef<HTMLDivElement>(null);
     const [canScrollLeft, setCanScrollLeft] = useState(false);
     const [canScrollRight, setCanScrollRight] = useState(false);
@@ -329,35 +330,35 @@ export const ToolOptionsBar: React.FC<ToolOptionsBarProps> = React.memo(
           >
             {tool === "crop" && cropSession ? (
               <div className="flex shrink-0 items-center gap-2">
-                <div className="flex shrink-0 items-center gap-1">
+                <ToolbarGroup aria-label="Crop dimensions" className="gap-1">
                   <StudioNumberInput
                     value={cropSession.cropRect.x}
-                    min={-2048}
-                    max={2048}
+                    min={-MAX_CANVAS_DIM}
+                    max={MAX_CANVAS_DIM}
                     onValueChange={(v) => cropSession.updateField("x", v)}
                     prefix="X"
                     aria-label="Crop X offset"
-                    className="w-[74px]"
+                    className="w-[76px]"
                     inputClassName="px-1 text-[11px]"
                   />
                   <StudioNumberInput
                     value={cropSession.cropRect.y}
-                    min={-2048}
-                    max={2048}
+                    min={-MAX_CANVAS_DIM}
+                    max={MAX_CANVAS_DIM}
                     onValueChange={(v) => cropSession.updateField("y", v)}
                     prefix="Y"
                     aria-label="Crop Y offset"
-                    className="w-[74px]"
+                    className="w-[76px]"
                     inputClassName="px-1 text-[11px]"
                   />
                   <StudioNumberInput
                     value={cropSession.cropRect.w}
-                    min={1}
-                    max={2048}
-                    onValueChange={(v) => cropSession.updateField("w", Math.max(1, v))}
+                    min={MIN_CANVAS_DIM}
+                    max={MAX_CANVAS_DIM}
+                    onValueChange={(v) => cropSession.updateField("w", Math.max(MIN_CANVAS_DIM, v))}
                     prefix="W"
                     aria-label="Crop width"
-                    className="w-[78px]"
+                    className="w-[80px]"
                     inputClassName="px-1 text-[11px]"
                   />
                   <Tooltip>
@@ -372,71 +373,100 @@ export const ToolOptionsBar: React.FC<ToolOptionsBarProps> = React.memo(
                     >
                       <ArrowRightLeft size={13} aria-hidden="true" />
                     </TooltipTrigger>
-                    <TooltipContent side="bottom">Swap Width & Height</TooltipContent>
+                    <TooltipContent side="bottom">Swap Width &amp; Height</TooltipContent>
                   </Tooltip>
                   <StudioNumberInput
                     value={cropSession.cropRect.h}
-                    min={1}
-                    max={2048}
-                    onValueChange={(v) => cropSession.updateField("h", Math.max(1, v))}
+                    min={MIN_CANVAS_DIM}
+                    max={MAX_CANVAS_DIM}
+                    onValueChange={(v) => cropSession.updateField("h", Math.max(MIN_CANVAS_DIM, v))}
                     prefix="H"
                     aria-label="Crop height"
-                    className="w-[78px]"
+                    className="w-[80px]"
                     inputClassName="px-1 text-[11px]"
                   />
-                </div>
+                  {cropSession.cropSummary.deltaLabel && (
+                    <span
+                      aria-live="polite"
+                      className={cn(
+                        "ml-0.5 shrink-0 rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums",
+                        cropSession.cropSummary.mode === "expand"
+                          ? "border-primary/35 bg-primary/12 text-primary"
+                          : cropSession.cropSummary.mode === "crop"
+                            ? "border-warning/35 bg-warning/12 text-warning"
+                            : "border-border-strong bg-muted/70 text-foreground/85"
+                      )}
+                    >
+                      {cropSession.cropSummary.deltaLabel}
+                    </span>
+                  )}
+                </ToolbarGroup>
 
                 <ToolbarSeparator />
 
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <span className="text-[11px] font-medium text-muted-foreground">Ratio</span>
-                  <StudioSelect
-                    value={cropSession.aspectPreset}
-                    onValueChange={cropSession.setAspectPreset}
-                    options={CROP_ASPECT_PRESETS}
-                    aria-label="Crop aspect ratio"
-                    className="h-7 w-[112px] px-2 text-[11px]"
-                  />
-                </div>
+                <ToolbarGroup aria-label="Crop options" className="gap-2">
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <span className="text-[11px] font-medium text-muted-foreground">Ratio</span>
+                    <StudioSelect
+                      value={cropSession.aspectPreset}
+                      onValueChange={cropSession.setAspectPreset}
+                      options={CROP_ASPECT_PRESETS}
+                      aria-label="Crop aspect ratio"
+                      className="h-7 w-[108px] px-2 text-[11px]"
+                    />
+                  </div>
+
+                  <SegmentedControl
+                    value={cropSession.guideMode}
+                    onValueChange={(v) => {
+                      if (v === "thirds" || v === "center" || v === "none") {
+                        cropSession.setGuideMode(v);
+                      }
+                    }}
+                    aria-label="Crop composition guides"
+                    className="w-auto shrink-0"
+                  >
+                    <SegmentedControlIndicator />
+                    <SegmentedControlItem value="thirds" className="flex-none px-2 py-0.5 text-[11px]">
+                      Thirds
+                    </SegmentedControlItem>
+                    <SegmentedControlItem value="center" className="flex-none px-2 py-0.5 text-[11px]">
+                      Center
+                    </SegmentedControlItem>
+                    <SegmentedControlItem value="none" className="flex-none px-2 py-0.5 text-[11px]">
+                      Off
+                    </SegmentedControlItem>
+                  </SegmentedControl>
+
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Field className="flex-row items-center gap-1.5 shrink-0">
+                          <CustomCheckbox
+                            id={cropSnapId}
+                            checked={cropSession.snapEnabled}
+                            onCheckedChange={(checked) => cropSession.setSnapEnabled(checked)}
+                          />
+                          <FieldLabel
+                            htmlFor={cropSnapId}
+                            className="cursor-pointer whitespace-nowrap text-[11px] text-foreground/90"
+                          >
+                            Snap
+                          </FieldLabel>
+                        </Field>
+                      }
+                    />
+                    <TooltipContent side="bottom">
+                      <span>Snap to edges, center, content &amp; guides</span>
+                      <TooltipShortcut>Ctrl</TooltipShortcut>
+                      <span className="text-muted-foreground">bypass</span>
+                    </TooltipContent>
+                  </Tooltip>
+                </ToolbarGroup>
 
                 <ToolbarSeparator />
 
-                <SegmentedControl
-                  value={cropSession.guideMode}
-                  onValueChange={(v) => {
-                    if (v === "thirds" || v === "center" || v === "none") {
-                      cropSession.setGuideMode(v);
-                    }
-                  }}
-                  aria-label="Crop composition guides"
-                  className="w-auto shrink-0"
-                >
-                  <SegmentedControlIndicator />
-                  <SegmentedControlItem value="thirds" className="flex-none px-2 py-0.5 text-[11px]">
-                    Thirds
-                  </SegmentedControlItem>
-                  <SegmentedControlItem value="center" className="flex-none px-2 py-0.5 text-[11px]">
-                    Center
-                  </SegmentedControlItem>
-                  <SegmentedControlItem value="none" className="flex-none px-2 py-0.5 text-[11px]">
-                    Off
-                  </SegmentedControlItem>
-                </SegmentedControl>
-
-                <Field className="flex-row items-center gap-1.5 shrink-0">
-                  <CustomCheckbox
-                    checked={cropSession.snapEnabled}
-                    onCheckedChange={(checked) => cropSession.setSnapEnabled(checked)}
-                    aria-label="Snap crop to content"
-                  />
-                  <FieldLabel className="cursor-pointer whitespace-nowrap text-[11px] text-foreground/90">
-                    Snap
-                  </FieldLabel>
-                </Field>
-
-                <ToolbarSeparator />
-
-                <ToolbarGroup aria-label="Crop Actions" className="gap-1">
+                <ToolbarGroup aria-label="Crop actions" className="gap-1">
                   <Tooltip>
                     <TooltipTrigger
                       render={
@@ -456,42 +486,83 @@ export const ToolOptionsBar: React.FC<ToolOptionsBarProps> = React.memo(
                   </Tooltip>
 
                   {cropSession.hasSelection && (
-                    <ToolbarButton
-                      render={<Button variant="outline" size="xs" />}
-                      onClick={cropSession.fitToSelection}
-                      className="shrink-0 whitespace-nowrap"
-                    >
-                      <span>Selection</span>
-                    </ToolbarButton>
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <ToolbarButton
+                            render={<Button variant="outline" size="xs" />}
+                            onClick={cropSession.fitToSelection}
+                            className="shrink-0 whitespace-nowrap"
+                          />
+                        }
+                      >
+                        <span>Selection</span>
+                      </TooltipTrigger>
+                      <TooltipContent side="bottom">
+                        Fit crop rectangle to active selection bounds
+                      </TooltipContent>
+                    </Tooltip>
                   )}
 
-                  <ToolbarButton
-                    render={<Button variant="ghost" size="xs" />}
-                    disabled={!cropSession.isDirty}
-                    onClick={cropSession.resetToFullCanvas}
-                    className="shrink-0 whitespace-nowrap"
-                  >
-                    <RotateCcw size={12} aria-hidden="true" />
-                    <span>Reset</span>
-                  </ToolbarButton>
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <ToolbarButton
+                          render={<Button variant="ghost" size="xs" />}
+                          disabled={!cropSession.isDirty}
+                          onClick={cropSession.resetToFullCanvas}
+                          className="shrink-0 whitespace-nowrap"
+                        />
+                      }
+                    >
+                      <RotateCcw size={12} aria-hidden="true" />
+                      <span>Reset</span>
+                    </TooltipTrigger>
+                    <TooltipContent side="bottom">
+                      Reset crop rectangle to full canvas
+                    </TooltipContent>
+                  </Tooltip>
 
-                  <ToolbarButton
-                    render={<Button variant="ghost" size="xs" />}
-                    onClick={cropSession.cancelCrop}
-                    className="shrink-0 whitespace-nowrap text-muted-foreground hover:text-foreground"
-                  >
-                    <X size={13} aria-hidden="true" />
-                    <span>Cancel</span>
-                  </ToolbarButton>
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <ToolbarButton
+                          render={<Button variant="ghost" size="xs" />}
+                          onClick={cropSession.cancelCrop}
+                          className="shrink-0 whitespace-nowrap text-muted-foreground hover:text-foreground"
+                        />
+                      }
+                    >
+                      <X size={13} aria-hidden="true" />
+                      <span>Cancel</span>
+                    </TooltipTrigger>
+                    <TooltipContent side="bottom">
+                      <span>Cancel crop</span>
+                      <TooltipShortcut>Esc</TooltipShortcut>
+                    </TooltipContent>
+                  </Tooltip>
 
-                  <ToolbarButton
-                    render={<Button variant="primary" size="xs" />}
-                    onClick={cropSession.applyCrop}
-                    className="shrink-0 whitespace-nowrap"
-                  >
-                    <Check size={13} aria-hidden="true" />
-                    <span>Apply</span>
-                  </ToolbarButton>
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <ToolbarButton
+                          render={<Button variant="primary" size="xs" />}
+                          onClick={cropSession.applyCrop}
+                          className="shrink-0 whitespace-nowrap"
+                        />
+                      }
+                    >
+                      <Check size={13} aria-hidden="true" />
+                      <span>{cropSession.cropSummary.actionLabel}</span>
+                    </TooltipTrigger>
+                    <TooltipContent side="bottom">
+                      <span>Apply crop</span>
+                      <TooltipShortcut>Enter</TooltipShortcut>
+                      <span className="text-muted-foreground">·</span>
+                      <TooltipShortcut>Space</TooltipShortcut>
+                      <span className="text-muted-foreground">move</span>
+                    </TooltipContent>
+                  </Tooltip>
                 </ToolbarGroup>
               </div>
             ) : (
